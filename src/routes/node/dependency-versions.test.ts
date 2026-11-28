@@ -5,13 +5,13 @@
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 
 import { Parser } from 'yaml';
 
 import { createNodeFileSystem } from '../../cli/file-system.ts';
-import { declaredRanges, lockedVersions, majorOfRange, rangeBounds, readProjectDependencies } from './dependency-versions.ts';
+import { declaredRanges, lockedVersions, lockedVersionsAnywhere, majorOfRange, rangeBounds, readProjectDependencies } from './dependency-versions.ts';
 import { detectFrameworks, hasNodeFramework } from './node-frameworks.ts';
 
 /**
@@ -86,25 +86,50 @@ test('선언 범위의 구간은 정확한 버전·^·~만 읽는다', () => {
   for (const range of ['^0.3.0', '4.x', '4.3', '*', 'latest', '>=4.3.0', '^4.3.0-rc.1', '^4 || ^5']) assert.equal(rangeBounds(range), undefined, range);
 });
 
+/**
+ * 임시 디렉터리에 파일(하위 경로 포함)을 쓰고, 지우기 전에 의존성으로 검사를 돌린다(루트 밖 package.json을 처음 물을 때 찾기 때문이다).
+ *
+ * @param files 프로젝트 기준 경로 → 내용
+ * @param check 검사
+ */
+async function withDependencies(files: Record<string, string>, check: (dependencies: Awaited<ReturnType<typeof readProjectDependencies>>) => void): Promise<void> {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'tsograph-deps-')));
+  try {
+    for (const [name, content] of Object.entries(files)) {
+      mkdirSync(dirname(join(root, name)), { recursive: true });
+      writeFileSync(join(root, name), content);
+    }
+    check(await readProjectDependencies(createNodeFileSystem(), root));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
 test('versionWithin은 잠금 파일 버전을, 없으면 선언 범위의 구간을 보고 fastify-plugin의 encapsulate 지원을 정한다', async () => {
-  const ranges = await readWith({ 'package.json': JSON.stringify({ dependencies: { a: '^4.5.0', b: '~4.2.0', c: '^4.0.0', d: '^6.0.1', e: '^7.0.0', f: '4.x' } }) });
-  const within = (name: string): readonly (boolean | undefined)[] => [ranges.versionWithin(name, '4.3.0', '7.0.0'), ranges.versionWithin(name, '0.0.0', '4.3.0')];
-  assert.deepEqual(within('a'), [true, false]);
-  assert.deepEqual(within('b'), [false, true]);
-  assert.deepEqual(within('c'), [undefined, undefined]);
-  assert.deepEqual(within('d'), [true, false]);
-  assert.deepEqual(within('e'), [false, false]);
-  assert.deepEqual(within('f'), [undefined, undefined]);
-  assert.deepEqual(within('missing'), [undefined, undefined]);
+  await withDependencies({ 'package.json': JSON.stringify({ dependencies: { a: '^4.5.0', b: '~4.2.0', c: '^4.0.0', d: '^6.0.1', e: '^7.0.0', f: '4.x' } }) }, (ranges) => {
+    const within = (name: string): readonly (boolean | undefined)[] => [ranges.versionWithin(name, '4.3.0', '7.0.0'), ranges.versionWithin(name, '0.0.0', '4.3.0')];
+    assert.deepEqual(within('a'), [true, false]);
+    assert.deepEqual(within('b'), [false, true]);
+    assert.deepEqual(within('c'), [undefined, undefined]);
+    assert.deepEqual(within('d'), [true, false]);
+    assert.deepEqual(within('e'), [false, false]);
+    assert.deepEqual(within('f'), [undefined, undefined]);
+    assert.deepEqual(within('missing'), [undefined, undefined]);
+  });
   // 잠금 파일 버전이 있으면 범위보다 먼저 보고, 읽지 못하거나 안팎이 섞이면 모른다.
-  const locked = await readWith({
+  await withDependencies({
     'package.json': JSON.stringify({ dependencies: { a: '^4.0.0', b: '^4.0.0', c: '^4.0.0' } }),
     'yarn.lock': 'a@^4.0.0:\n  version "4.2.1"\n\nb@^4.0.0:\n  version "4.2.1"\n\nb@^4.3.0:\n  version "4.5.1"\n\nc@^4.0.0:\n  version "4.5.1-beta.1"\n',
+  }, (locked) => {
+    assert.deepEqual([locked.versionWithin('a', '4.3.0', '7.0.0'), locked.versionWithin('a', '0.0.0', '4.3.0')], [false, true]);
+    assert.equal(locked.versionWithin('b', '4.3.0', '7.0.0'), undefined);
+    assert.equal(locked.versionWithin('c', '4.3.0', '7.0.0'), undefined);
   });
-  assert.deepEqual([locked.versionWithin('a', '4.3.0', '7.0.0'), locked.versionWithin('a', '0.0.0', '4.3.0')], [false, true]);
-  assert.equal(locked.versionWithin('b', '4.3.0', '7.0.0'), undefined);
-  assert.equal(locked.versionWithin('c', '4.3.0', '7.0.0'), undefined);
-  const encapsulate = async (dependencies: Record<string, string>): Promise<unknown> => detectFrameworks(await readWith({ 'package.json': JSON.stringify({ dependencies: { fastify: '5.2.0', ...dependencies } }) })).fastify?.pluginEncapsulate;
+  const encapsulate = async (dependencies: Record<string, string>): Promise<unknown> => {
+    let support: unknown;
+    await withDependencies({ 'package.json': JSON.stringify({ dependencies: { fastify: '5.2.0', ...dependencies } }) }, (read) => { support = detectFrameworks(read).fastify?.pluginEncapsulate(); });
+    return support;
+  };
   assert.equal(await encapsulate({ 'fastify-plugin': '^4.3.0' }), 'honored');
   assert.equal(await encapsulate({ 'fastify-plugin': '6.0.1' }), 'honored');
   assert.equal(await encapsulate({ 'fastify-plugin': '~4.2.0' }), 'ignored');
@@ -112,6 +137,50 @@ test('versionWithin은 잠금 파일 버전을, 없으면 선언 범위의 구�
   assert.equal(await encapsulate({ 'fastify-plugin': '^4.0.0' }), undefined);
   assert.equal(await encapsulate({ 'fastify-plugin': '^7.0.0' }), undefined);
   assert.equal(await encapsulate({}), undefined);
+});
+
+test('versionWithin은 workspace의 중첩 설치·모든 importer·루트 밖 package.json까지 보고 버전이 섞이면 모른다', async () => {
+  // 실제 npm workspace(루트 ^4.5.1, packages/api 4.2.1 고정)에서 packages/api의 파일은 fastify-plugin 4.2.1로 풀린다(7c7d908은 루트만 봐 4.5.1로 판정).
+  const root = JSON.stringify({ name: 'mono', private: true, workspaces: ['packages/*'], dependencies: { fastify: '^4.29.1', 'fastify-plugin': '^4.5.1' } });
+  const api = JSON.stringify({ name: 'api', dependencies: { fastify: '^4.29.1', 'fastify-plugin': '4.2.1' } });
+  const honored = (read: Awaited<ReturnType<typeof readProjectDependencies>>): boolean | undefined => read.versionWithin('fastify-plugin', '4.3.0', '7.0.0');
+  const npm = JSON.stringify({ lockfileVersion: 3, packages: { 'node_modules/fastify-plugin': { version: '4.5.1' }, 'packages/api/node_modules/fastify-plugin': { version: '4.2.1' } } });
+  await withDependencies({ 'package.json': root, 'package-lock.json': npm }, (read) => assert.equal(honored(read), undefined));
+  const pnpm = ["lockfileVersion: '9.0'", 'importers:', '  .:', '    dependencies:', '      fastify-plugin:', '        specifier: ^4.5.1', '        version: 4.5.1',
+    '  packages/api:', '    dependencies:', '      fastify-plugin:', '        specifier: 4.2.1', '        version: 4.2.1', ''].join('\n');
+  await withDependencies({ 'package.json': root, 'pnpm-lock.yaml': pnpm }, (read) => assert.equal(honored(read), undefined));
+  await withDependencies({ 'package.json': root, 'packages/api/package.json': api }, (read) => assert.equal(honored(read), undefined));
+  const bun = '{ "packages": { "fastify-plugin": ["fastify-plugin@4.5.1", "", {}], "api/fastify-plugin": ["fastify-plugin@4.2.1", "", {}] } }';
+  await withDependencies({ 'package.json': root, 'bun.lock': bun }, (read) => assert.equal(honored(read), undefined));
+  const legacy = JSON.stringify({ lockfileVersion: 1, dependencies: { 'fastify-plugin': { version: '4.5.1' }, other: { version: '1.0.0', dependencies: { 'fastify-plugin': { version: '4.2.1' } } } } });
+  await withDependencies({ 'package.json': root, 'package-lock.json': legacy }, (read) => assert.equal(honored(read), undefined));
+  // 루트 잠금 파일이 중첩 패키지를 담지 않아도(그 패키지가 따로 설치됨) 그 선언이 섞이면 모른다.
+  const rootOnly = JSON.stringify({ lockfileVersion: 3, packages: { 'node_modules/fastify-plugin': { version: '4.5.1' } } });
+  await withDependencies({ 'package.json': root, 'package-lock.json': rootOnly, 'packages/api/package.json': api }, (read) => assert.equal(honored(read), undefined));
+  // 모두 4.3.0 이상이면 그대로 읽는다(중첩 선언이 잠금 파일 버전과 같은 쪽).
+  const agreeing = JSON.stringify({ lockfileVersion: 3, packages: { 'node_modules/fastify-plugin': { version: '4.5.1' }, 'packages/api/node_modules/fastify-plugin': { version: '5.1.0' } } });
+  await withDependencies({ 'package.json': root, 'package-lock.json': agreeing, 'packages/api/package.json': JSON.stringify({ dependencies: { 'fastify-plugin': '^5.0.0' } }) },
+    (read) => assert.equal(honored(read), true));
+  // 루트 밖 package.json을 읽지 못하거나 걷기에 symlink가 있으면 숨은 선언이 있을 수 있어 모른다.
+  await withDependencies({ 'package.json': root, 'package-lock.json': agreeing, 'packages/api/package.json': '{' }, (read) => assert.equal(honored(read), undefined));
+  assert.deepEqual(lockedVersionsAnywhere('package-lock.json', npm, 'fastify-plugin'), ['4.5.1', '4.2.1']);
+  assert.deepEqual(lockedVersions('package-lock.json', npm, 'fastify-plugin'), ['4.5.1']);
+  assert.deepEqual(lockedVersionsAnywhere('pnpm-lock.yaml', 'dependencies:\n  fastify-plugin: 4.5.0\n', 'fastify-plugin'), ['4.5.0']);
+  assert.deepEqual(lockedVersionsAnywhere('pnpm-lock.yaml', ': : :', 'fastify-plugin'), []);
+  assert.deepEqual(lockedVersionsAnywhere('package-lock.json', '{', 'fastify-plugin'), []);
+});
+
+test('versionWithin은 루트 밖 package.json을 찾는 걷기가 symlink를 만나면 모른다', { skip: process.platform === 'win32' }, async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'tsograph-deps-')));
+  try {
+    writeFileSync(join(root, 'package.json'), JSON.stringify({ dependencies: { 'fastify-plugin': '^4.5.1' } }));
+    mkdirSync(join(root, 'real'));
+    symlinkSync(join(root, 'real'), join(root, 'linked'));
+    const read = await readProjectDependencies(createNodeFileSystem(), root);
+    assert.equal(read.versionWithin('fastify-plugin', '4.3.0', '7.0.0'), undefined);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test('yarn 머리 줄의 여러 키·따옴표·scope 이름과 버전 없는 항목을 이름마다 그대로 가린다', () => {

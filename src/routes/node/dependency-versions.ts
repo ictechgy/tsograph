@@ -1,5 +1,6 @@
 /**
- * 프로젝트 루트의 `package.json`과 잠금 파일에서 의존성의 주 버전을 읽는다.
+ * 프로젝트 루트의 `package.json`과 잠금 파일에서 의존성의 주 버전을 읽는다(버전 구간 판정은 루트 밖 `package.json`과 잠금 파일의 중첩
+ * 설치까지 본다 — {@link ProjectDependencies.versionWithin}).
  *
  * 경로 문법이 주 버전마다 다른 프레임워크(Express 4의 path-to-regexp 0.1과 Express 5의 8, @koa/router 13의 6과 14의 8)는
  * 설치된 주 버전을 알아야 한다. 잠금 파일(프로젝트 루트의 `package-lock.json`·`npm-shrinkwrap.json`·`pnpm-lock.yaml`·
@@ -10,6 +11,8 @@
 import { parse as parseYaml } from 'yaml';
 
 import type { CommandFileSystem } from '../../cli/file-system.ts';
+import { readBoundedConfigText } from '../../graph/bounded-config-reader.ts';
+import { collectProjectFiles } from '../../schema/project-files.ts';
 import { lookupEntry } from '../project-scan.ts';
 import { readTextFile } from '../text-file.ts';
 
@@ -22,13 +25,20 @@ const DEPENDENCY_FIELDS = ['dependencies', 'devDependencies', 'peerDependencies'
 /** 프로젝트 루트에서 읽는 잠금 파일 이름이다(이 순서로 근거를 모은다). */
 const LOCKFILE_NAMES = ['package-lock.json', 'npm-shrinkwrap.json', 'pnpm-lock.yaml', 'yarn.lock', 'bun.lock'] as const;
 
+/** 패키지 이름 → 설치 버전 목록 조회 함수다. */
+type VersionLookup = (name: string) => readonly string[];
+
 /**
- * 잠금 파일 하나에서 패키지 이름의 최상위 설치 버전 목록을 찾는 조회 함수다.
+ * 잠금 파일 하나의 조회 함수다. `top`은 프로젝트 루트에서 풀리는 최상위 설치 버전(npm `node_modules/<이름>`, pnpm 루트 importer),
+ * `anywhere`는 잠금 파일 어디에 있든 모든 설치 버전(중첩 `node_modules/<이름>`, 모든 workspace importer)이다.
  *
  * npm·pnpm·yarn 잠금 파일은 한 번만 파싱·스캔해 만들고 이름마다 조회만 한다. 프레임워크마다 처음부터 다시 파싱하면
  * 수 MiB pnpm 잠금 파일에서 확인할 프레임워크 수만큼(최대 5번) YAML 파싱 시간이 곱해진다.
  */
-type LockfileIndex = (name: string) => readonly string[];
+interface LockfileIndex {
+  readonly top: VersionLookup;
+  readonly anywhere: VersionLookup;
+}
 
 /** yarn 잠금 파일 항목 하나(머리 줄의 키 목록과 그 아래 첫 `version` 값)다. */
 interface YarnEntry {
@@ -53,8 +63,10 @@ export interface ProjectDependencies {
   /** 이름 → 확정한 주 버전(잠금 파일 우선). 모르면 없다. */
   majorOf(name: string): number | undefined;
   /**
-   * 설치될 수 있는 버전이 모두 `[low, high)` 안이면 true, 모두 밖이면 false, 정하지 못하면 undefined다. 잠금 파일의 최상위 설치
-   * 버전이 있으면 그 버전들로, 없으면 선언 범위(정확한 버전·`^`·`~`)가 허용하는 구간으로 판단한다({@link rangeBounds}).
+   * 프로젝트 어디서든 설치될 수 있는 버전이 모두 `[low, high)` 안이면 true, 모두 밖이면 false, 정하지 못하면 undefined다. 후보는
+   * 잠금 파일 어디에든 있는 설치 버전(중첩 `node_modules`, 모든 workspace importer — 없으면 루트 선언 범위)과, 루트 밖 모든
+   * `package.json`의 선언 범위다({@link decideWithin}). workspace 패키지가 다른 버전을 고정하면 그 패키지의 파일은 그 버전으로 풀리므로
+   * 루트 것만 보면 안 된다. 루트 밖 `package.json`은 처음 물을 때 한 번 찾는다.
    */
   versionWithin(name: string, low: string, high: string): boolean | undefined;
 }
@@ -78,6 +90,7 @@ export async function readProjectDependencies(fileSystem: CommandFileSystem, pro
     if (text !== undefined) lockfiles.push(lazyLockfileIndex(name, text));
   }
   const cache = new Map<string, number | undefined>();
+  let nested: NestedDeclarations | undefined;
   return {
     manifest: manifest.state,
     declared,
@@ -85,32 +98,71 @@ export async function readProjectDependencies(fileSystem: CommandFileSystem, pro
       if (!cache.has(name)) cache.set(name, decideMajor(name, declared.get(name), lockfiles));
       return cache.get(name);
     },
-    versionWithin: (name, low, high) => decideWithin(lockfiles.flatMap((lookup) => lookup(name)), declared.get(name), parseVersion(low)!, parseVersion(high)!),
+    versionWithin: (name, low, high) => {
+      nested ??= nestedDeclarations(project);
+      const candidates = { locked: lockfiles.flatMap((lookup) => lookup.anywhere(name)), range: declared.get(name), nested: nested(name) };
+      return decideWithin(candidates, parseVersion(low)!, parseVersion(high)!);
+    },
   };
 }
 
+/** 이름 → 루트 밖 `package.json`들이 선언한 범위 목록(찾기가 불완전하거나 읽지 못한 `package.json`이 있으면 undefined)이다. */
+type NestedDeclarations = (name: string) => readonly string[] | undefined;
+
 /**
- * 설치될 수 있는 버전이 구간 `[low, high)` 안인지 정한다. 잠금 파일 버전이 하나라도 있으면 그 버전들만 본다(하나라도 읽지 못하거나
- * 안팎이 섞이면 모른다). 없으면 선언 범위의 구간이 통째로 안이면 true, 통째로 밖이면 false다.
+ * 루트 밖 `package.json`을 모두 찾아 의존성 선언을 읽는다(한 번만 걷는다). 소스 걷기와 같은 규칙(`node_modules`·`dist` 같은 이름과 점
+ * 디렉터리는 건너뛰고 symlink는 따라가지 않는다)이고, 걷기가 상한에 걸리거나 읽지 못한 디렉터리·따라가지 않은 symlink·금지 문자 이름이
+ * 있거나, 찾은 `package.json`을 읽지 못하면 다른 선언이 숨어 있을 수 있어 모든 이름에 undefined다.
  *
- * @param locked 잠금 파일의 최상위 설치 버전
- * @param range 선언 범위
+ * @param project 프로젝트 realpath
+ * @returns 조회 함수
+ */
+function nestedDeclarations(project: string): NestedDeclarations {
+  const walk = collectProjectFiles(project, { includeFile: (name) => name === 'package.json', excludedDirectories: new Set() });
+  if (walk.truncated || walk.unreadableDirectories > 0 || walk.skippedSymlinks > 0 || walk.unsafeNames > 0) return () => undefined;
+  const manifests: Map<string, string>[] = [];
+  for (const [path, absolute] of walk.files) {
+    if (path === 'package.json') continue;
+    const read = readBoundedConfigText(absolute, MAX_MANIFEST_BYTES, { noFollow: true });
+    const ranges = read.ok ? declaredRanges(read.text) : undefined;
+    if (ranges === undefined) return () => undefined;
+    manifests.push(ranges);
+  }
+  return (name) => manifests.flatMap((ranges) => (ranges.has(name) ? [ranges.get(name)!] : []));
+}
+
+/** 설치될 수 있는 버전의 근거다. */
+interface VersionCandidates {
+  /** 잠금 파일 어디에든 있는 설치 버전 */
+  readonly locked: readonly string[];
+  /** 루트 `package.json`의 선언 범위 */
+  readonly range: string | undefined;
+  /** 루트 밖 `package.json`의 선언 범위(모르면 undefined) */
+  readonly nested: readonly string[] | undefined;
+}
+
+/**
+ * 설치될 수 있는 버전이 구간 `[low, high)` 안인지 정한다. 후보 구간은 잠금 파일 버전(하나라도 있으면 루트 선언 범위 대신 쓴다 — 잠금
+ * 파일이 그 선언을 푼 결과다)과 루트 밖 선언 범위다(그 패키지가 루트 잠금 파일 밖에서 설치됐을 수 있어 늘 넣는다). 후보가 모두 구간 안이면
+ * true, 모두 밖이면 false, 섞이거나 읽지 못한 후보가 있거나 후보가 없으면 undefined다.
+ *
+ * @param candidates 버전 근거
  * @param low 구간 아래(포함)
  * @param high 구간 위(제외)
  * @returns 안이면 true, 밖이면 false, 모르면 undefined
  */
-function decideWithin(locked: readonly string[], range: string | undefined, low: Version, high: Version): boolean | undefined {
-  if (locked.length > 0) {
-    const inside = locked.map((text) => {
-      const version = parseVersion(text);
-      return version === undefined ? undefined : compareVersions(version, low) >= 0 && compareVersions(version, high) < 0;
-    });
-    return inside.every((value) => value === true) ? true : inside.every((value) => value === false) ? false : undefined;
-  }
-  const bounds = range === undefined ? undefined : rangeBounds(range);
-  if (bounds === undefined) return undefined;
-  if (compareVersions(bounds.low, low) >= 0 && compareVersions(bounds.high, high) <= 0) return true;
-  return compareVersions(bounds.high, low) <= 0 || compareVersions(bounds.low, high) >= 0 ? false : undefined;
+function decideWithin(candidates: VersionCandidates, low: Version, high: Version): boolean | undefined {
+  if (candidates.nested === undefined) return undefined;
+  const points = candidates.locked.map((text) => {
+    const version = parseVersion(text);
+    return version === undefined ? undefined : { low: version, high: [version[0], version[1], version[2] + 1] as Version };
+  });
+  const declared = candidates.locked.length > 0 || candidates.range === undefined ? [] : [candidates.range];
+  const intervals = [...points, ...[...declared, ...candidates.nested].map(rangeBounds)];
+  if (intervals.length === 0 || intervals.some((bounds) => bounds === undefined)) return undefined;
+  const inside = intervals.map((bounds) => compareVersions(bounds!.low, low) >= 0 && compareVersions(bounds!.high, high) <= 0);
+  const outside = intervals.map((bounds) => compareVersions(bounds!.high, low) <= 0 || compareVersions(bounds!.low, high) >= 0);
+  return inside.every(Boolean) ? true : outside.every(Boolean) ? false : undefined;
 }
 
 /**
@@ -216,7 +268,10 @@ export function declaredRanges(text: string): Map<string, string> | undefined {
  */
 function lazyLockfileIndex(file: string, text: string): LockfileIndex {
   let index: LockfileIndex | undefined;
-  return (name) => (index ??= indexLockfile(file, text))(name);
+  return {
+    top: (name) => (index ??= indexLockfile(file, text)).top(name),
+    anywhere: (name) => (index ??= indexLockfile(file, text)).anywhere(name),
+  };
 }
 
 /**
@@ -228,7 +283,7 @@ function lazyLockfileIndex(file: string, text: string): LockfileIndex {
  * @returns 주 버전 또는 undefined
  */
 function decideMajor(name: string, range: string | undefined, lockfiles: readonly LockfileIndex[]): number | undefined {
-  const majors = new Set(lockfiles.flatMap((lookup) => lookup(name)).map(majorOfVersion).filter((major) => major !== undefined));
+  const majors = new Set(lockfiles.flatMap((lookup) => lookup.top(name)).map(majorOfVersion).filter((major) => major !== undefined));
   if (majors.size === 1) return [...majors][0];
   if (majors.size > 1) return undefined;
   return range === undefined ? undefined : majorOfRange(range);
@@ -269,7 +324,19 @@ export function majorOfRange(range: string): number | undefined {
  * @returns 버전 목록
  */
 export function lockedVersions(file: string, text: string, name: string): string[] {
-  return [...indexLockfile(file, text)(name)];
+  return [...indexLockfile(file, text).top(name)];
+}
+
+/**
+ * 잠금 파일 어디에든(중첩 `node_modules`, 모든 workspace importer) 있는 패키지의 설치 버전을 뽑는다.
+ *
+ * @param file 파일 이름
+ * @param text 텍스트
+ * @param name 패키지 이름
+ * @returns 버전 목록
+ */
+export function lockedVersionsAnywhere(file: string, text: string, name: string): string[] {
+  return [...indexLockfile(file, text).anywhere(name)];
 }
 
 /**
@@ -285,12 +352,16 @@ export function lockedVersions(file: string, text: string, name: string): string
 function indexLockfile(file: string, text: string): LockfileIndex {
   if (file === 'package-lock.json' || file === 'npm-shrinkwrap.json') return npmIndex(text);
   if (file === 'pnpm-lock.yaml') return pnpmIndex(text);
-  if (file === 'yarn.lock') return yarnIndex(text);
-  return (name) => bunVersions(text, name);
+  if (file === 'yarn.lock') {
+    const lookup = yarnIndex(text);
+    return { top: lookup, anywhere: lookup };
+  }
+  return { top: (name) => bunVersions(text, name, false), anywhere: (name) => bunVersions(text, name, true) };
 }
 
 /**
- * npm 잠금 파일(v2+ `packages["node_modules/<name>"]`, v1 `dependencies`)의 조회 함수다.
+ * npm 잠금 파일(v2+ `packages["node_modules/<name>"]`, v1 `dependencies`)의 조회 함수다. `anywhere`는 v2+의 중첩 키
+ * (`packages/api/node_modules/<name>`, `node_modules/a/node_modules/<name>`)와 v1의 중첩 `dependencies`까지 모은다.
  *
  * @param text 텍스트
  * @returns 조회 함수
@@ -301,22 +372,48 @@ function npmIndex(text: string): LockfileIndex {
     parsed = JSON.parse(text);
   } catch {
     // 깨진 잠금 파일은 근거로 쓰지 않는다(package.json 범위로 판단한다).
-    return () => [];
+    return { top: () => [], anywhere: () => [] };
   }
   const document = isRecord(parsed) ? parsed : {};
   const packages = isRecord(document['packages']) ? document['packages'] : {};
   const dependencies = isRecord(document['dependencies']) ? document['dependencies'] : {};
-  return (name) => {
-    const entry = packages[`node_modules/${name}`];
-    if (isRecord(entry) && typeof entry['version'] === 'string') return [entry['version']];
-    const legacy = dependencies[name];
-    return isRecord(legacy) && typeof legacy['version'] === 'string' ? [legacy['version']] : [];
+  const versionOf = (entry: unknown): string[] => (isRecord(entry) && typeof entry['version'] === 'string' ? [entry['version']] : []);
+  return {
+    top: (name) => {
+      const entry = packages[`node_modules/${name}`];
+      return isRecord(entry) && typeof entry['version'] === 'string' ? [entry['version']] : versionOf(dependencies[name]);
+    },
+    anywhere: (name) => [
+      ...Object.entries(packages).flatMap(([key, entry]) => (key === `node_modules/${name}` || key.endsWith(`/node_modules/${name}`) ? versionOf(entry) : [])),
+      ...legacyVersions(dependencies, name),
+    ],
   };
 }
 
 /**
- * pnpm 잠금 파일의 루트 importer(v6+) 또는 최상위 `dependencies`(v5) 조회 함수다. 의존성 섹션 네 개만 남겨
- * `packages`·`snapshots` 같은 큰 부분은 파싱 뒤 버린다.
+ * npm v1 잠금 파일의 중첩 `dependencies` 트리에서 이름의 버전을 모두 모은다(재귀 없이 걷는다).
+ *
+ * @param dependencies 최상위 `dependencies`
+ * @param name 패키지 이름
+ * @returns 버전 목록
+ */
+function legacyVersions(dependencies: Record<string, unknown>, name: string): string[] {
+  const versions: string[] = [];
+  const pending: Record<string, unknown>[] = [dependencies];
+  while (pending.length > 0) {
+    const level = pending.pop()!;
+    for (const [key, entry] of Object.entries(level)) {
+      if (!isRecord(entry)) continue;
+      if (key === name && typeof entry['version'] === 'string') versions.push(entry['version']);
+      if (isRecord(entry['dependencies'])) pending.push(entry['dependencies']);
+    }
+  }
+  return versions;
+}
+
+/**
+ * pnpm 잠금 파일의 루트 importer(v6+) 또는 최상위 `dependencies`(v5) 조회 함수다. `anywhere`는 모든 importer(workspace 패키지)를
+ * 본다. 의존성 섹션 네 개만 남겨 `packages`·`snapshots` 같은 큰 부분은 파싱 뒤 버린다.
  *
  * @param text 텍스트
  * @returns 조회 함수
@@ -327,17 +424,19 @@ function pnpmIndex(text: string): LockfileIndex {
     parsed = parseYaml(text, { maxAliasCount: 100 });
   } catch {
     // 깨진 잠금 파일은 근거로 쓰지 않는다.
-    return () => [];
+    return { top: () => [], anywhere: () => [] };
   }
   const document = isRecord(parsed) ? parsed : {};
   const importers = isRecord(document['importers']) ? document['importers'] : {};
-  const root = isRecord(importers['.']) ? importers['.'] : document;
-  const sections = DEPENDENCY_FIELDS.map((field) => root[field]).filter(isRecord);
-  return (name) => sections.flatMap((section) => {
+  const sectionsOf = (importer: Record<string, unknown>): Record<string, unknown>[] => DEPENDENCY_FIELDS.map((field) => importer[field]).filter(isRecord);
+  const rootSections = sectionsOf(isRecord(importers['.']) ? importers['.'] : document);
+  const allSections = Object.keys(importers).length > 0 ? Object.values(importers).filter(isRecord).flatMap(sectionsOf) : rootSections;
+  const lookup = (sections: readonly Record<string, unknown>[]): VersionLookup => (name) => sections.flatMap((section) => {
     const entry = section[name];
     const version = isRecord(entry) ? entry['version'] : entry;
     return typeof version === 'string' ? [version.replace(/\(.*$/u, '')] : [];
   });
+  return { top: lookup(rootSections), anywhere: lookup(allSections) };
 }
 
 /**
@@ -347,7 +446,7 @@ function pnpmIndex(text: string): LockfileIndex {
  * @param text 텍스트
  * @returns 조회 함수
  */
-function yarnIndex(text: string): LockfileIndex {
+function yarnIndex(text: string): VersionLookup {
   const entries: YarnEntry[] = [];
   let keys: readonly string[] | undefined;
   for (const line of text.split('\n')) {
@@ -368,15 +467,17 @@ function yarnIndex(text: string): LockfileIndex {
 }
 
 /**
- * bun 텍스트 잠금 파일의 `"<name>": ["<name>@x.y.z", …]` 항목이다.
+ * bun 텍스트 잠금 파일의 `"<name>": ["<name>@x.y.z", …]` 항목이다. `nested`면 workspace·중첩 설치 키(`"api/<name>"`)도 모은다.
  *
  * @param text 텍스트
  * @param name 패키지 이름
+ * @param nested 중첩 키도 모을지
  * @returns 버전 목록
  */
-function bunVersions(text: string, name: string): string[] {
+function bunVersions(text: string, name: string, nested: boolean): string[] {
   const escaped = name.replace(/[.*+?^${}()|[\]\\/]/gu, '\\$&');
-  const pattern = new RegExp(`"${escaped}": \\["${escaped}@(\\d+\\.\\d+\\.\\d+[^"]*)"`, 'gu');
+  const key = nested ? `"(?:[^"\\n]*/)?${escaped}"` : `"${escaped}"`;
+  const pattern = new RegExp(`${key}: \\["${escaped}@(\\d+\\.\\d+\\.\\d+[^"]*)"`, 'gu');
   return [...text.matchAll(pattern)].map((match) => match[1]!);
 }
 

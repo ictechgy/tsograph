@@ -22,7 +22,7 @@ import type { HttpMethod, PathAnchor, RouteDeclMethod } from '../../exchange/bri
 import { fastifyPluginEffect, skipOverrideOf, type SkipOverride } from './fastify-skip-override.ts';
 import { eventsByInstance, type FlatProvided, type FlatRoute, type FrameworkRoutes } from './flat-route.ts';
 import { compileFindMyWayPath, type FindMyWayOptions } from './fmw-path.ts';
-import type { FastifyPluginEncapsulate } from './node-frameworks.ts';
+import type { FastifyPluginEncapsulateLookup } from './node-frameworks.ts';
 import type { NodeProject } from './node-project.ts';
 import { type CompiledPath, prefixTemplates } from './path-model.ts';
 import type { FrameworkAdapter, InstanceSpec, InterpreterContext } from './router-interpreter.ts';
@@ -55,7 +55,7 @@ const MEMBER_NAMES: ReadonlySet<string> = new Set([...SHORTHAND, 'route', 'regis
  * @param pluginEncapsulate 설치될 수 있는 `fastify-plugin`이 `encapsulate` 옵션을 읽는지
  * @returns 어댑터
  */
-export function fastifyAdapterFor(pluginEncapsulate: FastifyPluginEncapsulate): FrameworkAdapter {
+export function fastifyAdapterFor(pluginEncapsulate: FastifyPluginEncapsulateLookup): FrameworkAdapter {
   return {
     framework: 'fastify',
     memberNames: MEMBER_NAMES,
@@ -149,7 +149,7 @@ function effectiveOption(sources: unknown, grammar: PrefixGrammar): boolean | un
  * @param context 문맥
  * @param pluginEncapsulate 설치될 수 있는 `fastify-plugin`이 `encapsulate` 옵션을 읽는지
  */
-function fastifyRecord(target: RouterTarget, member: string, call: ts.CallExpression, site: EventSite, context: InterpreterContext, pluginEncapsulate: FastifyPluginEncapsulate): void {
+function fastifyRecord(target: RouterTarget, member: string, call: ts.CallExpression, site: EventSite, context: InterpreterContext, pluginEncapsulate: FastifyPluginEncapsulateLookup): void {
   if (SHORTHAND.has(member)) return recordShorthand(target, member, call, site, context);
   if (member === 'route' && call.arguments[0] !== undefined) return recordRouteOptions(target, call.arguments[0], call, site, context);
   if (member === 'register' && call.arguments[0] !== undefined) recordRegister(target, call, site, context, pluginEncapsulate);
@@ -271,7 +271,7 @@ function emitRoute(target: RouterTarget, verbs: readonly string[], path: PathArg
  * @param context 문맥
  * @param pluginEncapsulate 설치될 수 있는 `fastify-plugin`이 `encapsulate` 옵션을 읽는지
  */
-function recordRegister(target: RouterTarget, call: ts.CallExpression, site: EventSite, context: InterpreterContext, pluginEncapsulate: FastifyPluginEncapsulate): void {
+function recordRegister(target: RouterTarget, call: ts.CallExpression, site: EventSite, context: InterpreterContext, pluginEncapsulate: FastifyPluginEncapsulateLookup): void {
   const [pluginArgument, options] = call.arguments;
   const prefixLookup = options === undefined ? { kind: 'absent' as const } : context.lookupProperty(options, 'prefix', site.frame);
   const prefix: PathArgument | undefined = prefixLookup.kind === 'found' ? { value: context.resolvePath(prefixLookup.expression, prefixLookup.frame), node: prefixLookup.expression } : prefixLookup.kind === 'unknown' ? { value: { kind: 'unknown' }, node: options! } : undefined;
@@ -306,7 +306,7 @@ function recordRegister(target: RouterTarget, call: ts.CallExpression, site: Eve
  * @param pluginEncapsulate 설치될 수 있는 `fastify-plugin`이 `encapsulate` 옵션을 읽는지
  * @returns 건너뜀·안 건너뜀·모름
  */
-function wrappedSkipOverride(context: InterpreterContext, plugin: UnwrappedPlugin, wrapper: ts.CallExpression, fn: ts.SignatureDeclaration, call: ts.CallExpression, pluginEncapsulate: FastifyPluginEncapsulate): SkipOverride {
+function wrappedSkipOverride(context: InterpreterContext, plugin: UnwrappedPlugin, wrapper: ts.CallExpression, fn: ts.SignatureDeclaration, call: ts.CallExpression, pluginEncapsulate: FastifyPluginEncapsulateLookup): SkipOverride {
   const effect = fastifyPluginEffect(context, wrapper, pluginEncapsulate);
   if (effect !== 'encapsulate') return effect === 'skip' ? 'yes' : 'unknown';
   return skipOverrideOf(context, plugin.symbols, fn, call, pluginEncapsulate) === 'no' ? 'no' : 'unknown';

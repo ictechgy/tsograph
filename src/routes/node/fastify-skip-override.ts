@@ -26,7 +26,7 @@
 
 import ts from 'typescript';
 
-import type { FastifyPluginEncapsulate } from './node-frameworks.ts';
+import type { FastifyPluginEncapsulateLookup } from './node-frameworks.ts';
 import { isNodeTestPath } from './node-project.ts';
 import type { InterpreterContext } from './router-interpreter.ts';
 import { calleeFromPackage, resolveAlias, symbolAt, unwrap } from './symbols.ts';
@@ -63,7 +63,7 @@ export function skipOverrideWork(): number {
 /** 프로젝트 전체에서 한 번 모은, skip-override를 바꿀 수 있는 구문 자리와 질의 메모다. */
 interface SkipCensus {
   /** 설치될 수 있는 `fastify-plugin`이 `encapsulate` 옵션을 읽는지 */
-  readonly pluginEncapsulate: FastifyPluginEncapsulate;
+  readonly pluginEncapsulate: FastifyPluginEncapsulateLookup;
   /** 이름별로 모은, 바인딩(식별자·속성 접근)의 값이 쓰이거나 흘러가는 자리 */
   readonly usesByName: ReadonlyMap<string, readonly ts.Expression[]>;
   /** import 지정자의 지역 이름 */
@@ -126,7 +126,7 @@ const symbolMemo = new WeakMap<ts.Node, ts.Symbol | null>();
  * @param pluginEncapsulate 설치될 수 있는 `fastify-plugin`이 `encapsulate` 옵션을 읽는지(해석 한 번 동안 같다)
  * @returns 건너뜀·안 건너뜀·모름
  */
-export function skipOverrideOf(context: InterpreterContext, chain: ReadonlySet<ts.Symbol>, fn: ts.SignatureDeclaration, call: ts.Node, pluginEncapsulate: FastifyPluginEncapsulate): SkipOverride {
+export function skipOverrideOf(context: InterpreterContext, chain: ReadonlySet<ts.Symbol>, fn: ts.SignatureDeclaration, call: ts.Node, pluginEncapsulate: FastifyPluginEncapsulateLookup): SkipOverride {
   const census = censusOf(context, pluginEncapsulate);
   const checker = context.checker;
   const tracked = trackedSymbols(checker, chain, fn);
@@ -419,7 +419,7 @@ function resolvedSymbol(checker: ts.TypeChecker, node: ts.Expression): ts.Symbol
  * @param pluginEncapsulate 설치될 수 있는 `fastify-plugin`이 `encapsulate` 옵션을 읽는지(처음 만들 때 담는다)
  * @returns census
  */
-function censusOf(context: InterpreterContext, pluginEncapsulate: FastifyPluginEncapsulate): SkipCensus {
+function censusOf(context: InterpreterContext, pluginEncapsulate: FastifyPluginEncapsulateLookup): SkipCensus {
   const cached = censuses.get(context);
   if (cached !== undefined) return cached;
   const census = buildCensus(context, pluginEncapsulate);
@@ -434,7 +434,7 @@ function censusOf(context: InterpreterContext, pluginEncapsulate: FastifyPluginE
  * @param pluginEncapsulate 설치될 수 있는 `fastify-plugin`이 `encapsulate` 옵션을 읽는지
  * @returns census
  */
-function buildCensus(context: InterpreterContext, pluginEncapsulate: FastifyPluginEncapsulate): SkipCensus {
+function buildCensus(context: InterpreterContext, pluginEncapsulate: FastifyPluginEncapsulateLookup): SkipCensus {
   const usesByName = new Map<string, ts.Expression[]>();
   const aliasNames: ts.Identifier[] = [];
   const moduleExports = new Map<ts.SourceFile, ts.Expression[]>();
@@ -893,12 +893,13 @@ export type FastifyPluginEffect = 'skip' | 'encapsulate' | 'unknown';
  * @param pluginEncapsulate 설치될 수 있는 `fastify-plugin`이 `encapsulate` 옵션을 읽는지
  * @returns 쓰는 값
  */
-export function fastifyPluginEffect(context: InterpreterContext, call: ts.CallExpression, pluginEncapsulate: FastifyPluginEncapsulate): FastifyPluginEffect {
+export function fastifyPluginEffect(context: InterpreterContext, call: ts.CallExpression, pluginEncapsulate: FastifyPluginEncapsulateLookup): FastifyPluginEffect {
   const [fn, options] = call.arguments;
   if ((fn !== undefined && ts.isSpreadElement(fn)) || (options !== undefined && ts.isSpreadElement(options))) return 'unknown';
   const encapsulate = options === undefined ? 'skip' : encapsulateOption(context, unwrap(options));
   if (encapsulate !== 'encapsulate') return encapsulate;
-  return pluginEncapsulate === 'honored' ? 'encapsulate' : pluginEncapsulate === 'ignored' ? 'skip' : 'unknown';
+  const support = pluginEncapsulate();
+  return support === 'honored' ? 'encapsulate' : support === 'ignored' ? 'skip' : 'unknown';
 }
 
 /**

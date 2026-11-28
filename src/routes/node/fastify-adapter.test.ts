@@ -882,3 +882,28 @@ test('다른 파일의 fastify-plugin 참 쓰기와 encapsulate: true 거짓 쓰
   assert.deepEqual(factLines(await scanNodeProject(project(false))), ['GET root /across strict']);
   assert.deepEqual(factLines(await scanNodeProject(project(true))), ['GET root {dynamic} - dynamic{"templatePrefixes":["/"]}']);
 });
+
+test('workspace 패키지가 루트와 다른 fastify-plugin을 고정하면 encapsulate: true가 무엇을 쓰는지 몰라 접두사를 모르는 값으로 본다', async () => {
+  // 실제 npm workspace(루트 ^4.5.1, packages/api 4.2.1)에서 packages/api/app.js는 fastify-plugin 4.2.1로 풀려 `/enc`를 등록한다(fastify 4.29.1 실행).
+  // 7c7d908은 루트 선언·최상위 잠금 버전만 봐 `/encap/enc`를 냈다.
+  const project = (extra: Record<string, string>): Record<string, string> => ({
+    'package.json': JSON.stringify({ name: 'mono', private: true, workspaces: ['packages/*'], dependencies: { fastify: '^4.29.1', 'fastify-plugin': '^4.5.1' } }),
+    'packages/api/package.json': JSON.stringify({ name: 'api', dependencies: { fastify: '^4.29.1', 'fastify-plugin': '4.2.1' } }),
+    'packages/api/app.js': [
+      "const Fastify = require('fastify');",
+      "const fp = require('fastify-plugin');",
+      'const app = Fastify();',
+      "async function enc(a) { a.get('/enc', async () => 'e'); }",
+      "app.register(fp(enc, { encapsulate: true }), { prefix: '/encap' });",
+      'module.exports = app;',
+    ].join('\n'),
+    ...extra,
+  });
+  const npm = JSON.stringify({ lockfileVersion: 3, packages: { 'node_modules/fastify': { version: '4.29.1' }, 'node_modules/fastify-plugin': { version: '4.5.1' }, 'packages/api/node_modules/fastify-plugin': { version: '4.2.1' } } });
+  const pnpm = ["lockfileVersion: '9.0'", 'importers:', '  .:', '    dependencies:', '      fastify:', '        specifier: ^4.29.1', '        version: 4.29.1',
+    '      fastify-plugin:', '        specifier: ^4.5.1', '        version: 4.5.1', '  packages/api:', '    dependencies:', '      fastify-plugin:', '        specifier: 4.2.1',
+    '        version: 4.2.1', ''].join('\n');
+  for (const extra of [{ 'package-lock.json': npm }, { 'pnpm-lock.yaml': pnpm }, {}]) {
+    assert.deepEqual(factLines(await scanNodeProject(project(extra))), ['GET root {dynamic} - dynamic{"templatePrefixes":["/"]}']);
+  }
+});
