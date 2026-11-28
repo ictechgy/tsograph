@@ -84,6 +84,53 @@ test('해석기는 CommonJS 플러그인·네임스페이스·열거형·조건�
   assert.equal(limitationsWith(document, 'route-coverage: 1 function call(s) were not followed').length, 1);
 });
 
+test('라우터를 넘기지만 걷지 않은 프로젝트 쪽 함수 호출(라우터 문법이 없거나 풀지 못함)은 route-coverage로 센다', async () => {
+  // 실제 fastify 4.29.1·5.12.8은 `/users/:id`·`/users`·`/f`를 등록한다. 넘기기만 하는 도우미(mountUsers, require('./routes')), 걸은 함수 안에서
+  // 라우터를 받는 quiet(두 프레임에서 만나도 한 자리), 대상을 풀지 못한 handlers[…](app), 객체·축약 속성·배열·`||`에 담아 넘긴 라우터를 걷지
+  // 않으므로 그 아래 등록은 빠질 수 있다(라우터 API 이름이어도 프로젝트 메서드 helpers.register는 센다) — main은 사실도 한계도 없이 넘겼다. 패키지(cors)·
+  // lib(console.log)에 넘긴 것, 수신자를 풀지 못한 라우터 API 호출(unknownApp.register), 라우터가 아닌 인자(configure)는 세지 않는다.
+  const document = await scanNodeProject({
+    'package.json': packageJson({ fastify: '5.2.0' }),
+    'src/routes.js': "const users = require('./users.js');\nmodule.exports = function (app) { users(app); };\n",
+    'src/users.js': "module.exports = function (app) { app.get('/users', async () => 'u'); };\n",
+    'src/app.js': [
+      "const Fastify = require('fastify');",
+      "const cors = require('cors');",
+      'const app = Fastify();',
+      "async function users(a) { a.get('/:id', async () => 'u'); }",
+      "function inner(a, p) { a.register(p, { prefix: '/users' }); }",
+      'function mountUsers(a, p) { inner(a, p); }',
+      'function quiet(a) { return a.log; }',
+      "function f(a) { a.get('/f', async () => 'f'); quiet(a); }",
+      'function configure(options) { return options.level; }',
+      'function viaObject(ctx) { inner(ctx.a || ctx.app, users); }',
+      'function viaArray(list) { inner(list[0], users); }',
+      'let maybe;',
+      'viaObject({ a: app });',
+      'viaObject({ app });',
+      'viaArray([app]);',
+      'mountUsers(maybe || app, users);',
+      "const helpers = { register(a) { quiet(a); } };",
+      'helpers.register(app);',
+      'const unknownApp = globalThis.makeApp();',
+      'unknownApp.register(app);',
+      'const handlers = {};',
+      'handlers[process.env.HANDLER](app);',
+      'console.log(app);',
+      'mountUsers(app, users);',
+      "require('./routes.js')(app);",
+      'f(app);',
+      'f(app);',
+      'cors(app);',
+      "configure({ level: 'info' });",
+      'module.exports = app;',
+    ].join('\n'),
+  });
+  // 같은 위치의 두 등록(f를 두 번 부름)은 사실 하나로 합쳐진다.
+  assert.deepEqual(factLines(document), ['GET root /f strict']);
+  assert.deepEqual(limitationsWith(document, 'route-coverage: 9 call(s) pass a router to a project function that has no route registration syntax of its own or that tsograph could not resolve').length, 1);
+});
+
 test('--include-tests는 테스트 소스의 선언을 testSource로 낸다', async () => {
   const files = {
     'package.json': packageJson({ hono: '4.6.0' }),

@@ -37,6 +37,8 @@ export interface NodeRoutesResult {
     readonly project: NodeProject;
     readonly frameworks: readonly FrameworkRoutes[];
     readonly truncatedCalls: number;
+    /** 라우터를 인자로 넘기지만 본문에 라우터 문법이 없어 걷지 않은 프로젝트 함수 호출 자리 수 */
+    readonly unfollowedRouterCalls: number;
     /** 분석한(테스트 제외 등) 파일 중 구문 오류가 있는 파일 수 */
     readonly syntaxErrorFiles: number;
     /** 분석할(테스트 제외 등) 파일 중 구문 중첩이 상한을 넘거나 파싱이 호출 스택을 넘겨 Program에서 뺀 파일 수 */
@@ -94,7 +96,8 @@ function extractNodeContext(input: NodeRoutesInput, frameworks: DetectedFramewor
   const syntaxErrorFiles = [...project.files].filter(([path, sourceFile]) => includeFile(path) && hasParseErrors(sourceFile)).length;
   const deeplyNestedFiles = project.deeplyNestedFiles.filter(includeFile).length;
   return { detected: frameworks, analysis: {
-    project, frameworks: results, truncatedCalls: interpretation.truncatedCalls, syntaxErrorFiles, deeplyNestedFiles, factLimitCause: budget.exceededCause,
+    project, frameworks: results, truncatedCalls: interpretation.truncatedCalls,
+    unfollowedRouterCalls: interpretation.unfollowedRouterCalls, syntaxErrorFiles, deeplyNestedFiles, factLimitCause: budget.exceededCause,
   } };
 }
 

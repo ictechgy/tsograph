@@ -8,7 +8,9 @@
  * - 프레임워크 어댑터의 멤버 이름(`get`·`use`·`route`…)을 부르는 호출은 수신자를 라우터 대상으로 풀어 어댑터가 사건으로
  *   기록한다.
  * - 라우터를 인자로 받거나 라우터를 만드는 프로젝트 함수 호출(`registerRoutes(app)`, `createApp()`)은 새 프레임에서 그
- *   본문을 걷는다(매개변수 → 호출 인자 바인딩, 깊이 상한). 같은 호출·프레임은 한 번만 걷는다.
+ *   본문을 걷는다(매개변수 → 호출 인자 바인딩, 깊이 상한). 같은 호출·프레임은 한 번만 걷는다. 본문에 라우터 문법이 없는 함수는
+ *   걷지 않는다 — 인자로 라우터를 넘기는데 걷지 않은 호출(받은 라우터를 다른 도우미에 넘기기만 하는 함수, 풀지 못한 프로젝트 쪽 함수)은
+ *   그 아래 등록이 빠질 수 있으므로 호출 자리 수를 센다(`unfollowedRouterCalls`, 패키지·lib 함수는 세지 않는다).
  * - if·switch·반복문·catch·`?:`·`&&`·`||`·`??` 아래의 사건은 조건부로 표시한다.
  * - 어느 프레임에서도 걷지 않은 함수 중 라우터 문법이 있는 것은 마지막에 독립 프레임으로 걷는다(프로젝트 밖에서 부르는
  *   `export default function (app: Hono)` 등). 이 사건들은 타임라인 뿌리가 달라 순서를 증명하지 않는다.
@@ -46,6 +48,9 @@ import {
 
 /** 함수 호출을 따라 들어가는 최대 깊이다. */
 export const MAX_CALL_DEPTH = 8;
+
+/** 라우터를 담을 수 있는지 볼 때 식 안으로 들어가는 최대 깊이다({@link RouterInterpreter.mayCarryRouter}). */
+const MAX_CARRIER_DEPTH = 4;
 
 /** 한 번의 해석에서 걷는 최대 호출 프레임 수다(거대한 프로젝트에서 끝없이 돌지 않게 한다). */
 export const MAX_FRAMES = 20_000;
@@ -109,6 +114,8 @@ export interface InterpretationResult {
   readonly events: readonly RouterEvent[];
   /** 깊이·프레임 상한으로 따라가지 못한 호출 수 */
   readonly truncatedCalls: number;
+  /** 라우터를 인자로 넘기지만 본문에 라우터 문법이 없어 걷지 않은 프로젝트 함수 호출 자리 수 */
+  readonly unfollowedRouterCalls: number;
 }
 
 /**
@@ -153,6 +160,8 @@ class RouterInterpreter implements InterpreterContext {
   private readonly resolutionHost = createBoundedResolutionHost(() => { this.resolutionOversized = true; });
   private frameCount = 0;
   private truncatedCalls = 0;
+  /** 라우터를 인자로 넘기지만 걷지 않은 프로젝트 함수 호출 자리(여러 프레임에서 만나도 한 번 센다) */
+  private readonly unfollowedRouterCalls = new Set<ts.Node>();
 
   /** 해석 대상 파일인지(테스트 소스 제외 등) */
   private readonly includeFile: (path: string) => boolean;
@@ -181,7 +190,7 @@ class RouterInterpreter implements InterpreterContext {
    * @returns 결과
    */
   result(): InterpretationResult {
-    return { instances: [...this.instances.values()], events: this.events, truncatedCalls: this.truncatedCalls };
+    return { instances: [...this.instances.values()], events: this.events, truncatedCalls: this.truncatedCalls, unfollowedRouterCalls: this.unfollowedRouterCalls.size };
   }
 
   /**
@@ -374,7 +383,17 @@ class RouterInterpreter implements InterpreterContext {
    */
   private identifierTargets(node: ts.Identifier, frame: Frame): readonly RouterTarget[] {
     const symbol = symbolAt(this.checker, node);
-    if (symbol === undefined) return [];
+    return symbol === undefined ? [] : this.symbolTargets(symbol, frame);
+  }
+
+  /**
+   * 심볼의 대상: 바인딩, 선언 초기값, 타입 주석으로만 아는 매개변수, 모듈 기본 내보내기.
+   *
+   * @param symbol 심볼
+   * @param frame 프레임
+   * @returns 대상 목록
+   */
+  private symbolTargets(symbol: ts.Symbol, frame: Frame): readonly RouterTarget[] {
     const binding = findBinding(frame, symbol);
     if (binding !== undefined) return this.bindingTargets(binding);
     const resolved = resolveAlias(this.checker, symbol);
@@ -832,7 +851,81 @@ class RouterInterpreter implements InterpreterContext {
       }
     }
     const fn = this.functionOf(unwrap(call.expression), frame, 0);
-    if (fn !== undefined && this.hasRouterSyntax(fn.node)) this.interpretCall(fn.node, fn.frame, call, frame, conditional);
+    if (fn !== undefined && this.hasRouterSyntax(fn.node)) {
+      this.interpretCall(fn.node, fn.frame, call, frame, conditional);
+      return;
+    }
+    // 수신자를 풀지 못한 라우터 API 호출(`app.use(router.routes())`)은 걷지 않은 프로젝트 함수가 아니라 다른 공백이라 여기서 세지 않는다
+    // (같은 이름의 프로젝트 메서드로 풀리면 센다).
+    const routerApi = fn === undefined && member !== undefined && this.memberNames.has(member);
+    if (!routerApi && (fn !== undefined || !this.isExternalCallee(call.expression)) && this.passesRouter(call, frame)) this.unfollowedRouterCalls.add(call);
+  }
+
+  /**
+   * 축약 속성(`{ app }`)의 값이 라우터로 풀리는지 본다. 축약 속성 이름의 심볼은 속성이라 값 심볼(같은 이름의 변수·매개변수)로 푼다.
+   *
+   * @param property 축약 속성
+   * @param frame 프레임
+   * @returns 라우터면 true
+   */
+  private shorthandCarriesRouter(property: ts.ShorthandPropertyAssignment, frame: Frame): boolean {
+    const value = this.checker.getShorthandAssignmentValueSymbol(property);
+    return value !== undefined && this.symbolTargets(value, frame).length > 0;
+  }
+
+  /**
+   * 호출 대상이 패키지·표준 라이브러리 함수인지 본다: 패키지에서 가져온 바인딩이거나, 별칭을 따라간 심볼의 선언이 모두 프로젝트 밖(의존성·
+   * lib 선언)에 있다. 그런 함수에 라우터를 넘기는 것(`cors(app)`, `console.log(app)`)은 프로젝트 등록을 숨기지 않는다고 보아 세지 않는다.
+   * 풀지 못한 프로젝트 쪽 대상(매개변수로 받은 함수, `import x = require()` 객체의 메서드, 계산된 대상)은 세는 쪽에 둔다.
+   *
+   * @param callee 호출 대상 식
+   * @returns 패키지·lib 함수면 true
+   */
+  private isExternalCallee(callee: ts.Expression): boolean {
+    if (packageBindingOf(this.checker, callee) !== undefined) return true;
+    const node = unwrap(callee);
+    const name = ts.isIdentifier(node) ? node : ts.isPropertyAccessExpression(node) ? node.name : undefined;
+    const symbol = name === undefined ? undefined : symbolAt(this.checker, name);
+    const declarations = symbol === undefined ? [] : resolveAlias(this.checker, symbol).declarations ?? [];
+    return declarations.length > 0 && declarations.every((declaration) => !this.isProjectNode(declaration));
+  }
+
+  /**
+   * 호출 인자 중 라우터 대상으로 풀리는 것이 있는지 본다. 본문에 라우터 문법이 없거나 풀지 못한 프로젝트 쪽 함수는 걷지 않으므로, 라우터를
+   * 받아 다른 도우미에 넘기기만 하는 함수(`mount(app)` → `inner(app)` → `app.register(…)`) 아래 등록은 빠질 수 있다 — 그런 호출을 세어
+   * 조용히 빠지지 않게 한다. 그 함수를 따라 걷지 않는 것은 걷기가 조건부 `return` 뒤·`?:` 수신자·제너레이터 본문을 무조건 실행으로 보아, 실제로 등록되지
+   * 않는 경로를 사실로 내게 되기 때문이다(실제 fastify 실행으로 확인).
+   *
+   * @param call 호출 식
+   * @param frame 프레임
+   * @returns 라우터를 넘기면 true
+   */
+  private passesRouter(call: ts.CallExpression, frame: Frame): boolean {
+    return call.arguments.some((argument) => this.mayCarryRouter(argument, frame, 0));
+  }
+
+  /**
+   * 식이 라우터 대상이거나 라우터를 담을 수 있는지 본다: 그 자체가 라우터로 풀리거나, `||`·`??`·`&&`·쉼표의 피연산자, `?:`의 갈래, 배열
+   * 원소, 객체 리터럴 속성 값(축약·전개 포함), 펼친 인자가 그렇다(깊이 4까지). 세기에만 쓰므로 넓게 본다.
+   *
+   * @param expression 식
+   * @param frame 프레임
+   * @param depth 들어간 깊이
+   * @returns 담을 수 있으면 true
+   */
+  private mayCarryRouter(expression: ts.Expression, frame: Frame, depth: number): boolean {
+    if (depth > MAX_CARRIER_DEPTH) return false;
+    const node = unwrap(expression);
+    const inner = (child: ts.Expression): boolean => this.mayCarryRouter(child, frame, depth + 1);
+    if (ts.isSpreadElement(node)) return inner(node.expression);
+    if (ts.isBinaryExpression(node) && (isShortCircuit(node.operatorToken.kind) || node.operatorToken.kind === ts.SyntaxKind.CommaToken)) return inner(node.left) || inner(node.right);
+    if (ts.isConditionalExpression(node)) return inner(node.whenTrue) || inner(node.whenFalse);
+    if (ts.isArrayLiteralExpression(node)) return node.elements.some(inner);
+    if (ts.isObjectLiteralExpression(node)) {
+      return node.properties.some((property) => (ts.isPropertyAssignment(property) ? inner(property.initializer)
+        : ts.isShorthandPropertyAssignment(property) ? this.shorthandCarriesRouter(property, frame) : ts.isSpreadAssignment(property) && inner(property.expression)));
+    }
+    return this.resolveTargets(node, frame).length > 0;
   }
 
   /**
