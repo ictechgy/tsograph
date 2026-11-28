@@ -15,101 +15,97 @@
   `ae729b0`·`60553ce`로 반영했고(아래 "PR #62 독립 리뷰 반영"), 재확인 리뷰의 should-fix 넷(A~D)과 nit 넷을 그 위 커밋으로 반영했다(아래 "PR #62
   재확인 리뷰 반영"). 마지막 재확인 리뷰의 should-fix 셋과 nit 셋은 `db64014` 위 커밋으로, 최종 확인에서 나온 작은 거짓 사실 둘은 `61b4b63` 위
   커밋으로 반영했다(아래 "PR #62 마지막 재확인 리뷰 반영"·"PR #62 최종 확인 반영"). PR #62는 `52a6882`로 `main`에 스쿼시 머지됐다.
-- 2026-11-28 6회차: 브랜치 `ccr-37904670-hxdjsx`를 `origin/main` `52a6882`에서 다시 시작해 5회차에 남긴 두 가지(`fp(fn, { encapsulate: true })`의
-  거짓 접두사, 앱을 다른 도우미에 넘기기만 하는 도우미 아래의 조용한 누락)를 고쳤다(아래 "6회차" 절). push·PR은 조정자가 한다.
+- 2026-11-28 6회차: 브랜치 `ccr-37904670-hxdjsx`를 `origin/main` `52a6882`에서 다시 시작해 5회차에 남긴 두 가지를 다뤘다(아래 "6회차" 절):
+  `fp(fn, { encapsulate: true })`의 거짓 접두사를 고쳤고, 앱을 다른 도우미에 넘기기만 하는 도우미 아래의 조용한 누락은 PR #63 독립 리뷰 뒤
+  따라가기를 되돌리고 `route-coverage:`로 센다. `7c7d908`까지 PR #63으로 push됐고 리뷰 반영 커밋은 push 전이다(조정자가 올린다).
 
-## 6회차: fastify-plugin `encapsulate`와 라우터를 넘기기만 하는 도우미 (2026-11-28)
+## 6회차: fastify-plugin `encapsulate`와 걷지 않은 라우터 넘김 세기 (2026-11-28)
 
-5회차 "이번에 살펴보고 남긴 것"의 두 항목을 고쳤다. 실제 fastify 4.29.1·5.12.8과 fastify-plugin 3.0.1·4.2.1·4.3.0·4.5.1·5.1.0·6.0.1을
-scratch에 설치해(`scratchpad/r6-tsograph/rt*`) `onRoute` 훅으로 실제 등록 경로를 기록하는 하네스(`tools/oracle.cjs`)를 오라클로 썼다.
+5회차 "이번에 살펴보고 남긴 것"의 두 항목을 다뤘다. 실제 fastify 4.29.1·5.12.8과 fastify-plugin 3.0.1·4.2.1·4.3.0·4.5.1·5.1.0·6.0.1을 scratch에
+설치해(`scratchpad/r6-tsograph/rt*`) `onRoute` 훅으로 실제 등록 경로를 기록하는 하네스(`tools/oracle.cjs`, TS fixture는 `tools/ts-compile.mjs`로
+CommonJS로 옮겨 실행)를 오라클로 썼다. 커밋: `66e5b13`·`a268486`·`36a76b1`·`7c7d908`(PR #63으로 push됨) 위에 리뷰 반영 `dfe6826`·`6553911`(되돌림)·
+`9a4d728`·`11a43cb`와 문서 커밋.
 
-1. **`fp(fn, { encapsulate: true })`의 거짓 접두사** (`fastify-adapter.ts`·`fastify-skip-override.ts`·`node-frameworks.ts`·`dependency-versions.ts`):
-   어댑터가 `fastify-plugin` 호출이면 옵션과 상관없이 건너뜀으로 보아 `app.register(fp(enc, { encapsulate: true }), { prefix: '/encap' })`가
-   `GET root /enc`(실제 `/encap/enc`)였다.
-   - 배포본 소스를 확인하니 `encapsulate`는 fastify-plugin 4.3.0에서 들어왔다(4.0.0~4.2.1·3.x·2.x·1.x는 늘 `true`). 그래서 주 버전만으로는 못
-     정하고, `ProjectDependencies.versionWithin(name, low, high)`(잠금 파일 최상위 버전, 없으면 정확한 버전·`^`·`~` 범위의 구간)를 더해
-     감지 결과 `fastify.pluginEncapsulate`(`'honored'`·`'ignored'`·undefined)를 만든다. 어댑터는 `fastifyAdapterFor(pluginEncapsulate)`로
-     만든다(감지 결과를 해석 중에 써야 해서 상수 어댑터를 팩토리로 바꿨다).
-   - `fastifyPluginEffect`: 옵션은 호출에 직접 쓴 리터럴만 읽는다(변수에 담은 객체는 호출 전에 바뀔 수 있다). `true` 키워드면 거짓을 씀,
-     없음·문자열·`true`가 아닌 리터럴이면 참을 씀, 그 밖(전개 뒤·계산된 키·접근자·`__proto__`·`!0`·버전 모름)은 모름.
-   - 거짓을 쓰는 감싸기는 census가 그 함수에 다른 근거가 없다고 할 때만 건너뛰지 않는다. census에는 근거 세기 `'off'`(거짓 쓰기)를 더했다:
-     `'off'`만 있으면 `'no'`, `'yes'`와 함께면(같은 파일·다른 파일) `'unknown'`. 바인딩을 첫 인자로 넘긴 `fp(plugin, { encapsulate: true })`
-     (최상위·조건 없음)가 `'off'`이고, 그 밖의 두 인자 호출은 예전처럼 `'unknown'`이다.
-   - 적대 입력 24모양(`tools/adv-b.mjs`) × (fastify 5 + fp 5.0.0 선언 / 4 + `^4.5.1` / 4 + 4.2.1 / 4 + `~3.0.0` / 선언 없음 / `^4.0.0`) × 해당
-     오라클: 정적 사실은 모두 실제 등록 경로와 같고 나머지는 dynamic이다(거짓 사실 0). `main`은 fastify 5.12.8 + fastify-plugin 5.1.0 오라클 기준 12모양이 거짓이었다.
-     오라클과 다른 줄은 둘뿐이고 둘 다 거짓 사실이 아니다: b03(CommonJS `require('./p')`로 바로 등록한 감싸기 결과, `main`과 같은
-     `route-coverage:`), b19(fastify-plugin 4.3.0·4.2.1·3.0.1에 없는 이름 `fastifyPlugin`을 가져와 실제 앱이 시작하지 못함).
-     fastify-plugin 6.0.1은 `__proto__: { encapsulate: true }`를 읽지 않아(`/proto`) 5.1.0(`/p/proto`)과 다르다 — 그래서 `__proto__`는 모름이다.
-2. **라우터를 넘기기만 하는 도우미** (`router-interpreter.ts`·`symbols.ts`): `mountUsers(app, users)` → `inner(app, plugin)` →
-   `app.register(plugin, …)`가 사실도 한계도 없었다(타입 없는 JS). 해석기가 본문에 라우터 문법이 있는 함수만 따라 들어갔기 때문이다.
-   - `visitCall`이 라우터 문법이 없는 함수도 `isStaticCallee`(대상이 정적으로 하나) && `reachesRouterSyntax`(본문 호출을 따라 라우터 문법에
-     닿음, Tarjan SCC 메모) && `passesRouter`(인자 하나가 라우터 대상)면 따라간다. 대입 대상 판정 `isAssignmentTarget`·`isAssignmentOperator`를
-     census에서 `symbols.ts`로 옮겨 함께 쓴다(동작 같음).
-   - 정적 대상: 함수 식·화살표 자체, 상대 `require('./x')(app)`, 식별자·모듈 객체(네임스페이스 import, JS `require()` 별칭, 상대 `require()`
-     호출) 점 접근이고 선언 하나인 함수 `const`·같은 파일에서 다시 대입하지 않는 함수 선언·최상위 CommonJS 함수 내보내기. 처음 시제품(정적 검사
-     없음)은 `let mount = …; mount = () => {}`·다시 대입한 함수 선언에서 실제로 없는 등록을 냈다(적대 입력 a05·a06·a10) — 그래서 넣었다.
-   - CommonJS(세 번째 커밋): 모듈 경계를 넘는 바인딩(별칭, 모듈 객체·`require()` 경유)은 선언한 파일이 내보내기 객체를 최상위의 이름별 한 번
-     대입 말고는 쓰지 않아야 한다(`hasFrozenCommonJsExports`). `require()`가 모듈을 다 실행한 뒤의 객체를 돌려주므로, 이 검사 없이는
-     `module.exports = { setup }; module.exports.setup = () => {}`를 구조 분해로 가져온 도우미(c16)와 `Object.assign(exports, …)`(c19)에서 없는
-     `/r`을 냈다(실행: 등록 없음). 적대 입력 20모양(`fx-c`, fastify 5.12.8 오라클): `require('./routes')(app)` 집계(c1)·`module.exports = { setup }`
-     (c2)·`exports.setup`(c3)은 실제와 같고, 다시 대입·나중 변경·조건부 내보내기·함수 안 변경(c4~c8·c12·c16~c19)은 아무것도 내지 않는다(c8·
-     c9·c20은 실제로 등록하지만 따라가지 않는다 — 건전, `main`과 같음). JS CommonJS 파일은 소스 파일 노드로 모듈 심볼을 얻지 못해(외부 모듈로
-     보지 않음) `require` 지정자로 얻는다. 규모: `require('./mK.js').setupK(app)` 모듈 200·800개에서 사실 200·800개(`main` 0개), CPU user
-     1.5·2.0초(`main` 1.1·1.8초, load 20 안팎).
-   - 닿는지 검사 없는 시제품은 서로 모두 부르는 도우미 6·8·10개에서 걷지 못한 호출 1,305·82,201·160,002개를 셌고 10개에서는 뒤의 `late(app)`
-     등록까지 잃었다(`perf-a/clique*`). 검사 뒤에는 `main`과 출력이 같다. 하나가 등록하는 순환(`cliquer*`)은 여전히 경로마다 프레임을 만들어
-     10개에서 `late`를 잃는데, 모든 도우미가 등록하는 같은 순환(`cliqueall10`)에서 `main`도 똑같이 잃는다(기존 성질, 문서에 적음).
-   - 같이 고친 것: 인자가 라우터로 풀리지 않는 호출(`mount(external.app)`, 인자 없이 부름)로 부른 함수는 호출 프레임에서 걸었다고 표시돼
-     독립 프레임으로 걷지 않으면서 수신자도 풀지 못해 조용히 빠졌다(`main`에서 재현: 사실 0·한계 0). 바인딩 대상이 비면 그 매개변수의
-     타입 주석으로 opaque(base) 대상을 쓴다(`unboundParameterTargets`). 넘기기만 하는 도우미를 따라가면 이 누락이 새로 생길 수 있어 함께 고쳤다.
-   - 적대 입력 19모양(`tools/adv-a.mjs`) × fastify 5.12.8 오라클: 새로 낸 사실은 모두 실제 등록 경로다. 그대로 빠지는 것은 메서드(a04)·
-     콜백(a07)이고, a14·a15(CommonJS 모듈 함수에 플러그인을 넘김)는 census가 그 인자를 흘러감으로 보아 dynamic이다. 다시 대입한 바인딩
-     (a05·a06·a10)과 라우터가 아닌 인자(a18)는 실제처럼 아무것도 내지 않는다. 재귀·깊이 8 초과(a08·a09)는 `route-coverage:`로 센다.
-     Express(`setup(app)` → `routes(app: Express)`)는 base 사실이 순서 있는 root 사실이 되고, Hono 결과는 같은 모양의 한 단계 도우미 결과와
-     같다(`fx-o/hono1`로 확인), Koa는 빠지던 `/k/b`가 나온다.
-- 테스트: `fastify-adapter.test.ts` 2개(`encapsulate` 모양 10가지 × fastify-plugin `5.0.0`·`4.2.1`·선언 없음·`^4.0.0`, 다른 파일의 참·거짓
-  쓰기), `node-pipeline.test.ts` 4개(넘기기만 하는 도우미와 정적 대상, CommonJS 모듈 도우미와 내보내기 객체 변경, 풀리지 않는 인자의 base
-  대체, 닿지 않는 순환·깊이 상한 사슬), `dependency-versions.test.ts` 2개(`rangeBounds`, `versionWithin`·`pluginEncapsulate`). 새 Fastify·
-  해석기 테스트 6개 중 5개는 `main` 소스에서 실패한다(다른 파일 참·거짓 쓰기 테스트는 `main`도 두 인자 호출을 모름으로 보아 통과하는 새 규칙의
-  지킴 테스트다; `dependency-versions` 테스트는 새 export라 `main`에서 불러오지 못한다). 변이 25종(`tools/mutate.py`: 감싸기를 늘 건너뜀,
-  버전 판정 셋, `'off'` 처리 셋, 옵션 판정 셋, census 무시, 따라가기 규칙 여섯, CommonJS 규칙 여섯, 범위 판정 둘)이 모두 잡힌다.
-- 실제 프로젝트 16개 저장소의 프로젝트 루트 29개(사실 210개: fastify/demo·fastify-cli·fastify-autoload·fastify-dx·fastify-vite·
-  fastify-example-todo·fastify-example-twitter, yonathan06/fastify-typescript-starter, expressjs/express, gothinkster realworld,
-  hagopj13/node-express-boilerplate, danielfsousa/express-rest-boilerplate, edwinhern/express-typescript-2024, sahat/hackathon-starter,
-  koajs/examples, honojs/examples)와 저장소 `fixtures/node/*` 9개는 `routes --role server` stdout·stderr가 `main`과 같다(이 표본에는 두 모양이
-  없다).
+1. **`fp(fn, { encapsulate: true })`의 거짓 접두사** (`a268486`, 리뷰 S1은 `11a43cb`; `fastify-adapter.ts`·`fastify-skip-override.ts`·`node-frameworks.ts`·
+   `dependency-versions.ts`): 어댑터가 `fastify-plugin` 호출이면 옵션과 상관없이 건너뜀으로 보아 `app.register(fp(enc, { encapsulate: true }),
+   { prefix: '/encap' })`가 `GET root /enc`(실제 `/encap/enc`)였다.
+   - 배포본 소스를 확인하니 `encapsulate`는 fastify-plugin 4.3.0에서 들어왔다(4.0.0~4.2.1·3.x·2.x·1.x는 늘 `true`). `ProjectDependencies.versionWithin`이
+     설치될 수 있는 버전 구간을 보고, 감지 결과 `fastify.pluginEncapsulate`는 처음 물을 때 정하는 함수다(`'honored'`·`'ignored'`·undefined).
+     어댑터는 `fastifyAdapterFor(pluginEncapsulate)`로 만든다.
+   - `fastifyPluginEffect`: 옵션은 호출에 직접 쓴 리터럴만 읽는다. `true` 키워드면 거짓을 씀, 없음·문자열·`true`가 아닌 리터럴이면 참을 씀,
+     그 밖(전개 뒤·계산된 키·접근자·메서드·`__proto__`·`!0`·버전 모름)은 모름. 거짓을 쓰는 감싸기는 census에 다른 근거가 없을 때만 건너뛰지
+     않는다. census에는 근거 세기 `'off'`를 더했다(`'off'`만이면 `'no'`, `'yes'`와 함께면 `'unknown'`).
+   - 리뷰 S1(`11a43cb`): 루트만 보던 판정이 workspace 패키지의 다른 고정 버전을 놓쳤다(e01: 루트 `^4.5.1`, `packages/api` 4.2.1이면 실제
+     `/enc`인데 `/encap/enc`). 이제 후보는 잠금 파일 어디에든 있는 설치 버전(npm 중첩 `node_modules/<이름>`·v1 중첩 `dependencies`, pnpm 모든
+     importer, yarn·bun 모든 항목; 없으면 루트 선언 범위)과 루트 밖 모든 `package.json`의 선언 범위이고, 섞이거나 걷기(`collectProjectFiles`,
+     `encapsulate: true` 리터럴을 처음 만날 때 한 번)가 불완전하면 모른다. 파일 위치별로 고르지는 않았다(전역 합집합 — 건전하지만, 관계없는
+     패키지가 다른 버전을 고정해도 모른다). `majorOf`(프레임워크 주 버전)는 바꾸지 않았다.
+   - 적대 입력 24모양(`tools/adv-b.mjs`) × 버전 설정 6개 × 오라클: 정적 사실은 모두 실제 등록 경로, 나머지는 dynamic(거짓 사실 0). `main`은
+     fastify 5.12.8 + fastify-plugin 5.1.0 기준 12모양이 거짓이었다.
+2. **라우터를 넘기기만 하는 도우미 아래의 조용한 누락** (`9a4d728`): 처음에는 그런 도우미를 따라 걸었으나(`66e5b13`·`36a76b1`), 리뷰가 실제
+   fastify로 거짓 정적 사실을 확인해(아래 표 B1·S2·S3·N2) 조정자 결정("건전함이 정밀함보다 먼저")에 따라 두 커밋을 `git revert`로 되돌리고
+   세기로 바꿨다. 따라가기와 함께 넣었던 "풀리지 않는 인자로 부른 타입 있는 함수의 base 대체"와 대입 판정의 `symbols.ts` 이동도 되돌려
+   main 동작이다.
+   - `visitCall`: 프로젝트 함수가 라우터 문법이 없거나 풀리지 않는데(패키지·lib 함수는 제외) 인자가 라우터를 담을 수 있으면(인자 자체, `||`·`??`·
+     `&&`·쉼표·`?:` 피연산자, 배열 원소, 객체 리터럴 속성 값 — 축약 속성은 값 심볼로 푼다) 호출 노드를 모은다. 수신자를 풀지 못한 라우터 API
+     호출(`unknownApp.use(router.routes())`)은 다른 공백이라 빼고, 같은 이름의 프로젝트 메서드로 풀리면 센다. 문서 한계:
+     `route-coverage: N call(s) pass a router to a project function that has no route registration syntax of its own or that tsograph could not
+     resolve; tsograph does not walk such functions, so routes registered by the functions they call may be missing`.
+   - 리뷰어 fixture 58개(`scratchpad/r6-review-tsograph/fx`)와 lockfile fixture 21개: 새 거짓 사실 0. `main` 대비 바뀐 사실은 `encapsulate` 판정뿐이고,
+     `main`의 참 사실이 dynamic이 된 넷(e01 workspace 섞임, e11 `encapsulate() {}` 메서드, e13·e15 같은 함수에 참 쓰기가 뒤따름)은
+     `route-coverage: … dynamic`에 센다. 라우터 문법이 없는 함수에 라우터를 넘기는 29모양(h01~h08b·h10~h15·h20~h24·h31·h40·h41·t1~t6)과 내
+     a·c·o 세트는 사실이 `main`과 같고 세는 줄이 생긴다. 넘기기 모양 중 세지 못하는 것은 클로저로 잡은 라우터(h30)뿐이다. `main`부터 있던 거짓 사실(h04b 조건부 `return` 뒤, h10b 제너레이터, h16·h17 다시
+     대입, h20b `?:` 수신자 두 갈래)은 라우터 문법이 있는 함수를 따라갈 때의 문제라 그대로다(고치지 않음, 아래 표).
+   - 실제 프로젝트 16개 저장소·29개 루트(사실 210개): 사실은 모두 같고, koajs/examples에만 세는 줄 하나가 생긴다(vhost의
+     `composer(require('./apps/koa'))` — 실제로 앱을 넘긴다). 저장소 `fixtures/node/*` 9개는 stdout·stderr가 같다.
+- 테스트: `fastify-adapter.test.ts` 3개(`encapsulate` 모양 × 버전, 다른 파일의 참·거짓 쓰기, workspace npm·pnpm·잠금 없음), `node-pipeline.test.ts`
+  1개(세기: 넘기기 도우미·`require()` 집계·두 프레임의 한 자리·객체·축약·배열·`||`·풀지 못한 대상·패키지·lib·라우터 API 제외),
+  `dependency-versions.test.ts` 4개(`rangeBounds`, `versionWithin`·`pluginEncapsulate`, workspace의 중첩 설치·importer·bun·npm v1·잠금 밖 중첩
+  선언·읽지 못한 `package.json`, symlink). workspace·세기 테스트는 `7c7d908`에서 실패한다. 변이 31종(`tools/mutate.py`: `encapsulate` 13, S1 8, 세기
+  10)이 모두 잡힌다.
+
+### PR #63 독립 리뷰 반영 (2026-11-28, `7c7d908` 위)
+
+| 지적 | 처리 | 근거 |
+|---|---|---|
+| B1(blocker): 넘기기 도우미를 따라가면 조건부 `return` 뒤(h04)·`?:` 수신자(h20)·제너레이터(h10)의 등록이 실제로 없는 정적 사실이 됨 | 따라가기를 되돌리고(`dfe6826`·`6553911`) 세기로 바꿈(`9a4d728`). h04·h10·h20은 `main`처럼 사실이 없고 세는 줄이 생긴다. `main`의 h04b(라우터 문법이 있는 함수의 조건부 `return` 뒤)는 고치지 않았다 | 리뷰어 fixture, 실제 fastify 4.29.1 |
+| S1: workspace에서 fastify-plugin 버전이 섞이면 거짓 접두사(e01~e03) | 고침(`11a43cb`): 중첩 설치·모든 importer·루트 밖 `package.json`을 보고 섞이면 모름 | e01은 dynamic(실제 `/enc`, `route-coverage: … dynamic`에 셈). workspace 테스트(어댑터 1개·의존성 2개)가 `7c7d908`에서 실패 |
+| S2: 내보내기 객체 검사가 선언 파일만 봄(h11·h12·h14) | 따라가기를 되돌려 해당 없음(사실 없음 + 세는 줄) | 리뷰어 fixture |
+| S3: 타입 있는 도우미의 base 사실과 `unresolved-route-prefix`가 세지 않은 채 사라짐(t6) | 따라가기를 되돌려 `main`처럼 `GET base /users`와 `unresolved-route-prefix`가 남고 세는 줄이 더해진다 | t6 (실제 `/users`·`/admin/users`) |
+| N1: "새로 낸 사실은 모두 실제 등록 경로"를 사실로 만들거나 지움, 세지 못하는 공백을 CHANGELOG에 | 문장을 지웠다. 객체(h31)·구조 분해 매개변수(h07)는 이제 센다. 클로저(h30)는 CHANGELOG 남은 한계에 적었다 | — |
+| N2: cliquer10 비용과 `/late` 손실 | 따라가기를 되돌려 `main`과 같다 | `perf-a/clique*` |
 
 ### 6회차 검증
 
-최종 head(`36a76b1`, 2026-11-28, Node 22.23.4, TypeScript 5.9.3, Git 2.43, root 컨테이너, 다른 세션과 공유한 4코어 load 10~27).
+리뷰 반영 head(`11a43cb` + 문서 커밋, 2026-11-28, Node 22.23.4, TypeScript 5.9.3, Git 2.43, root 컨테이너, 공유 4코어 load 10~14).
 
 - `npx tsc --noEmit` 통과.
-- `npm run verify`: 타입 검사는 통과했고 테스트 단계가 12분 상한에 걸렸다(`Product test suite exceeded the 12-minute execution limit`, wall 12분
-  50초 중 CPU user 5분 — 머신 부하). 그래서 `scripts/run-tests.mjs`와 같은 인자(`--test-concurrency=3`, 커버리지 90% 게이트 셋)로 상한 없이
-  다시 돌렸다: 1,860개 중 1,835 통과·23 skip·2 실패(22분 6초). 실패는 `relation-facts`의 `chmod 000`(root 컨테이너, 기존 환경 문제)과
-  `schema-command`의 힙 감시 사례(자식 프로세스 `timeout`, 62초)다. 후자는 단독 재실행에서 통과했다(18.7초, load 27). 커버리지 라인 98.74%·
-  분기 91.75%·함수 98.25%(게이트 통과). 바뀐 파일: `router-interpreter.ts` 98.80/89.16/97.89(미실행 줄은 모두 기존 코드), `fastify-adapter.ts`
-  100/92.43/97.37, `fastify-skip-override.ts` 99.78/92.61/98.82(기존 checker 예외 처리 세 줄), `dependency-versions.ts` 100/97.50/100,
-  `node-frameworks.ts` 100/100/100, `symbols.ts` 95.24/91.54/100(옮긴 `isAssignmentTarget`의 `++`·`--` 두 줄은 5회차처럼 미실행).
+- `npm test`는 12분 상한에 걸렸다(`Product test suite exceeded the 12-minute execution limit` — 머신 부하). 같은 인자(`--test-concurrency=3`, 커버리지
+  게이트 셋)로 상한 없이 돌린 전체 suite: 1,860개 중 1,836 통과·23 skip·1 실패(9분 58초). 실패는 `relation-facts`의 `chmod 000`(root 컨테이너,
+  기존 환경 문제)뿐이다. 커버리지 라인 98.73%·분기 91.77%·함수 98.25%(게이트 통과). 바뀐 파일: `router-interpreter.ts` 98.58/89.15/97.59(미실행
+  줄은 모두 기존 코드), `fastify-adapter.ts` 100/92.31/97.37, `fastify-skip-override.ts` 99.65/92.59/98.85(기존 `++`·`--` 두 줄과 checker 예외
+  세 줄), `dependency-versions.ts` 100/96.43/100, `node-frameworks.ts`·`node-limitations.ts` 100/100/100.
 - `npm run verify:cli`: 통과(`Build contract verified: clean dist output.`, `CLI contract verified: 0/2/64 (1 reserved)`).
-- isthmus `node ../isthmus/scripts/conformance-drift.mjs tsograph=.`: 모든 벡터 current(로컬 isthmus `8de8f9d`).
+- isthmus `node ../isthmus/scripts/conformance-drift.mjs tsograph=.`: 모든 벡터 current(로컬 isthmus `269fabb`).
 - 자기 분석(`graph --generated-at 2026-11-15T00:00:00.000Z`): 새 분석기와 `main` 분석기를 head 트리에 돌린 stdout·stderr가 바이트 단위로 같다.
-  `main` 트리 대비 노드 10,459 → 10,520, 간선 15,321 → 15,438이고 바뀐 파일 밖 변화는 0이다. `bound-dispatch` 742 → 759, `candidate-dispatch`
-  219 → 229, `unresolved-calls` 4,573 → 4,601은 더한 코드의 호출이다.
-- 실행하지 못한 것: GLM 리뷰(`packet-ask` 없음), Git 2.45+ change 캡처 테스트(로컬 skip), macOS·Windows·Node 24/26 job(CI), 저장소 오라클
-  (`experiments/node-routes-oracle`) 재기록(fixture를 바꾸지 않았다; 대신 scratch에 설치한 실제 fastify로 새 모양을 직접 실행했다).
+  `main` 트리 대비 노드 10,459 → 10,535, 간선 15,321 → 15,459이고 바뀐 파일 밖 변화는 0이다(`bound-dispatch` 742 → 753, `candidate-dispatch`
+  219 → 231, `unresolved-calls` 4,573 → 4,602는 더한 코드의 호출).
+- 비용(CPU user, `main`/`7c7d908`/새 head): `require('./mK.js').setupK(app)` 모듈 200·800개 1.15·1.74 / 1.35·2.06 / 1.15·1.96초, 서로 부르는 도우미
+  10개(등록 없음) 0.83/1.01/0.89초, 그중 하나가 등록 0.83/2.97/0.84초(`/late` 손실 없음), 도우미 2,000개 사슬 1.14/1.33/1.22초, hackathon-starter
+  2.23/2.55/2.30초.
+- 실행하지 못한 것: GLM 리뷰(`packet-ask` 없음), Git 2.45+ change 캡처 테스트(로컬 skip), macOS·Windows·Node 24/26 job(CI).
 
 ### 이번에 살펴보고 남긴 것 (6회차)
 
 | 항목 | 이유 |
 |---|---|
-| 메서드(`helpers.mount(app)`)·`let`·다시 대입한 함수·매개변수로 받은 함수·콜백으로 넘긴 라우터 아래 등록 | 실제로 부를 함수를 정적으로 정하지 못한다. 걸으면 거짓 사실이 생기고(a05·a06), 세려면 "그 함수가 등록에 닿는지"를 같은 방식으로 판정해 새 limitation 문장을 정해야 한다(설계 결정). `main`과 같다. |
-| 변수에 담은 `fastify-plugin` 옵션(`const opts = { encapsulate: true }; fp(fn, opts)`) | 호출 전에 속성을 바꿀 수 있다(값 해석기는 대입을 보지 않는다). dynamic으로 남겼다. |
-| census의 두 인자 `fastify-plugin` 호출 중 참을 쓰는 것(`fp(plugin, { name: 'x' })`) | 예전처럼 모름이다. 참으로 정해도 직접 등록한 바인딩에만 쓰이고(감싼 결과 등록은 어댑터가 따로 본다) 이번 거짓 사실과 상관없다. |
-| CommonJS `require('./p')`로 불러 바로 등록한 `fastify-plugin` 결과, CommonJS 모듈 함수에 넘긴 플러그인 | 원래 `route-coverage:`(풀지 못한 플러그인)·dynamic(흘러감)이다. |
-| 서로 부르는 도우미의 경로별 프레임 폭증 | 라우터 문법이 있는 도우미에 이미 있던 해석기 성질이다(`cliqueall10`에서 `main`도 같음). 함수·대상별 메모는 순서·조건부 표식 의미를 바꾸는 설계 변경이다. |
-| 라우터 문법이 있는 도우미는 예전처럼 정적 대상 검사 없이 따라간다: `let mount = (a) => a.get('/let', …); mount = () => {}`와 `module.exports = { setup }; module.exports.setup = () => {}`를 구조 분해로 가져온 `setup(app)`은 `main`과 이 브랜치 모두 실제로 없는 `/let`·`/r`을 낸다(`fx-c/plet`·`p16`, 실행: 등록 없음) | 기존 거짓 사실이다(이번 변경과 상관없이 `main`에서 재현). 한 단계 규칙에 정적 대상 검사를 그대로 걸면 클래스 메서드로 등록하는 앱처럼 지금 맞게 나오는 사실까지 사라지므로, 메서드를 어떻게 다룰지 정하고 반례 corpus로 확인하는 후속 작업이다. |
-| CommonJS 내보내기 중 실제로는 그대로인데 따라가지 않는 것: `module.exports = { setup }` 뒤 `exports.setup = …`(별칭이 끊겨 영향 없음, c20), 조건부 내보내기(c8), `{ setup: function … }` 속성(c9) | 엄격한 판정이라 덜 정밀하지만 건전하다(`main`과 같음). |
+| 넘기기 도우미를 따라 걸어 사실을 내는 것 | 걷기가 조건부 `return` 뒤·`?:` 수신자·제너레이터 본문을 무조건 실행으로 보아 거짓 사실이 생겼다(리뷰 B1). 고치려면 걷기 전체에 조건부 탈출·수신자 갈래·제너레이터 규칙을 넣고(그러면 `main`의 h04b·h10b·h20b도 바뀐다), 내보내기 객체 변경을 프로젝트 전체에서 보고(S2), 모든 호출 자리를 걸었을 때만 독립 base 프레임을 지워야 한다(S3). 조정자 결정으로 세기만 한다. |
+| `main`부터 있던 거짓 사실: 라우터 문법이 있는 함수의 조건부 `return` 뒤 등록(h04b), 제너레이터 본문(h10b), `?:`로 고른 수신자의 두 갈래(h20b), 다시 대입한 `let` 함수·CommonJS 내보내기(h16·h17, 내 `fx-c/plet`·`p16`) | 위 걷기 규칙과 같은 설계 문제다. 고치면 지금 맞게 나오는 사실(클래스 메서드 등록 등)에 영향이 있어 반례 corpus가 필요하다. |
+| 클로저로 잡은 라우터(`function setup() { registerRoutes(app) } setup()`, h30) | 인자로 넘기지 않아 세는 규칙에 걸리지 않는다. 세려면 걷지 않은 함수 본문이 바깥 라우터를 참조하는지 봐야 한다. |
+| 콜백으로 부른 도우미(`d.after(() => addUsers(d))`, `forEach`) | 5회차와 같다(콜백 본문은 걷지 않는다). |
+| `fastify-plugin` 버전을 파일 위치마다 고르기 | 전역 합집합으로 건전하게 모른다. 위치별 판정은 Node 해석(중첩 `node_modules`)과 잠금 파일 경로를 맞춰야 한다. |
+| 변수에 담은 `fastify-plugin` 옵션, `encapsulate() {}` 메서드(e11, 실제로는 함수라 건너뜀) | 모름(dynamic)으로 남겼다. 메서드는 참이 아니므로 건너뜀으로 볼 수 있지만 작은 정밀도 개선이다. |
+| census의 두 인자 `fastify-plugin` 호출 중 참을 쓰는 것(`fp(plugin, { name: 'x' })`) | 예전처럼 모름이다. |
 | 타입 없는 fastify 플러그인, `"private": true` | 사용자 결정(다루지 않음). |
 
 ## Fastify 플러그인 접두사 이음 (2026-11-25, 5회차)
@@ -666,8 +662,8 @@ scratch에 설치해(`scratchpad/r6-tsograph/rt*`) `onRoute` 훅으로 실제 �
    이전 릴리스 커밋(`chore(release): prepare tsograph 0.11.0`)처럼 `package.json`·`package-lock.json`·CHANGELOG를 함께 바꾼다.
 2. isthmus에 게시본 검증과 `compatibility.json` 핀 갱신을 요청한다(isthmus 저장소의 일).
 3. 위 제외·남긴 항목 중 사용자가 고른 것.
-4. 6회차 표의 기존 거짓 사실(라우터 문법이 있는 도우미를 다시 대입하거나 CommonJS 내보내기를 나중에 바꾸는 모양) — 메서드를 어떻게 다룰지
-   정하고 반례 corpus로 확인한 뒤 한 단계 규칙에도 정적 대상 검사를 건다.
+4. 6회차 표의 기존 거짓 사실(라우터 문법이 있는 함수를 따라갈 때 조건부 `return` 뒤·제너레이터·`?:` 수신자·다시 대입한 바인딩) — 걷기 규칙을
+   바꾸는 설계와 반례 corpus 확인이 필요하다.
 
 ## 주의
 

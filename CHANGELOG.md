@@ -90,8 +90,13 @@
   `app.register(fp(enc, { encapsulate: true }), { prefix: '/encap' })`는 `/encap/enc`). tsograph는 감싼 플러그인을 모두 건너뜀으로 보아
   실제로 없는 `/enc`를 정적 사실로 냈다. 그 전 배포본(소스 확인: 1.6.1·2.3.4·3.0.1·4.0.0~4.2.1)은 옵션과 상관없이 참을 쓴다(fastify 4.29.1 +
   3.0.1·4.2.1 실행: `/enc`).
-  - 배포본: 잠금 파일의 최상위 설치 버전(없으면 선언 범위의 정확한 버전·`^`·`~`)이 모두 [4.3.0, 7.0.0)이면 옵션을 읽고, 모두 4.3.0 미만이면
-    읽지 않는다고 본다. 정하지 못하면(선언 없음, `^4.0.0`, `4.x`, 7 이상, 프리릴리스, 잠금 파일 버전이 섞임) 모른다.
+  - 배포본: 프로젝트 어디서든 설치될 수 있는 버전이 모두 [4.3.0, 7.0.0)이면 옵션을 읽고, 모두 4.3.0 미만이면 읽지 않는다고 본다. 후보는 잠금
+    파일 어디에든 있는 설치 버전(npm 중첩 `node_modules/fastify-plugin`·v1 중첩 `dependencies`, pnpm의 모든 importer, yarn·bun의 모든 항목 —
+    없으면 루트 선언 범위)과 루트 밖 모든 `package.json`의 선언 범위(정확한 버전·`^`·`~`)다. workspace 패키지가 루트와 다른 버전을 고정하면
+    (루트 `^4.5.1`, `packages/api` `4.2.1`) 그 패키지 파일은 4.2.1로 풀린다(실행 확인: `/enc`). 정하지 못하면(선언 없음, `^4.0.0`, `4.x`, 7 이상,
+    프리릴리스, 후보가 섞임, 루트 밖 `package.json`을 찾는 걷기가 상한·읽지 못한 디렉터리·symlink·금지 문자 이름을 만나거나 그 파일을 읽지
+    못함) 모른다. 루트 밖 `package.json`은 `encapsulate: true` 리터럴을 처음 만날 때 한 번 찾는다(소스 걷기와 같은 규칙으로 `node_modules`·
+    `dist`·점 디렉터리는 건너뛴다).
   - 옵션은 호출에 직접 쓴 리터럴만 읽는다. 없음·문자열 리터럴·템플릿, `encapsulate`가 없거나 `true`가 아닌 리터럴(`false`·숫자·문자열·
     `null`)이면 예전처럼 건너뛴다. 마지막 `encapsulate`가 `true` 키워드이고 옵션을 읽는 배포본이면 감싸기가 거짓을 쓰므로, 다른 자리가 그
     함수에 skip-override를 쓴 근거(기존 census)가 없을 때만 접두사를 붙이고, 옵션을 읽지 않는 배포본이면 건너뛴다. 그 밖(배포본을 모름,
@@ -106,6 +111,20 @@
     사실이 실제 등록 경로가 되거나(`/enc` → `/encap/enc`, 직접 등록한 바인딩은 dynamic → `/encap/enc`), 정하지 못하면 부모 접두사까지만 아는 dynamic이 된다(`route-coverage: N route declaration(s) have paths … dynamic`에 센다). dynamic이 된
     사실 중에는 예전 값이 실제와 같았던 것도 있다(배포본을 모르는데 실제로는 4.3.0 미만, `encapsulate` 뒤의 전개가 `false`를 줌) — 증명하지
     못한 사실이었다. 남은 한계: CommonJS `require('./p')`로 불러 바로 등록한 감싸기 결과는 원래처럼 풀지 못해 `route-coverage:`로 센다.
+- routes(server): 라우터를 인자로 넘기지만 tsograph가 걷지 않는 프로젝트 쪽 함수 호출을 `route-coverage:`로 센다. 해석기는 본문에 라우터
+  문법(프레임워크 멤버 호출·생성 식)이 있는 함수만 따라 들어가서, 앱을 받아 다른 도우미에 넘기기만 하는 함수(`mountUsers(app, users)` →
+  `inner(app, plugin)` → `app.register(plugin, …)`, Express `require('./routes')(app)` 집계 모듈)나 풀지 못한 대상(매개변수로 받은 함수,
+  `import x = require()` 객체의 메서드, 계산된 대상) 아래의 등록이 사실도 한계도 없이 빠졌다(fastify 4.29.1·5.12.8 실행: `/users/:id`). 이제
+  그런 호출 자리 수(여러 프레임에서 만나도 한 번)를 `route-coverage: N call(s) pass a router to a project function that has no route
+  registration syntax of its own or that tsograph could not resolve; tsograph does not walk such functions, so routes registered by the
+  functions they call may be missing`로 낸다. 인자 자체가 라우터로 풀리거나 `||`·`??`·`&&`·쉼표의 피연산자, `?:`의 갈래, 배열 원소, 객체
+  리터럴 속성 값(축약·전개 포함)이 그럴 때다. 패키지 함수(`cors(app)`)·lib 함수(`console.log(app)`)에 넘긴 것과 수신자를 풀지 못한 라우터
+  API 호출(`unknownApp.use(router.routes())`)은 세지 않는다. 사실은 바뀌지 않는다: 그런 함수를 따라 걷는 방식은 독립 리뷰에서 실제로 등록되지
+  않는 경로를 사실로 냈다(걷기가 조건부 `return` 뒤·`?:`로 고른 수신자·제너레이터 본문을 무조건 실행으로 본다, 실행 확인) — 그래서 세기만
+  한다. 실제 프로젝트 29개 루트 중 koajs/examples 하나에 이 줄이 생긴다(vhost 예제의 `composer(require('./apps/koa'))`).
+  - 남은 한계: 인자로 넘기지 않고 클로저로 잡은 라우터(`function setup() { registerRoutes(app) } setup()`)는 세지 않는다. 라우터 문법이 있는
+    함수를 따라갈 때의 기존 거짓 사실은 그대로다(main과 같다): 조건부 `return` 뒤의 등록, 제너레이터 본문, `?:`로 고른 수신자의 두 갈래, 다시
+    대입한 `let` 함수·CommonJS 내보내기.
 - graph·reach·impact: `type` 없이 다시 내보낸 interface·type alias·값 없는 namespace·JSDoc `@typedef`
   (`export { Config } from './types'`)의 export 노드를 `unresolved-export-aliases:`(대상을 해석하지 못함)로 세던 문제를 고쳤다. 이런
   이름은 타입만 가리켜 런타임 선언이 없으므로(TypeScript는 이 재내보내기를 emit에서 지운다) 이을 대상이 처음부터 없다. 이제 checker가
