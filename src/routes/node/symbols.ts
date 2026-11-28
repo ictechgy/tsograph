@@ -235,6 +235,44 @@ export function enclosingFunction(node: ts.Node): ts.SignatureDeclaration | unde
 }
 
 /**
+ * 식별자·속성 접근이 대입 대상인지 본다(`x = …`, 복합 대입, `x++`, 구조 분해 대입 안, `for (x of …)`·`for (x in …)`).
+ *
+ * @param node 식별자 또는 속성 접근
+ * @returns 대입 대상이면 true
+ */
+export function isAssignmentTarget(node: ts.Expression): boolean {
+  let current: ts.Node = node;
+  for (;;) {
+    const parent: ts.Node = current.parent;
+    if (ts.isParenthesizedExpression(parent) || ts.isAsExpression(parent) || ts.isNonNullExpression(parent) || ts.isSatisfiesExpression(parent)
+      || ts.isTypeAssertionExpression(parent) || ts.isArrayLiteralExpression(parent) || ts.isObjectLiteralExpression(parent) || ts.isSpreadElement(parent)
+      || ts.isSpreadAssignment(parent) || (ts.isShorthandPropertyAssignment(parent) && parent.name === current)
+      || (ts.isPropertyAssignment(parent) && parent.initializer === current)
+      || (ts.isBinaryExpression(parent) && parent.operatorToken.kind === ts.SyntaxKind.EqualsToken && parent.left === current
+        && (ts.isArrayLiteralExpression(parent.parent) || ts.isObjectLiteralExpression(parent.parent) || ts.isPropertyAssignment(parent.parent)))) {
+      current = parent;
+      continue;
+    }
+    if (ts.isBinaryExpression(parent)) return parent.left === current && isAssignmentOperator(parent.operatorToken.kind);
+    if (ts.isForOfStatement(parent) || ts.isForInStatement(parent)) return parent.initializer === current;
+    if (ts.isPrefixUnaryExpression(parent) || ts.isPostfixUnaryExpression(parent)) {
+      return parent.operator === ts.SyntaxKind.PlusPlusToken || parent.operator === ts.SyntaxKind.MinusMinusToken;
+    }
+    return false;
+  }
+}
+
+/**
+ * 연산자가 대입(복합 대입 포함)인지 본다.
+ *
+ * @param operator 연산자
+ * @returns 대입이면 true
+ */
+export function isAssignmentOperator(operator: ts.SyntaxKind): boolean {
+  return operator >= ts.SyntaxKind.FirstAssignment && operator <= ts.SyntaxKind.LastAssignment;
+}
+
+/**
  * 라우터·앱 값의 타입에 있는 속성 이름이다. Express `Router`·`Application`은 `route`·`stack`, @koa/router `routes()`의
  * 반환 타입(`RouterComposedMiddleware`)은 `router`, 라우터 자체는 `routes`를 가진다. 일반 미들웨어 함수 타입에는 없다.
  */

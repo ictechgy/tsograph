@@ -553,7 +553,9 @@ synthetic fixtures under `fixtures/node/`.
 
 - **Registrations** are collected by a static interpreter that walks module top levels in order and
   follows project functions that receive or create a router (`registerRoutes(app)`, `createApp()`,
-  Fastify plugins): `app.METHOD`/`all`/`on`/`route()` builders, `use()`/`route()`/`register()` mounts
+  Fastify plugins; a helper that only passes the router on is followed when the call has a single static
+  target that leads to router syntax, while methods and reassignable bindings are not):
+  `app.METHOD`/`all`/`on`/`route()` builders, `use()`/`route()`/`register()` mounts
   with their prefixes, Hono `basePath()`, @koa/router `prefix`, Fastify `prefix` and `fastify-plugin`,
   and NestJS `@Controller`/`@Get`… with `setGlobalPrefix`, URI versioning, and `RouterModule`. Values
   are followed through `const`s, imports, enums, `as const` objects, template literals, and CommonJS
