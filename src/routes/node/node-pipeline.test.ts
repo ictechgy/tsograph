@@ -126,6 +126,43 @@ test('라우터를 받아 다른 도우미에 넘기기만 하는 함수도 대�
   ]);
 });
 
+test('CommonJS 모듈의 넘기기 도우미는 내보내기 객체를 바꾸지 않을 때만 따라간다', async () => {
+  // 실제 fastify 4.29.1·5.12.8: `/named`·`/property`·`/shorthand`·`/users`. `require()`는 모듈을 다 실행한 뒤의 내보내기 객체를 돌려주므로
+  // 그 뒤에 바꾼 `mutated`(모듈 객체로도 구조 분해 별칭으로도)·`assigned`·`twice`·`twiceNamed`는 아무것도 등록하지 않는다(따라가면 없는 경로를 낸다).
+  const helper = (path: string): string => `function helper(a) { a.get('/${path}', async () => 'x'); }\n`;
+  const document = await scanNodeProject({
+    'package.json': packageJson({ fastify: '5.2.0' }),
+    'src/named.js': `${helper('named')}function named(a) { helper(a); }\nmodule.exports = { named };\n`,
+    'src/mutated.js': `${helper('mutated')}function setup(a) { helper(a); }\nmodule.exports = { setup };\nmodule.exports.setup = function () {};\n`,
+    'src/aggregate.js': "const users = require('./users.js');\nmodule.exports = function (app) { users(app); };\n",
+    'src/users.js': "module.exports = function (app) { app.get('/users', async () => 'u'); };\n",
+    'src/shorthand.js': `${helper('shorthand')}function setup(a) { helper(a); }\nmodule.exports = { setup };\n`,
+    'src/property.js': `${helper('property')}exports.setup = function (a) { helper(a); };\n`,
+    'src/assigned.js': `${helper('assigned')}exports.setup = function (a) { helper(a); };\nObject.assign(exports, { setup() {} });\n`,
+    'src/twice.js': `${helper('twice')}module.exports = function (a) { helper(a); };\nmodule.exports = function () {};\n`,
+    'src/twiceNamed.js': `${helper('twiceNamed')}function setup(a) { helper(a); }\nmodule.exports = { setup };\nmodule.exports = { setup: function () {} };\n`,
+    'src/app.js': [
+      "const Fastify = require('fastify');",
+      "const { named } = require('./named.js');",
+      "const mutated = require('./mutated.js');",
+      "const { setup: viaAlias } = require('./mutated.js');",
+      "const { setup: viaTwice } = require('./twiceNamed.js');",
+      'const app = Fastify();',
+      "require('./aggregate.js')(app);",
+      "require('./shorthand.js').setup(app);",
+      "require('./property.js').setup(app);",
+      'named(app);',
+      'mutated.setup(app);',
+      'viaAlias(app);',
+      'viaTwice(app);',
+      "require('./assigned.js').setup(app);",
+      "require('./twice.js')(app);",
+      'module.exports = app;',
+    ].join('\n'),
+  });
+  assert.deepEqual(factLines(document), ['GET root /named strict', 'GET root /property strict', 'GET root /shorthand strict', 'GET root /users strict']);
+});
+
 test('인자가 라우터 대상으로 풀리지 않은 매개변수는 타입 주석으로 라우터임을 알면 독립 프레임처럼 base 앵커다', async () => {
   // 예전에는 부른 함수를 독립 프레임으로 걷지 않으면서 호출 프레임에서는 수신자를 풀지 못해 사실도 한계도 없었다(부르지 않았으면 base였다).
   const fastify = await scanNodeProject({

@@ -149,6 +149,8 @@ class RouterInterpreter implements InterpreterContext {
   private readonly routerSyntaxCache = new Map<ts.Node, boolean>();
   /** 파일 → 그 파일에서 대입 대상이 되는 이름의 심볼(별칭을 따라간 뒤)이다. 라우터를 넘기기만 하는 호출의 대상이 정적인지 볼 때 쓴다. */
   private readonly assignedSymbols = new Map<ts.SourceFile, ReadonlySet<ts.Symbol>>();
+  /** 파일 → CommonJS 내보내기 객체를 최상위의 한 번씩 대입 말고는 바꾸지 않는지({@link hasFrozenCommonJsExports}) */
+  private readonly frozenExports = new Map<ts.SourceFile, boolean>();
   /** 함수 → 본문의 호출을 따라 라우터 문법이 있는 함수에 닿을 수 있는지(강연결 요소마다 한 번 정한다) */
   private readonly reachCache = new Map<ts.Node, boolean>();
   /** 포함 파일·지정자별 `require` 해석 결과다. 같은 require를 프레임마다 다시 해석하지 않는다. */
@@ -955,13 +957,13 @@ class RouterInterpreter implements InterpreterContext {
   }
 
   /**
-   * 라우터를 넘기기만 하는 호출의 대상 함수가 정적으로 하나인지 본다. 호출 대상이 함수 식·화살표 함수 자체이거나, 식별자 또는 모듈 객체
-   * (네임스페이스 import, JavaScript의 `require()` 별칭)의 점 접근이고 그 바인딩(별칭을 따라간 뒤)의 선언이 하나뿐이며 다음 중 하나여야
-   * 한다: 함수 식·화살표 함수를 초기값으로 둔 `const`, 선언한 파일에서 다시 대입하지 않는 본문 있는 함수 선언(가져온 바인딩은 선언한
-   * 모듈만 바꿀 수 있다), 모듈 최상위 문장에서 함수 식·화살표 함수를 대입한 CommonJS 내보내기(`module.exports = function …`,
-   * `exports.mount = …`; 다시 대입하면 선언이 둘이 된다). 메서드·그 밖의 속성 호출(재정의할 수 있다), `let`·`var`, 다시 대입한 함수 선언,
-   * 매개변수로 받은 함수, 오버로드는 실제로 부를 함수를 정할 수 없어 이 규칙으로는 따라가지 않는다 — 다른 함수의 본문을 걸으면 없는
-   * 등록을 사실로 내게 된다.
+   * 라우터를 넘기기만 하는 호출의 대상 함수가 정적으로 하나인지 본다. 호출 대상이 함수 식·화살표 함수 자체, 상대 `require('./x')` 호출
+   * (그 모듈의 `module.exports`), 식별자, 또는 모듈 객체(네임스페이스 import, JavaScript의 `require()` 별칭, 상대 `require()` 호출)의 점
+   * 접근이어야 하고, 그 바인딩이 {@link isStaticBinding}이어야 한다. 모듈 경계를 넘는 바인딩(별칭, 모듈 객체·`require()`를 거친 접근)은
+   * 선언한 파일이 CommonJS 내보내기 객체를 바꾸지 않아야 한다({@link hasFrozenCommonJsExports}) — `require()`는 모듈을 다 실행한 뒤의
+   * 내보내기 객체를 돌려주므로 그 뒤의 `module.exports.mount = …`·`Object.assign(exports, …)`가 가져가는 값을 바꾼다. 메서드·그 밖의 속성
+   * 호출(재정의할 수 있다), `let`·`var`, 다시 대입한 함수 선언, 매개변수로 받은 함수, 오버로드는 실제로 부를 함수를 정할 수 없어 이 규칙으로는
+   * 따라가지 않는다 — 다른 함수의 본문을 걸으면 없는 등록을 사실로 내게 된다.
    *
    * @param callee 호출 대상 식
    * @returns 정적으로 하나면 true
@@ -969,14 +971,35 @@ class RouterInterpreter implements InterpreterContext {
   private isStaticCallee(callee: ts.Expression): boolean {
     const node = unwrap(callee);
     if (ts.isArrowFunction(node) || ts.isFunctionExpression(node)) return true;
-    const name = ts.isIdentifier(node) ? node : ts.isPropertyAccessExpression(node) && this.isModuleObject(node.expression) ? node.name : undefined;
+    if (ts.isCallExpression(node)) {
+      // JavaScript CommonJS 파일은 TypeScript가 외부 모듈로 보지 않아 소스 파일 노드로는 모듈 심볼을 얻지 못하므로 지정자로 얻는다.
+      const specifier = this.requiredModule(node) === undefined ? undefined : node.arguments[0];
+      const moduleSymbol = specifier === undefined ? undefined : symbolAt(this.checker, specifier);
+      const exported = moduleSymbol?.exports?.get(ts.InternalSymbolName.ExportEquals);
+      return exported !== undefined && this.isStaticBinding(exported, true);
+    }
+    const viaModule = ts.isPropertyAccessExpression(node) && this.isModuleObject(node.expression);
+    const name = ts.isIdentifier(node) ? node : viaModule ? (node as ts.PropertyAccessExpression).name : undefined;
     const raw = name === undefined ? undefined : symbolAt(this.checker, name);
-    if (raw === undefined) return false;
-    const symbol = resolveAlias(this.checker, raw);
-    const declarations = symbol.declarations ?? [];
+    return raw !== undefined && this.isStaticBinding(raw, viaModule || (raw.flags & ts.SymbolFlags.Alias) !== 0);
+  }
+
+  /**
+   * 바인딩(별칭을 따라간 뒤)의 선언이 하나뿐이고 실제로 묶인 함수가 하나로 정해지는지 본다: 함수 식·화살표 함수를 초기값으로 둔 `const`,
+   * 선언한 파일에서 다시 대입하지 않는 본문 있는 함수 선언(가져온 바인딩은 선언한 모듈만 바꿀 수 있다), 모듈 최상위 문장에서 함수 식·화살표
+   * 함수를 대입한 CommonJS 내보내기(`module.exports = function …`, `exports.mount = …`; 다시 대입하면 선언이 둘이 된다). JavaScript의
+   * `module.exports = { mount }`는 TypeScript가 그 속성을 `mount` 선언의 별칭으로 묶어 함수 선언으로 닿는다.
+   *
+   * @param symbol 심볼
+   * @param crossesModule 모듈 경계를 넘어 가져온 바인딩인지(그러면 선언한 파일의 내보내기 객체가 바뀌지 않아야 한다)
+   * @returns 정해지면 true
+   */
+  private isStaticBinding(symbol: ts.Symbol, crossesModule: boolean): boolean {
+    const resolved = resolveAlias(this.checker, symbol);
+    const declarations = resolved.declarations ?? [];
     const declaration = declarations.length === 1 ? declarations[0]! : undefined;
-    if (declaration === undefined) return false;
-    if (ts.isFunctionDeclaration(declaration)) return declaration.body !== undefined && !this.assignedSymbolsOf(declaration.getSourceFile()).has(symbol);
+    if (declaration === undefined || (crossesModule && !this.hasFrozenCommonJsExports(declaration.getSourceFile()))) return false;
+    if (ts.isFunctionDeclaration(declaration)) return declaration.body !== undefined && !this.assignedSymbolsOf(declaration.getSourceFile()).has(resolved);
     if (ts.isVariableDeclaration(declaration)) {
       const initializer = declaration.initializer === undefined ? undefined : unwrap(declaration.initializer);
       return (ts.getCombinedNodeFlags(declaration) & ts.NodeFlags.Const) !== 0 && initializer !== undefined && (ts.isArrowFunction(initializer) || ts.isFunctionExpression(initializer));
@@ -985,13 +1008,46 @@ class RouterInterpreter implements InterpreterContext {
   }
 
   /**
-   * 식이 모듈 객체(네임스페이스 import, JavaScript의 `require()` 별칭)를 가리키는지 본다. 그 점 접근은 모듈이 내보낸 바인딩이다.
+   * 파일이 CommonJS 내보내기 객체를 모듈 최상위 문장의 대입(`module.exports = …`, `module.exports.a = …`, `exports.a = …`) 말고는 쓰지 않는지
+   * 본다(파일마다 한 번, 재귀 없이). 같은 이름을 두 번 대입하거나, `module.exports = …`와 이름 대입을 함께 쓰거나, 내보낸 객체 리터럴에 전개·
+   * 계산된 키·같은 이름이 있거나, 그 객체를 다른 자리에서 읽기만 해도(호출 인자·함수 안·조건 아래) 바뀔 수 있다고 본다. CommonJS를 쓰지 않는
+   * 파일(ES 모듈의 내보내기는 다시 묶을 수 없다)은 참이다.
+   *
+   * @param sourceFile 소스
+   * @returns 바꾸지 않으면 true
+   */
+  private hasFrozenCommonJsExports(sourceFile: ts.SourceFile): boolean {
+    const cached = this.frozenExports.get(sourceFile);
+    if (cached !== undefined) return cached;
+    const assigned = new Map<string, number>();
+    let frozen = true;
+    const stack: ts.Node[] = [sourceFile];
+    while (stack.length > 0 && frozen) {
+      const node = stack.pop()!;
+      if (isModuleExports(node as ts.Expression) || isExportsReference(node)) {
+        const name = topLevelExportName(node as ts.Expression);
+        const count = name === undefined ? 0 : (assigned.get(name) ?? 0) + 1;
+        if (name !== undefined) assigned.set(name, count);
+        frozen = count === 1;
+        continue;
+      }
+      ts.forEachChild(node, (child) => { stack.push(child); });
+    }
+    frozen &&= !(assigned.has('default') && assigned.size > 1);
+    this.frozenExports.set(sourceFile, frozen);
+    return frozen;
+  }
+
+  /**
+   * 식이 모듈 객체(네임스페이스 import, JavaScript의 `require()` 별칭, 상대 `require('./x')` 호출)를 가리키는지 본다. 그 점 접근은 모듈이
+   * 내보낸 바인딩이다.
    *
    * @param expression 식
    * @returns 모듈 객체면 true
    */
   private isModuleObject(expression: ts.Expression): boolean {
     const node = unwrap(expression);
+    if (ts.isCallExpression(node)) return this.requiredModule(node) !== undefined;
     const raw = ts.isIdentifier(node) ? symbolAt(this.checker, node) : undefined;
     return raw !== undefined && (resolveAlias(this.checker, raw).declarations ?? []).some(ts.isSourceFile);
   }
@@ -1083,6 +1139,41 @@ function isTopLevelFunctionExport(declaration: ts.Declaration): boolean {
   if (!ts.isExpressionStatement(assignment.parent) || !ts.isSourceFile(assignment.parent.parent)) return false;
   const value = unwrap(assignment.right);
   return ts.isArrowFunction(value) || ts.isFunctionExpression(value);
+}
+
+/**
+ * 식별자가 CommonJS `exports` 객체를 가리키는 자리인지 본다(속성 이름·선언 이름·객체 리터럴 키의 `exports`는 아니다).
+ *
+ * @param node 노드
+ * @returns 그렇다면 true
+ */
+function isExportsReference(node: ts.Node): boolean {
+  if (!ts.isIdentifier(node) || node.text !== 'exports') return false;
+  const parent = node.parent;
+  if ((ts.isPropertyAccessExpression(parent) || ts.isPropertyAssignment(parent) || ts.isPropertyDeclaration(parent) || ts.isMethodDeclaration(parent)) && parent.name === node) return false;
+  return !(ts.isVariableDeclaration(parent) || ts.isParameter(parent) || ts.isFunctionDeclaration(parent) || ts.isBindingElement(parent)) || parent.name !== node;
+}
+
+/**
+ * CommonJS 내보내기 객체 참조가 모듈 최상위 문장의 대입 대상이면 내보낸 이름(`module.exports = …`는 `default`)이다. `module.exports = { … }`의
+ * 객체 리터럴은 축약 속성·`이름: 값` 속성만 있고 이름이 겹치지 않아야 한다. 그 밖의 자리(읽기, 함수 안·조건 아래, `exports = …`)는 undefined다.
+ *
+ * @param reference `module.exports` 또는 `exports` 식
+ * @returns 이름 또는 undefined
+ */
+function topLevelExportName(reference: ts.Expression): string | undefined {
+  const parent = reference.parent;
+  const isTopLevelAssignment = (target: ts.Expression): boolean => ts.isBinaryExpression(target.parent) && target.parent.operatorToken.kind === ts.SyntaxKind.EqualsToken
+    && target.parent.left === target && ts.isExpressionStatement(target.parent.parent) && ts.isSourceFile(target.parent.parent.parent);
+  if (ts.isPropertyAccessExpression(parent) && parent.expression === reference) return isTopLevelAssignment(parent) ? parent.name.text : undefined;
+  if (!isModuleExports(reference) || !isTopLevelAssignment(reference)) return undefined;
+  const value = unwrap((parent as ts.BinaryExpression).right);
+  if (!ts.isObjectLiteralExpression(value)) return 'default';
+  const names = value.properties.map((property) => {
+    if (ts.isShorthandPropertyAssignment(property)) return property.name.text;
+    return ts.isPropertyAssignment(property) && ts.isIdentifier(property.name) ? property.name.text : undefined;
+  });
+  return names.every((name) => name !== undefined) && new Set(names).size === names.length ? 'default' : undefined;
 }
 
 /**
