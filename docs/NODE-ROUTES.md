@@ -41,22 +41,13 @@ symlink를 거치면 역시 쓰지 않고 센다(그 디렉터리에서 글롭�
   내보내기, CommonJS `module.exports`·`exports.x`·`require('./x')`, 객체 속성, 클래스의 `this.app`, 체이닝, Hono `basePath()` 파생,
   라우터를 돌려주는 프로젝트 팩토리 함수.
 - 라우터를 인자로 받거나 만드는 프로젝트 함수 호출(`registerRoutes(app)`, `createApp()`, Fastify 플러그인)은 새 프레임에서 본문을
-  걷는다(매개변수 → 호출 인자 바인딩, 깊이 8, 프레임 20,000개, 재귀는 한 번). 넘으면 `route-coverage:`로 센다. 본문에 라우터 문법
-  (프레임워크 멤버 호출·생성 식)이 있는 함수는 늘 따라가고, 받은 라우터를 다른 도우미에 넘기기만 하는 함수(`mountUsers(app, users)` →
-  `inner(app, plugin)` → `app.register(plugin, …)`)는 세 조건을 모두 만족할 때 따라간다: 인자 하나가 라우터 대상으로 풀린다; 호출 대상이
-  정적으로 하나다(함수 식·화살표 함수 자체, 또는 식별자·모듈 객체(네임스페이스 import, JavaScript `require()` 별칭)의 점 접근이고 선언이
-  하나뿐인 함수 식·화살표 함수 `const`, 선언한 파일에서 다시 대입하지 않는 함수 선언, 모듈 최상위 문장에서 함수를 대입한 CommonJS
-  내보내기); 본문의 호출(콜백 본문 제외)을 따라가면 라우터 문법이 있는 함수에 닿는다(Tarjan 강연결 요소로 재귀 없이 요소마다 한 번
-  정한다). 메서드·그 밖의 속성 호출(재정의할 수 있다), `let`·`var`, 다시 대입한 함수, 매개변수로 받은 함수, 콜백으로 부른 함수는 이
-  규칙으로 따라가지 않는다(남은 한계: 사실도 한계도 없다). 닿는 도우미끼리 서로 부르면 호출 경로마다 프레임을 만드는 성질(라우터 문법이
-  있는 도우미와 같다)이라, 서로 모두 부르는 도우미 10개는 프레임 상한에 닿아 그 뒤 등록을 `route-coverage:`로 센다.
+  걷는다(매개변수 → 호출 인자 바인딩, 깊이 8, 프레임 20,000개, 재귀는 한 번). 넘으면 `route-coverage:`로 센다.
 - if·switch·반복문·catch·`?:`·`&&`·`||`·`??` 아래의 등록은 **조건부**다. 사실 대신 그 템플릿으로 스코프를 단
   `route-coverage:`로 낸다(pythograph의 Django 조건부 등록과 같은 결정).
 - 어느 프레임에서도 걷지 않은 함수 중 라우터 문법이 있는 것(프로젝트 밖에서 부르는 `export default function (app: Hono)`,
   생성자에서 `this.app = express()`)은 마지막에 독립 프레임으로 걷는다. 타입 주석만으로 라우터임을 아는 매개변수(`Hono`,
   Express `Router`·`Express`·`Application`, @koa/router `Router`, `FastifyInstance`)는 붙는 위치를 모르는 라우터로 보고
-  `pathAnchor: "base"`와 `unresolved-route-prefix:`로 낸다. 호출 프레임에서도 그 매개변수의 인자가 라우터 대상으로 풀리지 않으면
-  (`mount(external.app)`, 인자 없이 부름) 같은 base 라우터다. 그 아래에서 리터럴 접두사로 붙인 하위 라우터·플러그인은 그 접두사를
+  `pathAnchor: "base"`와 `unresolved-route-prefix:`로 낸다. 그 아래에서 리터럴 접두사로 붙인 하위 라우터·플러그인은 그 접두사를
   base 뒤의 꼬리로 잇는다(`r.use('/k', sub.routes())` → `/k/x` base, Fastify `register(users, { prefix: '/users' })` → `/users/{}` base).
 - 경로 값은 문자열 리터럴, `const`, import한 상수, 열거형 멤버, `as const` 객체 속성, 템플릿 문자열·`+` 연결을 따라간다. 앞부분만
   확정되면(`` `/users/${id}` ``) dynamic 사실의 `dynamicScope` 접두사로 쓴다. 경로 값 하나는 4,096단계(식 하나를 구하는 호출)와

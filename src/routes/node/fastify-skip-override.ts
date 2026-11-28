@@ -29,7 +29,7 @@ import ts from 'typescript';
 import type { FastifyPluginEncapsulate } from './node-frameworks.ts';
 import { isNodeTestPath } from './node-project.ts';
 import type { InterpreterContext } from './router-interpreter.ts';
-import { calleeFromPackage, isAssignmentOperator, isAssignmentTarget, resolveAlias, symbolAt, unwrap } from './symbols.ts';
+import { calleeFromPackage, resolveAlias, symbolAt, unwrap } from './symbols.ts';
 
 /** 플러그인이 캡슐화를 건너뛰는지다. */
 export type SkipOverride = 'no' | 'yes' | 'unknown';
@@ -578,6 +578,34 @@ function isObjectOnlyUse(node: ts.Expression): boolean {
 }
 
 /**
+ * 식별자·속성 접근이 대입 대상인지 본다(`x = …`, 복합 대입, `x++`, 구조 분해 대입 안, `for (x of …)`·`for (x in …)`).
+ *
+ * @param node 식별자 또는 속성 접근
+ * @returns 대입 대상이면 true
+ */
+function isAssignmentTarget(node: ts.Expression): boolean {
+  let current: ts.Node = node;
+  for (;;) {
+    const parent: ts.Node = current.parent;
+    if (ts.isParenthesizedExpression(parent) || ts.isAsExpression(parent) || ts.isNonNullExpression(parent) || ts.isSatisfiesExpression(parent)
+      || ts.isTypeAssertionExpression(parent) || ts.isArrayLiteralExpression(parent) || ts.isObjectLiteralExpression(parent) || ts.isSpreadElement(parent)
+      || ts.isSpreadAssignment(parent) || (ts.isShorthandPropertyAssignment(parent) && parent.name === current)
+      || (ts.isPropertyAssignment(parent) && parent.initializer === current)
+      || (ts.isBinaryExpression(parent) && parent.operatorToken.kind === ts.SyntaxKind.EqualsToken && parent.left === current
+        && (ts.isArrayLiteralExpression(parent.parent) || ts.isObjectLiteralExpression(parent.parent) || ts.isPropertyAssignment(parent.parent)))) {
+      current = parent;
+      continue;
+    }
+    if (ts.isBinaryExpression(parent)) return parent.left === current && isAssignmentOperator(parent.operatorToken.kind);
+    if (ts.isForOfStatement(parent) || ts.isForInStatement(parent)) return parent.initializer === current;
+    if (ts.isPrefixUnaryExpression(parent) || ts.isPostfixUnaryExpression(parent)) {
+      return parent.operator === ts.SyntaxKind.PlusPlusToken || parent.operator === ts.SyntaxKind.MinusMinusToken;
+    }
+    return false;
+  }
+}
+
+/**
  * 맵의 목록에 값을 더한다.
  *
  * @param map 맵
@@ -749,6 +777,16 @@ function exportsRoot(expression: ts.Expression): ts.Expression {
   let current = expression;
   while (ts.isPropertyAccessExpression(current) && !isModuleExportsReference(current)) current = current.expression;
   return current;
+}
+
+/**
+ * 연산자가 대입(복합 대입 포함)인지 본다.
+ *
+ * @param operator 연산자
+ * @returns 대입이면 true
+ */
+function isAssignmentOperator(operator: ts.SyntaxKind): boolean {
+  return operator >= ts.SyntaxKind.FirstAssignment && operator <= ts.SyntaxKind.LastAssignment;
 }
 
 /**

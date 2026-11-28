@@ -8,9 +8,7 @@
  * - 프레임워크 어댑터의 멤버 이름(`get`·`use`·`route`…)을 부르는 호출은 수신자를 라우터 대상으로 풀어 어댑터가 사건으로
  *   기록한다.
  * - 라우터를 인자로 받거나 라우터를 만드는 프로젝트 함수 호출(`registerRoutes(app)`, `createApp()`)은 새 프레임에서 그
- *   본문을 걷는다(매개변수 → 호출 인자 바인딩, 깊이 상한). 본문에 라우터 문법이 있거나, 인자 하나가 라우터 대상으로 풀리는
- *   함수다(받은 라우터를 다른 도우미에 넘기기만 하는 함수). 같은 호출·프레임은 한 번만 걷는다. 인자가 라우터 대상으로 풀리지 않은
- *   매개변수는 타입 주석으로 라우터임을 알면 독립 프레임처럼 붙는 위치를 모르는 라우터다.
+ *   본문을 걷는다(매개변수 → 호출 인자 바인딩, 깊이 상한). 같은 호출·프레임은 한 번만 걷는다.
  * - if·switch·반복문·catch·`?:`·`&&`·`||`·`??` 아래의 사건은 조건부로 표시한다.
  * - 어느 프레임에서도 걷지 않은 함수 중 라우터 문법이 있는 것은 마지막에 독립 프레임으로 걷는다(프로젝트 밖에서 부르는
  *   `export default function (app: Hono)` 등). 이 사건들은 타임라인 뿌리가 달라 순서를 증명하지 않는다.
@@ -32,7 +30,7 @@ import {
   type RouterInstance,
   type RouterTarget,
 } from './router-model.ts';
-import { enclosingFunction, isAssignmentTarget, packageBindingOf, requireBinding, resolveAlias, symbolAt, unwrap } from './symbols.ts';
+import { enclosingFunction, packageBindingOf, requireBinding, resolveAlias, symbolAt, unwrap } from './symbols.ts';
 import {
   booleanOption,
   declarationValue,
@@ -147,10 +145,6 @@ class RouterInterpreter implements InterpreterContext {
   private readonly interpretedFunctions = new Set<ts.Node>();
   private readonly activeFunctions = new Set<ts.Node>();
   private readonly routerSyntaxCache = new Map<ts.Node, boolean>();
-  /** 파일 → 그 파일에서 대입 대상이 되는 이름의 심볼(별칭을 따라간 뒤)이다. 라우터를 넘기기만 하는 호출의 대상이 정적인지 볼 때 쓴다. */
-  private readonly assignedSymbols = new Map<ts.SourceFile, ReadonlySet<ts.Symbol>>();
-  /** 함수 → 본문의 호출을 따라 라우터 문법이 있는 함수에 닿을 수 있는지(강연결 요소마다 한 번 정한다) */
-  private readonly reachCache = new Map<ts.Node, boolean>();
   /** 포함 파일·지정자별 `require` 해석 결과다. 같은 require를 프레임마다 다시 해석하지 않는다. */
   private readonly requiredModules = new Map<string, ts.SourceFile | undefined>();
   /** 지금 해석 중인 `require`가 상한을 넘은 package.json을 만났는지 여부다. */
@@ -382,10 +376,7 @@ class RouterInterpreter implements InterpreterContext {
     const symbol = symbolAt(this.checker, node);
     if (symbol === undefined) return [];
     const binding = findBinding(frame, symbol);
-    if (binding !== undefined) {
-      const targets = this.bindingTargets(binding);
-      return targets.length > 0 ? targets : this.unboundParameterTargets(symbol);
-    }
+    if (binding !== undefined) return this.bindingTargets(binding);
     const resolved = resolveAlias(this.checker, symbol);
     const declaration = resolved.valueDeclaration ?? resolved.declarations?.[0];
     if (declaration === undefined) return [];
@@ -393,18 +384,6 @@ class RouterInterpreter implements InterpreterContext {
     if (ts.isParameter(declaration)) return this.opaqueTargets(declaration);
     const value = declarationValue(this, declaration, frame);
     return value === undefined ? [] : this.resolveTargets(value.expression, value.frame);
-  }
-
-  /**
-   * 호출 인자가 라우터 대상으로 풀리지 않은 매개변수의 대상이다. 타입 주석으로 라우터임을 알면 독립 프레임과 같은 opaque 인스턴스다 —
-   * 대상을 모르는 인자로 불렀다고 그 함수의 등록을 버리면, 부르지 않은 함수(독립 프레임)보다 덜 알리는 조용한 누락이 된다.
-   *
-   * @param symbol 바인딩의 심볼
-   * @returns 대상 목록(매개변수가 아니거나 타입 주석이 라우터가 아니면 빈 목록)
-   */
-  private unboundParameterTargets(symbol: ts.Symbol): readonly RouterTarget[] {
-    const declaration = resolveAlias(this.checker, symbol).valueDeclaration;
-    return declaration !== undefined && ts.isParameter(declaration) ? this.opaqueTargets(declaration) : [];
   }
 
   /**
@@ -853,171 +832,7 @@ class RouterInterpreter implements InterpreterContext {
       }
     }
     const fn = this.functionOf(unwrap(call.expression), frame, 0);
-    if (fn === undefined) return;
-    if (this.hasRouterSyntax(fn.node) || (this.isStaticCallee(call.expression) && this.reachesRouterSyntax(fn.node) && this.passesRouter(call, frame))) {
-      this.interpretCall(fn.node, fn.frame, call, frame, conditional);
-    }
-  }
-
-  /**
-   * 함수 본문의 호출을 따라가면 라우터 문법이 있는 함수에 닿을 수 있는지 본다. 라우터를 넘기기만 하는 도우미 중 어디에도 닿지 않는 것
-   * (훅·로거·오류 처리기 설정)은 걷지 않아, 서로 부르는 도우미가 프레임 상한을 써 버리거나 걷지 못한 호출 수를 부풀리지 않는다.
-   * 호출 관계는 순환할 수 있으므로 Tarjan 강연결 요소를 재귀 없이 구해 요소마다 한 번 정한다(살펴본 호출 수에 선형).
-   *
-   * @param root 함수
-   * @returns 닿을 수 있으면 true
-   */
-  private reachesRouterSyntax(root: ts.SignatureDeclaration): boolean {
-    const memo = this.reachCache.get(root);
-    if (memo !== undefined) return memo;
-    const order = new Map<ts.Node, number>();
-    const low = new Map<ts.Node, number>();
-    const reach = new Map<ts.Node, boolean>();
-    const stack: ts.Node[] = [];
-    const onStack = new Set<ts.Node>();
-    const frames: { readonly fn: ts.SignatureDeclaration; readonly next: readonly ts.SignatureDeclaration[]; position: number }[] = [];
-    const open = (fn: ts.SignatureDeclaration): void => {
-      order.set(fn, order.size);
-      low.set(fn, order.get(fn)!);
-      stack.push(fn);
-      onStack.add(fn);
-      const found = this.hasRouterSyntax(fn);
-      reach.set(fn, found);
-      frames.push({ fn, next: found ? [] : this.calledFunctions(fn), position: 0 });
-    };
-    open(root);
-    while (frames.length > 0) {
-      const frame = frames[frames.length - 1]!;
-      if (frame.position < frame.next.length) {
-        const target = frame.next[frame.position++]!;
-        const done = this.reachCache.get(target);
-        if (done !== undefined) reach.set(frame.fn, reach.get(frame.fn)! || done);
-        else if (!order.has(target)) open(target);
-        else if (onStack.has(target)) low.set(frame.fn, Math.min(low.get(frame.fn)!, order.get(target)!));
-        continue;
-      }
-      frames.pop();
-      const parent = frames[frames.length - 1];
-      if (low.get(frame.fn) === order.get(frame.fn)) {
-        const members: ts.Node[] = [];
-        let member: ts.Node;
-        do {
-          member = stack.pop()!;
-          onStack.delete(member);
-          members.push(member);
-        } while (member !== frame.fn);
-        const result = members.some((each) => reach.get(each));
-        for (const each of members) this.reachCache.set(each, result);
-        if (parent !== undefined) reach.set(parent.fn, reach.get(parent.fn)! || result);
-      } else if (parent !== undefined) {
-        low.set(parent.fn, Math.min(low.get(parent.fn)!, low.get(frame.fn)!));
-        reach.set(parent.fn, reach.get(parent.fn)! || reach.get(frame.fn)!);
-      }
-    }
-    return this.reachCache.get(root)!;
-  }
-
-  /**
-   * 함수 본문(안쪽 함수·클래스 본문 제외 — 해석기도 지금 실행되지 않는 콜백은 걷지 않는다)의 호출이 가리키는 프로젝트 함수다. 매개변수로
-   * 받은 함수처럼 프레임 없이 풀리지 않는 대상은 빠진다.
-   *
-   * @param fn 함수
-   * @returns 함수 목록
-   */
-  private calledFunctions(fn: ts.SignatureDeclaration): ts.SignatureDeclaration[] {
-    const body = (fn as { body?: ts.Node }).body;
-    if (body === undefined) return [];
-    const frame = this.moduleFrame(fn.getSourceFile());
-    const called: ts.SignatureDeclaration[] = [];
-    const stack: ts.Node[] = [body];
-    while (stack.length > 0) {
-      const node = stack.pop()!;
-      if (node !== body && (ts.isFunctionLike(node) || ts.isClassLike(node))) continue;
-      if (ts.isCallExpression(node)) {
-        const target = this.functionOf(unwrap(node.expression), frame, 0);
-        if (target !== undefined) called.push(target.node);
-      }
-      ts.forEachChild(node, (child) => { stack.push(child); });
-    }
-    return called;
-  }
-
-  /**
-   * 호출 인자 중 라우터 대상으로 풀리는 것이 있는지 본다. 라우터를 받아 다른 도우미에 넘기기만 하는 함수(`mount(app)` →
-   * `inner(app)` → `app.register(…)`)는 자기 본문에 라우터 문법이 없어도 따라 들어가야 그 아래 등록을 놓치지 않는다.
-   *
-   * @param call 호출 식
-   * @param frame 프레임
-   * @returns 라우터를 넘기면 true
-   */
-  private passesRouter(call: ts.CallExpression, frame: Frame): boolean {
-    return call.arguments.some((argument) => !ts.isSpreadElement(argument) && this.resolveTargets(argument, frame).length > 0);
-  }
-
-  /**
-   * 라우터를 넘기기만 하는 호출의 대상 함수가 정적으로 하나인지 본다. 호출 대상이 함수 식·화살표 함수 자체이거나, 식별자 또는 모듈 객체
-   * (네임스페이스 import, JavaScript의 `require()` 별칭)의 점 접근이고 그 바인딩(별칭을 따라간 뒤)의 선언이 하나뿐이며 다음 중 하나여야
-   * 한다: 함수 식·화살표 함수를 초기값으로 둔 `const`, 선언한 파일에서 다시 대입하지 않는 본문 있는 함수 선언(가져온 바인딩은 선언한
-   * 모듈만 바꿀 수 있다), 모듈 최상위 문장에서 함수 식·화살표 함수를 대입한 CommonJS 내보내기(`module.exports = function …`,
-   * `exports.mount = …`; 다시 대입하면 선언이 둘이 된다). 메서드·그 밖의 속성 호출(재정의할 수 있다), `let`·`var`, 다시 대입한 함수 선언,
-   * 매개변수로 받은 함수, 오버로드는 실제로 부를 함수를 정할 수 없어 이 규칙으로는 따라가지 않는다 — 다른 함수의 본문을 걸으면 없는
-   * 등록을 사실로 내게 된다.
-   *
-   * @param callee 호출 대상 식
-   * @returns 정적으로 하나면 true
-   */
-  private isStaticCallee(callee: ts.Expression): boolean {
-    const node = unwrap(callee);
-    if (ts.isArrowFunction(node) || ts.isFunctionExpression(node)) return true;
-    const name = ts.isIdentifier(node) ? node : ts.isPropertyAccessExpression(node) && this.isModuleObject(node.expression) ? node.name : undefined;
-    const raw = name === undefined ? undefined : symbolAt(this.checker, name);
-    if (raw === undefined) return false;
-    const symbol = resolveAlias(this.checker, raw);
-    const declarations = symbol.declarations ?? [];
-    const declaration = declarations.length === 1 ? declarations[0]! : undefined;
-    if (declaration === undefined) return false;
-    if (ts.isFunctionDeclaration(declaration)) return declaration.body !== undefined && !this.assignedSymbolsOf(declaration.getSourceFile()).has(symbol);
-    if (ts.isVariableDeclaration(declaration)) {
-      const initializer = declaration.initializer === undefined ? undefined : unwrap(declaration.initializer);
-      return (ts.getCombinedNodeFlags(declaration) & ts.NodeFlags.Const) !== 0 && initializer !== undefined && (ts.isArrowFunction(initializer) || ts.isFunctionExpression(initializer));
-    }
-    return isTopLevelFunctionExport(declaration);
-  }
-
-  /**
-   * 식이 모듈 객체(네임스페이스 import, JavaScript의 `require()` 별칭)를 가리키는지 본다. 그 점 접근은 모듈이 내보낸 바인딩이다.
-   *
-   * @param expression 식
-   * @returns 모듈 객체면 true
-   */
-  private isModuleObject(expression: ts.Expression): boolean {
-    const node = unwrap(expression);
-    const raw = ts.isIdentifier(node) ? symbolAt(this.checker, node) : undefined;
-    return raw !== undefined && (resolveAlias(this.checker, raw).declarations ?? []).some(ts.isSourceFile);
-  }
-
-  /**
-   * 파일에서 대입 대상(`x = …`, 복합 대입, `x++`, 구조 분해 대입, `for (x of …)`)이 되는 식별자의 심볼을 모은다(파일마다 한 번, 재귀 없이).
-   *
-   * @param sourceFile 소스
-   * @returns 심볼 집합
-   */
-  private assignedSymbolsOf(sourceFile: ts.SourceFile): ReadonlySet<ts.Symbol> {
-    const cached = this.assignedSymbols.get(sourceFile);
-    if (cached !== undefined) return cached;
-    const symbols = new Set<ts.Symbol>();
-    const stack: ts.Node[] = [sourceFile];
-    while (stack.length > 0) {
-      const node = stack.pop()!;
-      if (ts.isIdentifier(node) && isAssignmentTarget(node)) {
-        const parent = node.parent;
-        const raw = ts.isShorthandPropertyAssignment(parent) && parent.name === node ? this.checker.getShorthandAssignmentValueSymbol(parent) : symbolAt(this.checker, node);
-        if (raw !== undefined) symbols.add(resolveAlias(this.checker, raw));
-      }
-      ts.forEachChild(node, (child) => { stack.push(child); });
-    }
-    this.assignedSymbols.set(sourceFile, symbols);
-    return symbols;
+    if (fn !== undefined && this.hasRouterSyntax(fn.node)) this.interpretCall(fn.node, fn.frame, call, frame, conditional);
   }
 
   /**
@@ -1067,22 +882,6 @@ function commonJsAssignment(statement: ts.Statement): { name: string; value: ts.
   if (isModuleExports(left)) return { name: 'default', value: right };
   if (isModuleExports(left.expression) || (ts.isIdentifier(left.expression) && left.expression.text === 'exports')) return { name: left.name.text, value: right };
   return undefined;
-}
-
-/**
- * 선언이 모듈 최상위 문장에서 함수 식·화살표 함수를 대입한 CommonJS 내보내기(`module.exports = function …`, `exports.mount = () => …`)인지
- * 본다. TypeScript는 JavaScript 파일의 그런 대입을 내보낸 이름의 선언으로 묶는다(대입 식 또는 그 왼쪽 속성 접근).
- *
- * @param declaration 선언
- * @returns 그렇다면 true
- */
-function isTopLevelFunctionExport(declaration: ts.Declaration): boolean {
-  const assignment = ts.isBinaryExpression(declaration) ? declaration
-    : ts.isPropertyAccessExpression(declaration) && ts.isBinaryExpression(declaration.parent) && declaration.parent.left === declaration ? declaration.parent : undefined;
-  if (assignment === undefined || assignment.operatorToken.kind !== ts.SyntaxKind.EqualsToken) return false;
-  if (!ts.isExpressionStatement(assignment.parent) || !ts.isSourceFile(assignment.parent.parent)) return false;
-  const value = unwrap(assignment.right);
-  return ts.isArrowFunction(value) || ts.isFunctionExpression(value);
 }
 
 /**

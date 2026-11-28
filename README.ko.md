@@ -426,8 +426,7 @@ find-my-way 8.2.2·9.9.0, @koa/router 15.7.0·13.1.1, NestJS 12.1.2)에서 읽�
 다시 확인했다.
 
 - **등록**: 모듈 최상위를 순서대로 걷고 라우터를 넘겨받거나 만드는 프로젝트 함수(`registerRoutes(app)`, `createApp()`,
-  Fastify 플러그인)를 따라가는 정적 해석기가 모은다(라우터를 넘기기만 하는 도우미는 호출 대상이 정적으로 하나이고 라우터 문법에 닿을 때
-  따라가고, 메서드·다시 대입할 수 있는 바인딩은 따라가지 않는다). `app.METHOD`·`all`·`on`·`route()` 빌더, 접두사가 붙은
+  Fastify 플러그인)를 따라가는 정적 해석기가 모은다. `app.METHOD`·`all`·`on`·`route()` 빌더, 접두사가 붙은
   `use()`·`route()`·`register()` mount, Hono `basePath()`, @koa/router `prefix`, Fastify `prefix`·`fastify-plugin`(4.3.0부터의
   `encapsulate: true` 포함), NestJS
   `@Controller`·`@Get`…과 `setGlobalPrefix`·URI 버전·`RouterModule`을 다룬다. 값은 `const`·import·열거형·`as const` 객체·

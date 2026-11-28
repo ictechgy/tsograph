@@ -106,29 +106,6 @@
     사실이 실제 등록 경로가 되거나(`/enc` → `/encap/enc`, 직접 등록한 바인딩은 dynamic → `/encap/enc`), 정하지 못하면 부모 접두사까지만 아는 dynamic이 된다(`route-coverage: N route declaration(s) have paths … dynamic`에 센다). dynamic이 된
     사실 중에는 예전 값이 실제와 같았던 것도 있다(배포본을 모르는데 실제로는 4.3.0 미만, `encapsulate` 뒤의 전개가 `false`를 줌) — 증명하지
     못한 사실이었다. 남은 한계: CommonJS `require('./p')`로 불러 바로 등록한 감싸기 결과는 원래처럼 풀지 못해 `route-coverage:`로 센다.
-- routes(server): 라우터를 받아 다른 도우미에 넘기기만 하는 프로젝트 함수(`mountUsers(app, users)` → `inner(app, plugin)` →
-  `app.register(plugin, { prefix: '/users' })`)를 따라가지 않아 그 아래 등록이 사실도 한계도 없이 빠지던 문제를 고쳤다. 해석기는 본문에
-  라우터 문법(프레임워크 멤버 호출·생성 식)이 있는 함수만 따라 들어갔고, 그 아래 등록 함수는 독립 프레임으로 걸어 타입 주석이 없는
-  매개변수의 수신자를 풀지 못했다(fastify 4.29.1·5.12.8 실행: `/users/:id`). 이제 넘기기만 하는 함수도 세 조건을 모두 만족하면 따라간다.
-  - 인자 하나가 라우터 대상으로 풀린다.
-  - 호출 대상이 정적으로 하나다: 함수 식·화살표 함수 자체, 또는 식별자·모듈 객체(네임스페이스 import, JavaScript `require()` 별칭)의 점
-    접근이고 선언이 하나뿐인 함수 식·화살표 함수 `const`, 선언한 파일에서 다시 대입하지 않는 함수 선언, 모듈 최상위 문장에서 함수를
-    대입한 CommonJS 내보내기다. 메서드·그 밖의 속성 호출(재정의할 수 있다), `let`·`var`, 다시 대입한 함수, 매개변수로 받은 함수는
-    이 규칙으로 따라가지 않는다 — 실제로 부르지 않는 본문을 걸으면 없는 등록을 사실로 내게 된다(`let mount = …; mount = () => {}`는 실제로
-    아무것도 등록하지 않는다).
-  - 본문의 호출(콜백 본문 제외)을 따라가면 라우터 문법이 있는 함수에 닿는다(Tarjan 강연결 요소로 재귀 없이 요소마다 한 번 정한다). 훅·
-    로거 설정처럼 어디에도 닿지 않는 도우미는 걷지 않는다 — 걸으면 서로 모두 부르는 도우미 8개가 걷지 못한 호출 82,201개를
-    `route-coverage:`로 세고, 10개면 프레임 상한(20,000)을 다 써 뒤의 등록까지 잃었다.
-  - 같은 해석기를 쓰는 Express·Koa·Hono도 바뀐다: 넘기기만 하는 도우미 아래의 등록이 사실 없음(타입 없는 매개변수)이나 base 사실(타입
-    주석)에서 실제 접두사·순서가 붙은 root 사실이 된다(예: Express `setup(app)` → `routes(app: Express)`의 `/b`가 `GET base /b`에서
-    `GET root /b #1`).
-  - 같이 고친 것: 함수를 부른 인자가 라우터 대상으로 풀리지 않으면(`mount(external.app)`, 인자 없이 부름) 그 함수는 호출 프레임에서
-    걸었다고 표시돼 독립 프레임으로 걷지 않으면서 수신자도 풀지 못해 사실도 한계도 없었다. 이제 그 매개변수의 타입 주석이 라우터
-    (`FastifyInstance`, Express `Router` 등)면 독립 프레임처럼 붙는 위치를 모르는 라우터(base)로 본다.
-  - 남은 한계(예전과 같다): 메서드·`let`·다시 대입한 함수·매개변수로 받은 함수·콜백(`d.after(() => addUsers(d))`, `forEach`)으로 넘긴
-    라우터 아래 등록은 여전히 사실도 한계도 없다. 닿는 도우미끼리 서로 부르면 호출 경로마다 프레임을 만드는 기존 성질(라우터 문법이 있는
-    도우미와 같다)이 그대로라, 서로 모두 부르는 도우미 10개 중 하나가 등록하면 프레임 상한에 닿아 그 뒤 등록을 `route-coverage: N
-    function call(s) were not followed`로 센다. 깊이 8을 넘는 사슬도 그 한계로 센다(예전에는 걷지 않아 한계도 없었다).
 - graph·reach·impact: `type` 없이 다시 내보낸 interface·type alias·값 없는 namespace·JSDoc `@typedef`
   (`export { Config } from './types'`)의 export 노드를 `unresolved-export-aliases:`(대상을 해석하지 못함)로 세던 문제를 고쳤다. 이런
   이름은 타입만 가리켜 런타임 선언이 없으므로(TypeScript는 이 재내보내기를 emit에서 지운다) 이을 대상이 처음부터 없다. 이제 checker가
