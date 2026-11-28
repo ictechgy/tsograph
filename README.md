@@ -556,7 +556,8 @@ synthetic fixtures under `fixtures/node/`.
   Fastify plugins; a helper that only passes the router on is followed when the call has a single static
   target that leads to router syntax, while methods and reassignable bindings are not):
   `app.METHOD`/`all`/`on`/`route()` builders, `use()`/`route()`/`register()` mounts
-  with their prefixes, Hono `basePath()`, @koa/router `prefix`, Fastify `prefix` and `fastify-plugin`,
+  with their prefixes, Hono `basePath()`, @koa/router `prefix`, Fastify `prefix` and `fastify-plugin`
+  (including `encapsulate: true` from fastify-plugin 4.3.0),
   and NestJS `@Controller`/`@Get`… with `setGlobalPrefix`, URI versioning, and `RouterModule`. Values
   are followed through `const`s, imports, enums, `as const` objects, template literals, and CommonJS
   `require`/`module.exports`. Each path value is resolved within 4,096 steps and 64 KiB of joined

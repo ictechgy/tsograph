@@ -7,7 +7,8 @@
  *   GET 라우트에는 HEAD 라우트가 자동으로 붙는다(`exposeHeadRoutes`, decl로 내지 않는다).
  * - `register(plugin, {prefix})`는 새 캡슐화 인스턴스를 만들어 접두사를 `buildRoutePrefix`로 잇는다(부모가 `/`로 끝날 때의
  *   이음은 주 버전마다 다르다). `fastify-plugin`으로 감싸거나 `Symbol.for('skip-override')`를 쓴 플러그인은 부모 인스턴스를 그대로
- *   쓰고 접두사를 무시한다(`fastify-skip-override.ts`).
+ *   쓰고 접두사를 무시한다(`fastify-skip-override.ts`). 단 `fastify-plugin` 4.3.0 이상의 `encapsulate: true`는 그 심볼에 거짓을 써서
+ *   새 인스턴스를 만들게 한다.
  * - 타입 주석으로만 아는 `FastifyInstance`는 붙는 위치를 모르므로 base 앵커이고, 그 아래 리터럴 접두사는 base 뒤 꼬리로 잇는다.
  * - 접두사 아래 `/` 라우트는 기본(`prefixTrailingSlash: 'both'`)으로 `prefix`와 `prefix/` 둘 다 등록한다.
  * - find-my-way는 정적 > 파라미터 > 와일드카드 순으로 고르므로 문서는 `specificity`다. `constraints`(version·host)는 조건부다.
@@ -18,9 +19,10 @@
 import ts from 'typescript';
 
 import type { HttpMethod, PathAnchor, RouteDeclMethod } from '../../exchange/bridge-facts.ts';
-import { skipOverrideOf } from './fastify-skip-override.ts';
+import { fastifyPluginEffect, skipOverrideOf, type SkipOverride } from './fastify-skip-override.ts';
 import { eventsByInstance, type FlatProvided, type FlatRoute, type FrameworkRoutes } from './flat-route.ts';
 import { compileFindMyWayPath, type FindMyWayOptions } from './fmw-path.ts';
+import type { FastifyPluginEncapsulate } from './node-frameworks.ts';
 import type { NodeProject } from './node-project.ts';
 import { type CompiledPath, prefixTemplates } from './path-model.ts';
 import type { FrameworkAdapter, InstanceSpec, InterpreterContext } from './router-interpreter.ts';
@@ -43,15 +45,26 @@ const ROUTE_FREE_PLUGINS = new Set([
   '@fastify/swagger', '@fastify/under-pressure', '@fastify/websocket',
 ]);
 
-/** Fastify 어댑터다. */
-export const fastifyAdapter: FrameworkAdapter = {
-  framework: 'fastify',
-  memberNames: new Set([...SHORTHAND, 'route', 'register']),
-  creation: fastifyCreation,
-  chain: (target, member) => (fastifyAdapter.memberNames.has(member) ? [target] : []),
-  record: fastifyRecord,
-  opaque: fastifyOpaque,
-};
+/** 수신자를 풀어 볼 Fastify 멤버 이름이다. */
+const MEMBER_NAMES: ReadonlySet<string> = new Set([...SHORTHAND, 'route', 'register']);
+
+/**
+ * Fastify 어댑터를 만든다. 설치될 수 있는 `fastify-plugin`이 `encapsulate` 옵션을 읽는지에 따라 `fp(fn, { encapsulate: true })`로 감싼
+ * 플러그인의 접두사 처리가 달라지므로 감지 결과를 받는다.
+ *
+ * @param pluginEncapsulate 설치될 수 있는 `fastify-plugin`이 `encapsulate` 옵션을 읽는지
+ * @returns 어댑터
+ */
+export function fastifyAdapterFor(pluginEncapsulate: FastifyPluginEncapsulate): FrameworkAdapter {
+  return {
+    framework: 'fastify',
+    memberNames: MEMBER_NAMES,
+    creation: fastifyCreation,
+    chain: (target, member) => (MEMBER_NAMES.has(member) ? [target] : []),
+    record: (target, member, call, site, context) => fastifyRecord(target, member, call, site, context, pluginEncapsulate),
+    opaque: fastifyOpaque,
+  };
+}
 
 /**
  * `Fastify(options)`이면 명세를 만든다.
@@ -134,11 +147,12 @@ function effectiveOption(sources: unknown, grammar: PrefixGrammar): boolean | un
  * @param call 호출
  * @param site 위치
  * @param context 문맥
+ * @param pluginEncapsulate 설치될 수 있는 `fastify-plugin`이 `encapsulate` 옵션을 읽는지
  */
-function fastifyRecord(target: RouterTarget, member: string, call: ts.CallExpression, site: EventSite, context: InterpreterContext): void {
+function fastifyRecord(target: RouterTarget, member: string, call: ts.CallExpression, site: EventSite, context: InterpreterContext, pluginEncapsulate: FastifyPluginEncapsulate): void {
   if (SHORTHAND.has(member)) return recordShorthand(target, member, call, site, context);
   if (member === 'route' && call.arguments[0] !== undefined) return recordRouteOptions(target, call.arguments[0], call, site, context);
-  if (member === 'register' && call.arguments[0] !== undefined) recordRegister(target, call, site, context);
+  if (member === 'register' && call.arguments[0] !== undefined) recordRegister(target, call, site, context, pluginEncapsulate);
 }
 
 /**
@@ -255,8 +269,9 @@ function emitRoute(target: RouterTarget, verbs: readonly string[], path: PathArg
  * @param call 호출
  * @param site 위치
  * @param context 문맥
+ * @param pluginEncapsulate 설치될 수 있는 `fastify-plugin`이 `encapsulate` 옵션을 읽는지
  */
-function recordRegister(target: RouterTarget, call: ts.CallExpression, site: EventSite, context: InterpreterContext): void {
+function recordRegister(target: RouterTarget, call: ts.CallExpression, site: EventSite, context: InterpreterContext, pluginEncapsulate: FastifyPluginEncapsulate): void {
   const [pluginArgument, options] = call.arguments;
   const prefixLookup = options === undefined ? { kind: 'absent' as const } : context.lookupProperty(options, 'prefix', site.frame);
   const prefix: PathArgument | undefined = prefixLookup.kind === 'found' ? { value: context.resolvePath(prefixLookup.expression, prefixLookup.frame), node: prefixLookup.expression } : prefixLookup.kind === 'unknown' ? { value: { kind: 'unknown' }, node: options! } : undefined;
@@ -264,7 +279,9 @@ function recordRegister(target: RouterTarget, call: ts.CallExpression, site: Eve
   const inner = plugin.expression;
   const fn = inner === undefined ? undefined : context.resolveFunction(inner, plugin.frame);
   if (fn !== undefined) {
-    const skip = plugin.wrapped ? 'yes' : skipOverrideOf(context, plugin.symbols, fn.node, call);
+    const skip = plugin.wrapper === undefined
+      ? skipOverrideOf(context, plugin.symbols, fn.node, call, pluginEncapsulate)
+      : wrappedSkipOverride(context, plugin, plugin.wrapper, fn.node, call, pluginEncapsulate);
     const pluginPrefix = skip === 'unknown' ? unprovenPrefix(prefix) : prefix;
     const child = skip === 'yes' ? target : { instance: context.instance({ kind: 'plugin', options: { ...target.instance.options, prefix: pluginPrefix?.value ?? { kind: 'literal', text: '' } }, parent: target }, 'fastify', call, site.frame), basePaths: [] };
     if (skip !== 'yes') context.emit({ kind: 'mount', target, prefix: pluginPrefix, children: [child], unresolved: false, mode: 'reference', site });
@@ -274,6 +291,25 @@ function recordRegister(target: RouterTarget, call: ts.CallExpression, site: Eve
   const description = packagePluginDescription(inner ?? pluginArgument!, context);
   if (description === undefined) return;
   context.emit({ kind: 'provided', target, prefix, methods: description.methods, prefixKind: description.prefixKind, description: description.text, site });
+}
+
+/**
+ * `fastify-plugin`으로 감싸 등록한 플러그인이 캡슐화를 건너뛰는지 본다. 감싸기가 참을 쓰면 건너뛰고(예전과 같다), 무엇을 쓰는지 모르면
+ * 모른다. `encapsulate: true`로 거짓을 쓰면 다른 자리가 그 함수에 skip-override를 쓰는지 census({@link skipOverrideOf})로 보아, 아무 근거가
+ * 없을 때만 건너뛰지 않는다 — 다른 자리가 참을 쓰면 어느 쪽이 마지막인지 모른다.
+ *
+ * @param context 문맥
+ * @param plugin 따라간 플러그인 식
+ * @param wrapper `fastify-plugin` 호출
+ * @param fn 플러그인 함수 선언
+ * @param call 등록 호출
+ * @param pluginEncapsulate 설치될 수 있는 `fastify-plugin`이 `encapsulate` 옵션을 읽는지
+ * @returns 건너뜀·안 건너뜀·모름
+ */
+function wrappedSkipOverride(context: InterpreterContext, plugin: UnwrappedPlugin, wrapper: ts.CallExpression, fn: ts.SignatureDeclaration, call: ts.CallExpression, pluginEncapsulate: FastifyPluginEncapsulate): SkipOverride {
+  const effect = fastifyPluginEffect(context, wrapper, pluginEncapsulate);
+  if (effect !== 'encapsulate') return effect === 'skip' ? 'yes' : 'unknown';
+  return skipOverrideOf(context, plugin.symbols, fn, call, pluginEncapsulate) === 'no' ? 'no' : 'unknown';
 }
 
 /**
@@ -290,8 +326,8 @@ function unprovenPrefix(prefix: PathArgument | undefined): PathArgument | undefi
 
 /** 플러그인 식을 따라간 결과다. */
 interface UnwrappedPlugin {
-  /** `fastify-plugin`으로 감쌌는지 */
-  readonly wrapped: boolean;
+  /** 플러그인을 감싼 `fastify-plugin` 호출(감싸지 않았으면 undefined) */
+  readonly wrapper: ts.CallExpression | undefined;
   /** 안쪽 함수 식(감싼 경우 `fp()`의 첫 인자) */
   readonly expression: ts.Expression | undefined;
   readonly frame: Frame;
@@ -313,7 +349,7 @@ function unwrapPlugin(expression: ts.Expression, frame: Frame, context: Interpre
   let currentFrame = frame;
   for (let depth = 0; depth < 8; depth++) {
     if (ts.isCallExpression(current) && calleeFromPackage(context.checker, current.expression, ['fastify-plugin'], ['default', '*', 'fastifyPlugin']) !== undefined) {
-      return { wrapped: true, expression: current.arguments[0], frame: currentFrame, symbols };
+      return { wrapper: current, expression: current.arguments[0], frame: currentFrame, symbols };
     }
     if (!ts.isIdentifier(current) && !ts.isPropertyAccessExpression(current)) break;
     const symbol = symbolAt(context.checker, ts.isIdentifier(current) ? current : current.name);
@@ -323,7 +359,7 @@ function unwrapPlugin(expression: ts.Expression, frame: Frame, context: Interpre
     current = unwrap(reference.expression);
     currentFrame = reference.frame;
   }
-  return { wrapped: false, expression, frame, symbols };
+  return { wrapper: undefined, expression, frame, symbols };
 }
 
 /**

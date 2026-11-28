@@ -11,7 +11,7 @@ import { test } from 'node:test';
 import { Parser } from 'yaml';
 
 import { createNodeFileSystem } from '../../cli/file-system.ts';
-import { declaredRanges, lockedVersions, majorOfRange, readProjectDependencies } from './dependency-versions.ts';
+import { declaredRanges, lockedVersions, majorOfRange, rangeBounds, readProjectDependencies } from './dependency-versions.ts';
 import { detectFrameworks, hasNodeFramework } from './node-frameworks.ts';
 
 /**
@@ -74,6 +74,44 @@ test('package.json 선언과 잠금 파일을 합쳐 주 버전을 정한다', a
   assert.deepEqual([...broken.declared], []);
   assert.equal(broken.manifest, 'unusable');
   assert.equal((await readWith({ 'a.ts': '' })).manifest, 'absent');
+});
+
+test('선언 범위의 구간은 정확한 버전·^·~만 읽는다', () => {
+  assert.deepEqual(rangeBounds('^4.3.0'), { low: [4, 3, 0], high: [5, 0, 0] });
+  assert.deepEqual(rangeBounds('~4.2.1'), { low: [4, 2, 1], high: [4, 3, 0] });
+  assert.deepEqual(rangeBounds('4.5.1'), { low: [4, 5, 1], high: [4, 5, 2] });
+  assert.deepEqual(rangeBounds('=v5.1.0'), undefined);
+  assert.deepEqual(rangeBounds('v5.1.0'), { low: [5, 1, 0], high: [5, 1, 1] });
+  assert.deepEqual(rangeBounds('npm:fastify-plugin@^5.0.0'), { low: [5, 0, 0], high: [6, 0, 0] });
+  for (const range of ['^0.3.0', '4.x', '4.3', '*', 'latest', '>=4.3.0', '^4.3.0-rc.1', '^4 || ^5']) assert.equal(rangeBounds(range), undefined, range);
+});
+
+test('versionWithin은 잠금 파일 버전을, 없으면 선언 범위의 구간을 보고 fastify-plugin의 encapsulate 지원을 정한다', async () => {
+  const ranges = await readWith({ 'package.json': JSON.stringify({ dependencies: { a: '^4.5.0', b: '~4.2.0', c: '^4.0.0', d: '^6.0.1', e: '^7.0.0', f: '4.x' } }) });
+  const within = (name: string): readonly (boolean | undefined)[] => [ranges.versionWithin(name, '4.3.0', '7.0.0'), ranges.versionWithin(name, '0.0.0', '4.3.0')];
+  assert.deepEqual(within('a'), [true, false]);
+  assert.deepEqual(within('b'), [false, true]);
+  assert.deepEqual(within('c'), [undefined, undefined]);
+  assert.deepEqual(within('d'), [true, false]);
+  assert.deepEqual(within('e'), [false, false]);
+  assert.deepEqual(within('f'), [undefined, undefined]);
+  assert.deepEqual(within('missing'), [undefined, undefined]);
+  // 잠금 파일 버전이 있으면 범위보다 먼저 보고, 읽지 못하거나 안팎이 섞이면 모른다.
+  const locked = await readWith({
+    'package.json': JSON.stringify({ dependencies: { a: '^4.0.0', b: '^4.0.0', c: '^4.0.0' } }),
+    'yarn.lock': 'a@^4.0.0:\n  version "4.2.1"\n\nb@^4.0.0:\n  version "4.2.1"\n\nb@^4.3.0:\n  version "4.5.1"\n\nc@^4.0.0:\n  version "4.5.1-beta.1"\n',
+  });
+  assert.deepEqual([locked.versionWithin('a', '4.3.0', '7.0.0'), locked.versionWithin('a', '0.0.0', '4.3.0')], [false, true]);
+  assert.equal(locked.versionWithin('b', '4.3.0', '7.0.0'), undefined);
+  assert.equal(locked.versionWithin('c', '4.3.0', '7.0.0'), undefined);
+  const encapsulate = async (dependencies: Record<string, string>): Promise<unknown> => detectFrameworks(await readWith({ 'package.json': JSON.stringify({ dependencies: { fastify: '5.2.0', ...dependencies } }) })).fastify?.pluginEncapsulate;
+  assert.equal(await encapsulate({ 'fastify-plugin': '^4.3.0' }), 'honored');
+  assert.equal(await encapsulate({ 'fastify-plugin': '6.0.1' }), 'honored');
+  assert.equal(await encapsulate({ 'fastify-plugin': '~4.2.0' }), 'ignored');
+  assert.equal(await encapsulate({ 'fastify-plugin': '^3.0.0' }), 'ignored');
+  assert.equal(await encapsulate({ 'fastify-plugin': '^4.0.0' }), undefined);
+  assert.equal(await encapsulate({ 'fastify-plugin': '^7.0.0' }), undefined);
+  assert.equal(await encapsulate({}), undefined);
 });
 
 test('yarn 머리 줄의 여러 키·따옴표·scope 이름과 버전 없는 항목을 이름마다 그대로 가린다', () => {

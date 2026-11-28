@@ -10,7 +10,7 @@ import type { CommandFileSystem } from '../../cli/file-system.ts';
 import { MAX_ROUTE_FACTS, type RouteFactLimitCause } from '../route-document.ts';
 import { readProjectDependencies } from './dependency-versions.ts';
 import { expressAdapter, flattenExpress } from './express-adapter.ts';
-import { fastifyAdapter, flattenFastify } from './fastify-adapter.ts';
+import { fastifyAdapterFor, flattenFastify } from './fastify-adapter.ts';
 import type { FrameworkRoutes } from './flat-route.ts';
 import { flattenHono, honoAdapter } from './hono-adapter.ts';
 import { flattenKoa, koaAdapter } from './koa-adapter.ts';
@@ -109,6 +109,6 @@ function adaptersFor(detected: DetectedFrameworks): FrameworkAdapter[] {
   if (detected.hono !== undefined) adapters.push(honoAdapter);
   if (detected.express !== undefined) adapters.push(expressAdapter);
   if (detected.koa !== undefined) adapters.push(koaAdapter);
-  if (detected.fastify !== undefined) adapters.push(fastifyAdapter);
+  if (detected.fastify !== undefined) adapters.push(fastifyAdapterFor(detected.fastify.pluginEncapsulate));
   return adapters;
 }

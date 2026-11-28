@@ -84,6 +84,28 @@
     파일의 쓰기도(기본 실행) 보지 않는다(해석기도 그 모듈의 등록을 따라가지 않지만, 같은 플러그인을 정적으로 불러와 등록하면 놓친다).
     문법에 드러나지 않는 호출(`users instanceof C`의 `Symbol.hasInstance`, `==`·템플릿이 부르는 변환 메서드, getter·Proxy)로 플러그인이 넘어가는
     것은 비교·판정 자리로 보아 무해로 센다(그 메서드가 `this`에 키를 쓰면 이름으로 잇지 못한 쓰기라 모든 플러그인이 모름이 된다).
+- routes(server): `fastify-plugin`으로 감싸면서 `encapsulate: true`를 준 Fastify 플러그인의 `prefix`를 버리던 문제를 고쳤다.
+  `fastify-plugin` 4.3.0 이상은 `fn[Symbol.for('skip-override')] = options.encapsulate !== true`라 그 옵션을 주면 캡슐화를 건너뛰지 않아
+  접두사가 붙는다(실행으로 확인: fastify 4.29.1 + fastify-plugin 4.3.0·4.5.1, fastify 5.12.8 + 5.1.0·6.0.1에서
+  `app.register(fp(enc, { encapsulate: true }), { prefix: '/encap' })`는 `/encap/enc`). tsograph는 감싼 플러그인을 모두 건너뜀으로 보아
+  실제로 없는 `/enc`를 정적 사실로 냈다. 그 전 배포본(소스 확인: 1.6.1·2.3.4·3.0.1·4.0.0~4.2.1)은 옵션과 상관없이 참을 쓴다(fastify 4.29.1 +
+  3.0.1·4.2.1 실행: `/enc`).
+  - 배포본: 잠금 파일의 최상위 설치 버전(없으면 선언 범위의 정확한 버전·`^`·`~`)이 모두 [4.3.0, 7.0.0)이면 옵션을 읽고, 모두 4.3.0 미만이면
+    읽지 않는다고 본다. 정하지 못하면(선언 없음, `^4.0.0`, `4.x`, 7 이상, 프리릴리스, 잠금 파일 버전이 섞임) 모른다.
+  - 옵션은 호출에 직접 쓴 리터럴만 읽는다. 없음·문자열 리터럴·템플릿, `encapsulate`가 없거나 `true`가 아닌 리터럴(`false`·숫자·문자열·
+    `null`)이면 예전처럼 건너뛴다. 마지막 `encapsulate`가 `true` 키워드이고 옵션을 읽는 배포본이면 감싸기가 거짓을 쓰므로, 다른 자리가 그
+    함수에 skip-override를 쓴 근거(기존 census)가 없을 때만 접두사를 붙이고, 옵션을 읽지 않는 배포본이면 건너뛴다. 그 밖(배포본을 모름,
+    변수에 담은 옵션 객체 — 호출 전에 속성을 바꿀 수 있다 —, `encapsulate` 뒤의 전개, 계산된 키, 접근자, `__proto__`, `!0`처럼 리터럴이
+    아닌 값, 다른 자리의 참 쓰기)은 건너뛰는지 모르는 것으로 보아 접두사를 모르는 값으로 본다(root는 부모 접두사까지만 아는 dynamic,
+    base는 알 수 없는 base에 합친다).
+  - census: 바인딩을 첫 인자로 넘긴 `fp(plugin, { encapsulate: true })`(모듈 최상위·조건 없음, 옵션을 읽는 배포본)를 거짓을 쓰는 근거로
+    센다(예전에는 두 인자 호출을 모두 모름으로 봤다). 쓰지 않은 심볼은 거짓으로 읽히므로 거짓을 쓰는 근거만 있으면 건너뛰지 않고,
+    참을 쓰는 근거와 함께 있으면(같은 파일이든 다른 파일이든) 마지막 쓰기를 몰라 모른다. 그 밖의 두 인자 `fastify-plugin` 호출은 예전처럼
+    모름이다.
+  - 바뀐 출력: 감싼 플러그인이나 `fp(plugin, { encapsulate: true })`에 넘긴 바인딩을 비어 있지 않은 `prefix`로 등록한 경우만 바뀐다. 정적
+    사실이 실제 등록 경로가 되거나(`/enc` → `/encap/enc`, 직접 등록한 바인딩은 dynamic → `/encap/enc`), 정하지 못하면 부모 접두사까지만 아는 dynamic이 된다(`route-coverage: N route declaration(s) have paths … dynamic`에 센다). dynamic이 된
+    사실 중에는 예전 값이 실제와 같았던 것도 있다(배포본을 모르는데 실제로는 4.3.0 미만, `encapsulate` 뒤의 전개가 `false`를 줌) — 증명하지
+    못한 사실이었다. 남은 한계: CommonJS `require('./p')`로 불러 바로 등록한 감싸기 결과는 원래처럼 풀지 못해 `route-coverage:`로 센다.
 - routes(server): 라우터를 받아 다른 도우미에 넘기기만 하는 프로젝트 함수(`mountUsers(app, users)` → `inner(app, plugin)` →
   `app.register(plugin, { prefix: '/users' })`)를 따라가지 않아 그 아래 등록이 사실도 한계도 없이 빠지던 문제를 고쳤다. 해석기는 본문에
   라우터 문법(프레임워크 멤버 호출·생성 식)이 있는 함수만 따라 들어갔고, 그 아래 등록 함수는 독립 프레임으로 걸어 타입 주석이 없는

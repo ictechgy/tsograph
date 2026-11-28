@@ -52,7 +52,15 @@ export interface ProjectDependencies {
   readonly declared: ReadonlyMap<string, string>;
   /** 이름 → 확정한 주 버전(잠금 파일 우선). 모르면 없다. */
   majorOf(name: string): number | undefined;
+  /**
+   * 설치될 수 있는 버전이 모두 `[low, high)` 안이면 true, 모두 밖이면 false, 정하지 못하면 undefined다. 잠금 파일의 최상위 설치
+   * 버전이 있으면 그 버전들로, 없으면 선언 범위(정확한 버전·`^`·`~`)가 허용하는 구간으로 판단한다({@link rangeBounds}).
+   */
+  versionWithin(name: string, low: string, high: string): boolean | undefined;
 }
+
+/** 비교할 수 있는 `major.minor.patch` 버전이다. */
+type Version = readonly [number, number, number];
 
 /**
  * 프로젝트 루트의 의존성을 읽는다. symlink인 파일은 따라가지 않는다.
@@ -77,7 +85,71 @@ export async function readProjectDependencies(fileSystem: CommandFileSystem, pro
       if (!cache.has(name)) cache.set(name, decideMajor(name, declared.get(name), lockfiles));
       return cache.get(name);
     },
+    versionWithin: (name, low, high) => decideWithin(lockfiles.flatMap((lookup) => lookup(name)), declared.get(name), parseVersion(low)!, parseVersion(high)!),
   };
+}
+
+/**
+ * 설치될 수 있는 버전이 구간 `[low, high)` 안인지 정한다. 잠금 파일 버전이 하나라도 있으면 그 버전들만 본다(하나라도 읽지 못하거나
+ * 안팎이 섞이면 모른다). 없으면 선언 범위의 구간이 통째로 안이면 true, 통째로 밖이면 false다.
+ *
+ * @param locked 잠금 파일의 최상위 설치 버전
+ * @param range 선언 범위
+ * @param low 구간 아래(포함)
+ * @param high 구간 위(제외)
+ * @returns 안이면 true, 밖이면 false, 모르면 undefined
+ */
+function decideWithin(locked: readonly string[], range: string | undefined, low: Version, high: Version): boolean | undefined {
+  if (locked.length > 0) {
+    const inside = locked.map((text) => {
+      const version = parseVersion(text);
+      return version === undefined ? undefined : compareVersions(version, low) >= 0 && compareVersions(version, high) < 0;
+    });
+    return inside.every((value) => value === true) ? true : inside.every((value) => value === false) ? false : undefined;
+  }
+  const bounds = range === undefined ? undefined : rangeBounds(range);
+  if (bounds === undefined) return undefined;
+  if (compareVersions(bounds.low, low) >= 0 && compareVersions(bounds.high, high) <= 0) return true;
+  return compareVersions(bounds.high, low) <= 0 || compareVersions(bounds.low, high) >= 0 ? false : undefined;
+}
+
+/**
+ * 선언 범위가 허용하는 버전 구간 `[low, high)`이다. 정확한 버전(`4.5.1`·`=4.5.1`·`v4.5.1`), `^M.m.p`(M ≥ 1이면 다음 주 버전 전까지),
+ * `~M.m.p`(다음 부 버전 전까지)만 읽는다. 그 밖(태그·`*`·`x`·여러 조건·`^0.x`·프리릴리스)은 undefined다.
+ *
+ * @param range 범위
+ * @returns 구간 또는 undefined
+ */
+export function rangeBounds(range: string): { readonly low: Version; readonly high: Version } | undefined {
+  const match = /^([\^~=v]?)\s*(\d+\.\d+\.\d+)$/u.exec(range.trim().replace(/^npm:[^@]+@/u, ''));
+  const low = match === null ? undefined : parseVersion(match[2]!);
+  if (low === undefined) return undefined;
+  const [major, minor, patch] = low;
+  if (match![1] === '^') return major === 0 ? undefined : { low, high: [major + 1, 0, 0] };
+  if (match![1] === '~') return { low, high: [major, minor + 1, 0] };
+  return { low, high: [major, minor, patch + 1] };
+}
+
+/**
+ * `major.minor.patch` 문자열을 읽는다(앞의 `v` 허용). 프리릴리스·빌드 표식이 붙으면 구간 비교를 하지 않으려고 undefined다.
+ *
+ * @param text 버전 문자열
+ * @returns 버전 또는 undefined
+ */
+function parseVersion(text: string): Version | undefined {
+  const match = /^v?(\d+)\.(\d+)\.(\d+)$/u.exec(text.trim());
+  return match === null ? undefined : [Number(match[1]), Number(match[2]), Number(match[3])];
+}
+
+/**
+ * 두 버전을 비교한다.
+ *
+ * @param left 왼쪽
+ * @param right 오른쪽
+ * @returns 왼쪽이 작으면 음수, 같으면 0, 크면 양수
+ */
+function compareVersions(left: Version, right: Version): number {
+  return left[0] - right[0] || left[1] - right[1] || left[2] - right[2];
 }
 
 /**

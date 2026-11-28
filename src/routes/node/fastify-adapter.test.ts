@@ -791,3 +791,94 @@ test('TS 파일에서 CommonJS 내보내기에 대입한 바인딩은 흘러간 
   });
   assert.deepEqual(factLines(document), ['GET root {dynamic} - dynamic{"templatePrefixes":["/"]}']);
 });
+
+/**
+ * `fastify-plugin` 감싸기의 `encapsulate` 옵션을 여러 모양으로 쓰는 CommonJS 앱이다(실제 fastify 실행으로 등록 경로를 확인한 모양).
+ *
+ * @param pluginRange `fastify-plugin` 선언 범위(undefined면 선언하지 않는다)
+ * @returns 파일
+ */
+function encapsulateApp(pluginRange: string | undefined): Record<string, string> {
+  return {
+    'package.json': packageJson({ fastify: '5.2.0', ...(pluginRange === undefined ? {} : { 'fastify-plugin': pluginRange }) }),
+    'src/app.js': [
+      "const Fastify = require('fastify');",
+      "const fp = require('fastify-plugin');",
+      'const app = Fastify();',
+      "async function bound(a) { a.get('/bound', async () => 'b'); }",
+      'fp(bound, { encapsulate: true });',
+      "async function both(a) { a.get('/both', async () => 'b'); }",
+      'fp(both);',
+      'fp(both, { encapsulate: true });',
+      "async function written(a) { a.get('/written', async () => 'w'); }",
+      'const writtenPlugin = fp(written, { encapsulate: true });',
+      "written[Symbol.for('skip-override')] = true;",
+      "app.register(bound, { prefix: '/direct' });",
+      "app.register(both, { prefix: '/mixed' });",
+      "app.register(writtenPlugin, { prefix: '/w' });",
+      "app.register(fp(async (a) => { a.get('/inline', async () => 'i'); }, { name: 'inline', encapsulate: true }), { prefix: '/i' });",
+      "app.register(fp(async (a) => { a.get('/false', async () => 'f'); }, { encapsulate: false }), { prefix: '/f' });",
+      "app.register(fp(async (a) => { a.get('/one', async () => 'o'); }, { encapsulate: 1 }), { prefix: '/o' });",
+      "app.register(fp(async (a) => { a.get('/version', async () => 'v'); }, '>=4'), { prefix: '/v' });",
+      'const opts = { encapsulate: true };',
+      "app.register(fp(async (a) => { a.get('/variable', async () => 'x'); }, opts), { prefix: '/x' });",
+      "app.register(fp(async (a) => { a.get('/spread', async () => 's'); }, { encapsulate: true, ...opts }), { prefix: '/s' });",
+      "app.register(fp(async (a) => { a.get('/proto', async () => 'p'); }, { __proto__: opts }), { prefix: '/p' });",
+      'module.exports = app;',
+    ].join('\n'),
+  };
+}
+
+test('fastify-plugin 4.3.0 이상의 encapsulate: true는 접두사를 붙이고, 배포본·옵션·다른 쓰기를 정하지 못하면 접두사를 모르는 값으로 본다', async () => {
+  const unproven = 'GET root {dynamic} - dynamic{"templatePrefixes":["/"]}';
+  // 실제 fastify 5.12.8 + fastify-plugin 5.1.0·6.0.1, fastify 4.29.1 + fastify-plugin 4.5.1: `/direct/bound`·`/i/inline`·`/false`·`/one`·`/version`·
+  // `/mixed/both`(fp(both, { encapsulate: true })가 마지막)·`/written`(그 뒤 직접 쓴 참)·`/x/variable`·`/s/spread`·`/p/proto`(6.0.1은 `/proto`).
+  // 예전에는 감싼 플러그인을 모두 건너뜀으로 보아 `/inline`·`/variable` 등 실제로 없는 경로를 냈다.
+  assert.deepEqual(factLines(await scanNodeProject(encapsulateApp('5.0.0'))), [
+    'GET root /direct/bound strict',
+    'GET root /false strict',
+    'GET root /i/inline strict',
+    'GET root /one strict',
+    'GET root /version strict',
+    ...Array.from({ length: 5 }, () => unproven),
+  ]);
+  // fastify-plugin 4.2.1은 encapsulate를 읽지 않고 늘 참을 쓴다(실제 fastify 4.29.1: `/inline`·`/written`, 접두사 없음).
+  assert.deepEqual(factLines(await scanNodeProject(encapsulateApp('4.2.1'))), [
+    'GET root /false strict',
+    'GET root /inline strict',
+    'GET root /one strict',
+    'GET root /version strict',
+    'GET root /written strict',
+    ...Array.from({ length: 5 }, () => unproven),
+  ]);
+  // 배포본을 정하지 못하면(선언 없음, `^4.0.0`) encapsulate: true가 무엇을 쓰는지 모른다.
+  for (const range of [undefined, '^4.0.0']) {
+    assert.deepEqual(factLines(await scanNodeProject(encapsulateApp(range))), [
+      'GET root /false strict',
+      'GET root /one strict',
+      'GET root /version strict',
+      ...Array.from({ length: 7 }, () => unproven),
+    ]);
+  }
+});
+
+test('다른 파일의 fastify-plugin 참 쓰기와 encapsulate: true 거짓 쓰기가 함께 있으면 마지막 쓰기를 몰라 접두사를 모르는 값으로 본다', async () => {
+  const project = (encapsulate: boolean): Record<string, string> => ({
+    'package.json': packageJson({ fastify: '5.2.0', 'fastify-plugin': '5.0.0' }),
+    'src/plugins.js': "async function across(a) { a.get('/across', async () => 'a'); }\nexports.across = across;\n",
+    'src/mark.js': "const fp = require('fastify-plugin');\nconst { across } = require('./plugins.js');\nfp(across);\n",
+    'src/app.js': [
+      "const Fastify = require('fastify');",
+      "const fp = require('fastify-plugin');",
+      "const { across } = require('./plugins.js');",
+      "require('./mark.js');",
+      ...(encapsulate ? ['fp(across, { encapsulate: true });'] : []),
+      'const app = Fastify();',
+      "app.register(across, { prefix: '/across' });",
+      'module.exports = app;',
+    ].join('\n'),
+  });
+  // 실제 fastify 4.29.1 + fastify-plugin 4.5.1, 5.12.8 + 5.1.0: mark.js의 참만 있으면 `/across`, 그 뒤 app.js가 거짓을 쓰면 `/across/across`다.
+  assert.deepEqual(factLines(await scanNodeProject(project(false))), ['GET root /across strict']);
+  assert.deepEqual(factLines(await scanNodeProject(project(true))), ['GET root {dynamic} - dynamic{"templatePrefixes":["/"]}']);
+});
