@@ -6,7 +6,9 @@
  * 여기서는 프로젝트 코드가 그 심볼을 쓰거나 바꿀 수 있는 자리를 센다. 판정은 바인딩(변수·함수·속성 심볼)마다 한 번 계산해 둔다.
  *
  * - 바인딩에 `[Symbol.for('skip-override')] = <참 리터럴>`을 모듈 최상위에서 조건 없이 쓰거나(그 심볼을 담은 `const` 키 포함) 바인딩을
- *   `fastify-plugin`에 넘기면 건너뛴다(`'yes'`). `fastify-plugin`은 받은 함수에 그 심볼을 직접 쓰고 같은 함수를 돌려준다.
+ *   `fastify-plugin`에 넘기면 건너뛴다(`'yes'`). `fastify-plugin`은 받은 함수에 그 심볼을 직접 쓰고 같은 함수를 돌려준다. 4.3.0 이상
+ *   배포본에 `encapsulate: true`를 주면 거짓을 쓴다(`'off'`, {@link fastifyPluginEffect}): 그 근거만 있으면 건너뛰지 않고, 참을 쓰는
+ *   근거와 함께 있으면 마지막 쓰기를 몰라 모른다.
  * - 같은 쓰기가 함수 안·조건 아래에 있거나, 값·키를 모르거나, 바인딩이 다른 곳으로 흘러가면 건너뛰는지 모른다(`'unknown'`). 흘러가지
  *   않는 자리: `register()` 첫 인자, 호출 대상, 점 접근, 읽기 원소 접근, 내보내기, 비교·`typeof`·조건 판정, `console.*` 인자, `const`
  *   별칭(그 별칭의 사용도 함께 본다), 대상이 정적으로 하나인 프로젝트 함수(다시 대입하지 않는 함수 선언·`const` 함수)의 매개변수
@@ -24,6 +26,7 @@
 
 import ts from 'typescript';
 
+import type { FastifyPluginEncapsulateLookup } from './node-frameworks.ts';
 import { isNodeTestPath } from './node-project.ts';
 import type { InterpreterContext } from './router-interpreter.ts';
 import { calleeFromPackage, resolveAlias, symbolAt, unwrap } from './symbols.ts';
@@ -31,8 +34,12 @@ import { calleeFromPackage, resolveAlias, symbolAt, unwrap } from './symbols.ts'
 /** 플러그인이 캡슐화를 건너뛰는지다. */
 export type SkipOverride = 'no' | 'yes' | 'unknown';
 
-/** 근거 하나의 세기다(`'unknown'`이 `'yes'`보다 강하다). */
-type Level = 'yes' | 'unknown';
+/**
+ * 근거 하나의 세기다. `'yes'`는 참을 쓰는 자리, `'off'`는 거짓을 쓰는 자리(`fastify-plugin`의 `encapsulate: true`), `'unknown'`은 무엇을
+ * 쓰는지 모르는 자리다. 쓰지 않은 심볼은 거짓으로 읽히므로 `'off'`만 있으면 건너뛰지 않고, `'yes'`와 `'off'`가 함께 있으면 마지막에
+ * 쓴 쪽을 몰라 모른다. `'unknown'`이 가장 강하다.
+ */
+type Level = 'yes' | 'off' | 'unknown';
 
 /** 파일별 가장 강한 근거다. */
 type Evidence = Map<ts.SourceFile, Level>;
@@ -55,6 +62,8 @@ export function skipOverrideWork(): number {
 
 /** 프로젝트 전체에서 한 번 모은, skip-override를 바꿀 수 있는 구문 자리와 질의 메모다. */
 interface SkipCensus {
+  /** 설치될 수 있는 `fastify-plugin`이 `encapsulate` 옵션을 읽는지 */
+  readonly pluginEncapsulate: FastifyPluginEncapsulateLookup;
   /** 이름별로 모은, 바인딩(식별자·속성 접근)의 값이 쓰이거나 흘러가는 자리 */
   readonly usesByName: ReadonlyMap<string, readonly ts.Expression[]>;
   /** import 지정자의 지역 이름 */
@@ -114,10 +123,11 @@ const symbolMemo = new WeakMap<ts.Node, ts.Symbol | null>();
  * @param chain 등록 인자에서 함수까지 따라간 식별자·속성 접근의 심볼
  * @param fn 플러그인 함수 선언
  * @param call 등록 호출
+ * @param pluginEncapsulate 설치될 수 있는 `fastify-plugin`이 `encapsulate` 옵션을 읽는지(해석 한 번 동안 같다)
  * @returns 건너뜀·안 건너뜀·모름
  */
-export function skipOverrideOf(context: InterpreterContext, chain: ReadonlySet<ts.Symbol>, fn: ts.SignatureDeclaration, call: ts.Node): SkipOverride {
-  const census = censusOf(context);
+export function skipOverrideOf(context: InterpreterContext, chain: ReadonlySet<ts.Symbol>, fn: ts.SignatureDeclaration, call: ts.Node, pluginEncapsulate: FastifyPluginEncapsulateLookup): SkipOverride {
+  const census = censusOf(context, pluginEncapsulate);
   const checker = context.checker;
   const tracked = trackedSymbols(checker, chain, fn);
   const merged: Evidence = new Map();
@@ -155,7 +165,7 @@ function mergeEscapedExports(merged: Evidence, escaped: EscapedExports, tracked:
 /**
  * 파일별 근거를 등록 하나에 대한 판정으로 줄인다. 늘 보는 파일(등록·플러그인·바인딩 선언 파일)이 아니면 해석 대상 파일과, 해석 대상에서
  * 빠졌지만 해석 대상 파일이 불러오는 파일의 근거만 쓴다. 테스트 소스에 있지 않은 등록에 대한 테스트 소스의 근거는 많아야 `'unknown'`이다
- * (해석 대상에서 빠지는 파일은 테스트 소스뿐이라 불러오는 파일의 근거도 여기서 줄어든다).
+ * (해석 대상에서 빠지는 파일은 테스트 소스뿐이라 불러오는 파일의 근거도 여기서 줄어든다). `'yes'`와 `'off'`가 함께 남으면 모른다.
  *
  * @param census census
  * @param context 해석기 문맥
@@ -167,20 +177,21 @@ function mergeEscapedExports(merged: Evidence, escaped: EscapedExports, tracked:
 function verdictOf(census: SkipCensus, context: InterpreterContext, evidence: Evidence, privileged: ReadonlySet<ts.SourceFile>, registrationFile: ts.SourceFile): SkipOverride {
   const registrationInTests = isTestSource(context, registrationFile);
   const importedExcluded = importedExcludedFiles(census, context);
-  let result: SkipOverride = 'no';
+  const seen = new Set<Level>();
   for (const [file, level] of evidence) {
     if (!privileged.has(file)) {
       const path = context.project.pathOf(file);
       if (path === undefined || (!context.includesFile(path) && !importedExcluded.has(file))) continue;
       if (level === 'yes' && !registrationInTests && isNodeTestPath(path)) {
-        result = 'unknown';
+        seen.add('unknown');
         continue;
       }
     }
     if (level === 'unknown') return 'unknown';
-    result = result === 'unknown' ? 'unknown' : 'yes';
+    seen.add(level);
   }
-  return result;
+  if (seen.has('unknown') || (seen.has('yes') && seen.has('off'))) return 'unknown';
+  return seen.has('yes') ? 'yes' : 'no';
 }
 
 /**
@@ -196,15 +207,17 @@ function isTestSource(context: InterpreterContext, file: ts.SourceFile): boolean
 }
 
 /**
- * 근거에 한 파일의 근거를 더한다(`'unknown'`이 `'yes'`를 이긴다).
+ * 근거에 한 파일의 근거를 더한다(`'unknown'`이 이기고, 같은 파일의 `'yes'`와 `'off'`는 `'unknown'`이 된다).
  *
  * @param evidence 근거
  * @param file 파일
  * @param level 근거(`'no'`면 더하지 않는다)
  */
-function addLevel(evidence: Evidence, file: ts.SourceFile, level: SkipOverride): void {
+function addLevel(evidence: Evidence, file: ts.SourceFile, level: Level | 'no'): void {
   if (level === 'no') return;
-  if (evidence.get(file) !== 'unknown') evidence.set(file, level);
+  const previous = evidence.get(file);
+  if (previous === 'unknown') return;
+  evidence.set(file, previous === undefined || previous === level ? level : 'unknown');
 }
 
 /**
@@ -403,12 +416,13 @@ function resolvedSymbol(checker: ts.TypeChecker, node: ts.Expression): ts.Symbol
  * 해석기 문맥의 census를 (처음이면 만들어) 돌려준다.
  *
  * @param context 해석기 문맥
+ * @param pluginEncapsulate 설치될 수 있는 `fastify-plugin`이 `encapsulate` 옵션을 읽는지(처음 만들 때 담는다)
  * @returns census
  */
-function censusOf(context: InterpreterContext): SkipCensus {
+function censusOf(context: InterpreterContext, pluginEncapsulate: FastifyPluginEncapsulateLookup): SkipCensus {
   const cached = censuses.get(context);
   if (cached !== undefined) return cached;
-  const census = buildCensus(context);
+  const census = buildCensus(context, pluginEncapsulate);
   censuses.set(context, census);
   return census;
 }
@@ -417,9 +431,10 @@ function censusOf(context: InterpreterContext): SkipCensus {
  * 프로젝트 파일을 모두 한 번씩 걸어 census를 만든다(재귀 없이 걷는다). 어느 파일의 근거를 쓸지는 판정할 때 정한다.
  *
  * @param context 해석기 문맥
+ * @param pluginEncapsulate 설치될 수 있는 `fastify-plugin`이 `encapsulate` 옵션을 읽는지
  * @returns census
  */
-function buildCensus(context: InterpreterContext): SkipCensus {
+function buildCensus(context: InterpreterContext, pluginEncapsulate: FastifyPluginEncapsulateLookup): SkipCensus {
   const usesByName = new Map<string, ts.Expression[]>();
   const aliasNames: ts.Identifier[] = [];
   const moduleExports = new Map<ts.SourceFile, ts.Expression[]>();
@@ -443,8 +458,8 @@ function buildCensus(context: InterpreterContext): SkipCensus {
     }
   }
   return {
-    ...lists, usesBySymbol: new Map(), aliasIndex: undefined, evidence: new Map(), reassigned: new Map(), global: undefined, escapedExports: undefined,
-    importedExcluded: undefined,
+    ...lists, pluginEncapsulate, usesBySymbol: new Map(), aliasIndex: undefined, evidence: new Map(), reassigned: new Map(), global: undefined,
+    escapedExports: undefined, importedExcluded: undefined,
   };
 }
 
@@ -835,9 +850,11 @@ function classifyUse(census: SkipCensus, context: InterpreterContext, use: ts.Ex
 }
 
 /**
- * 호출 인자로 넘긴 바인딩을 분류한다. `fastify-plugin` 한 인자 호출은 건너뜀(모듈 최상위·조건 없음일 때), `console.*`은 바꾸지 않음,
- * 호출 대상이 정적으로 하나로 정해지는 프로젝트 함수면 받는 매개변수의 사용을 따라간다({@link projectFunction}). 그 밖(패키지·전역 함수,
- * 메서드, 다시 대입할 수 있는 바인딩, 모르는 호출)은 모름이다 — `fastify-plugin`처럼 받은 함수에 심볼을 쓰는 패키지가 있을 수 있다.
+ * 호출 인자로 넘긴 바인딩을 분류한다. `fastify-plugin` 한 인자 호출은 건너뜀, 첫 인자로 넘기고 옵션이 캡슐화를 증명하는
+ * ({@link fastifyPluginEffect}가 `'encapsulate'`) 호출은 거짓을 씀(둘 다 모듈 최상위·조건 없음일 때, 그 밖의 `fastify-plugin` 호출은 모름),
+ * `console.*`은 바꾸지 않음, 호출 대상이 정적으로 하나로 정해지는 프로젝트 함수면 받는 매개변수의 사용을 따라간다({@link projectFunction}).
+ * 그 밖(패키지·전역 함수, 메서드, 다시 대입할 수 있는 바인딩, 모르는 호출)은 모름이다 — `fastify-plugin`처럼 받은 함수에 심볼을 쓰는
+ * 패키지가 있을 수 있다.
  *
  * @param census census
  * @param context 해석기 문맥
@@ -848,12 +865,70 @@ function classifyUse(census: SkipCensus, context: InterpreterContext, use: ts.Ex
 function classifyArgument(census: SkipCensus, context: InterpreterContext, call: ts.CallExpression, argument: ts.Expression): UseVerdict {
   const checker = context.checker;
   if (calleeFromPackage(checker, call.expression, ['fastify-plugin'], ['default', '*', 'fastifyPlugin']) !== undefined) {
-    return call.arguments.length === 1 && runsOnceAtTopLevel(call) ? 'yes' : 'unknown';
+    if (call.arguments[0] !== argument || !runsOnceAtTopLevel(call)) return 'unknown';
+    if (call.arguments.length === 1) return 'yes';
+    return fastifyPluginEffect(context, call, census.pluginEncapsulate) === 'encapsulate' ? 'off' : 'unknown';
   }
   if (isConsoleCall(context, call)) return 'no';
   const parameter = parameterReceiving(census, context, call, argument);
   if (parameter === 'none') return 'no';
   return parameter === undefined ? 'unknown' : { follow: parameter };
+}
+
+/** `fastify-plugin` 호출 하나가 받은 함수의 skip-override에 쓰는 값이다(참을 씀·거짓을 씀·모름). */
+export type FastifyPluginEffect = 'skip' | 'encapsulate' | 'unknown';
+
+/**
+ * `fastify-plugin(fn, options)` 호출이 `fn`에 skip-override로 무엇을 쓰는지 본다. 4.3.0 이상 배포본은 `options.encapsulate !== true`를,
+ * 그 전 배포본은 늘 참을 쓰고, 문자열 옵션은 `{ fastify: 문자열 }`로 바꿔 읽는다. 옵션은 호출에 직접 쓴 리터럴만 읽는다 — 변수에 담은
+ * 객체는 호출 전에 속성을 바꿀 수 있다.
+ *
+ * - 참을 씀(`'skip'`): 옵션이 없다, 문자열 리터럴·템플릿이다, 객체 리터럴에 `encapsulate`가 없거나 그 값이 `true`가 아닌 리터럴(`false`·
+ *   숫자·문자열·`null`)이다, 또는 `encapsulate: true`인데 설치될 수 있는 배포본이 그 옵션을 읽지 않는다.
+ * - 거짓을 씀(`'encapsulate'`): 객체 리터럴의 마지막 `encapsulate`가 `true` 키워드이고 배포본이 그 옵션을 읽는다.
+ * - 그 밖(배포본을 정하지 못함, 전개·계산된 키·접근자·`__proto__`로 속성이 바뀔 수 있음, 리터럴이 아닌 값·옵션, 전개 인자)은 모른다.
+ *
+ * @param context 해석기 문맥
+ * @param call `fastify-plugin` 호출
+ * @param pluginEncapsulate 설치될 수 있는 `fastify-plugin`이 `encapsulate` 옵션을 읽는지
+ * @returns 쓰는 값
+ */
+export function fastifyPluginEffect(context: InterpreterContext, call: ts.CallExpression, pluginEncapsulate: FastifyPluginEncapsulateLookup): FastifyPluginEffect {
+  const [fn, options] = call.arguments;
+  if ((fn !== undefined && ts.isSpreadElement(fn)) || (options !== undefined && ts.isSpreadElement(options))) return 'unknown';
+  const encapsulate = options === undefined ? 'skip' : encapsulateOption(context, unwrap(options));
+  if (encapsulate !== 'encapsulate') return encapsulate;
+  const support = pluginEncapsulate();
+  return support === 'honored' ? 'encapsulate' : support === 'ignored' ? 'skip' : 'unknown';
+}
+
+/**
+ * 호출에 직접 쓴 `fastify-plugin` 옵션 식이 `encapsulate: true`를 주는지 본다(배포본은 따지지 않는다).
+ *
+ * @param context 해석기 문맥
+ * @param options 벗긴 옵션 식
+ * @returns `true`를 주면 `'encapsulate'`, 주지 않으면 `'skip'`, 모르면 `'unknown'`
+ */
+function encapsulateOption(context: InterpreterContext, options: ts.Expression): FastifyPluginEffect {
+  if (ts.isStringLiteralLike(options) || ts.isTemplateExpression(options)) return 'skip';
+  if (!ts.isObjectLiteralExpression(options)) return 'unknown';
+  const lookup = context.lookupProperty(options, 'encapsulate', context.moduleFrame(options.getSourceFile()));
+  if (lookup.kind === 'unknown') return 'unknown';
+  if (lookup.kind === 'absent') return options.properties.some(isProtoAssignment) ? 'unknown' : 'skip';
+  const value = unwrap(lookup.expression);
+  if (value.kind === ts.SyntaxKind.TrueKeyword) return 'encapsulate';
+  const literal = value.kind === ts.SyntaxKind.FalseKeyword || value.kind === ts.SyntaxKind.NullKeyword || ts.isNumericLiteral(value) || ts.isStringLiteralLike(value);
+  return literal ? 'skip' : 'unknown';
+}
+
+/**
+ * 객체 리터럴 속성이 프로토타입을 정하는 `__proto__: 값`인지 본다(그 프로토타입이 `encapsulate`를 줄 수 있다).
+ *
+ * @param property 속성
+ * @returns 그렇다면 true
+ */
+function isProtoAssignment(property: ts.ObjectLiteralElementLike): boolean {
+  return ts.isPropertyAssignment(property) && (ts.isIdentifier(property.name) || ts.isStringLiteral(property.name)) && property.name.text === '__proto__';
 }
 
 /** 인자를 바꾸지 않는 `console` 메서드다. */

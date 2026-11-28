@@ -425,9 +425,10 @@ Next.js route 파일은 TypeScript 파서로 읽기만 하고, Node 백엔드는
 find-my-way 8.2.2·9.9.0, @koa/router 15.7.0·13.1.1, NestJS 12.1.2)에서 읽었고 `fixtures/node/`의 합성 fixture를 실행해
 다시 확인했다.
 
-- **등록**: 모듈 최상위를 순서대로 걷고 라우터를 넘겨받거나 만드는 프로젝트 함수(`registerRoutes(app)`, `createApp()`,
-  Fastify 플러그인)를 따라가는 정적 해석기가 모은다. `app.METHOD`·`all`·`on`·`route()` 빌더, 접두사가 붙은
-  `use()`·`route()`·`register()` mount, Hono `basePath()`, @koa/router `prefix`, Fastify `prefix`·`fastify-plugin`, NestJS
+- **등록**: 모듈 최상위를 순서대로 걷고 라우터를 넘겨받거나 만들며 등록 문법이 있는 프로젝트 함수(`registerRoutes(app)`, `createApp()`,
+  Fastify 플러그인)를 따라가는 정적 해석기가 모은다(그 밖의 프로젝트 함수에 라우터를 넘기는 호출은 걷지 않고 `route-coverage:`로 센다). `app.METHOD`·`all`·`on`·`route()` 빌더, 접두사가 붙은
+  `use()`·`route()`·`register()` mount, Hono `basePath()`, @koa/router `prefix`, Fastify `prefix`·`fastify-plugin`(4.3.0부터의
+  `encapsulate: true` 포함), NestJS
   `@Controller`·`@Get`…과 `setGlobalPrefix`·URI 버전·`RouterModule`을 다룬다. 값은 `const`·import·열거형·`as const` 객체·
   템플릿 문자열·CommonJS `require`/`module.exports`로 따라간다. 경로 값 하나는 4,096단계와 이은 템플릿·`+` 문자열 64 KiB
   안에서만 구해, 같은 상수를 거듭 보간하는 상수 사슬도 작업이 불어나지 않는다. 넘으면 증명한 앞부분만 쓰고 사실은 `dynamic`이다.

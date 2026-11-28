@@ -13,7 +13,8 @@ import type { ProjectDependencies } from './dependency-versions.ts';
 export interface DetectedFrameworks {
   readonly hono?: { readonly major: number | undefined };
   readonly express?: { readonly major: number | undefined };
-  readonly fastify?: { readonly major: number | undefined };
+  /** `pluginEncapsulate`는 설치될 수 있는 `fastify-plugin`이 `encapsulate` 옵션을 읽는지 처음 물을 때 정하는 함수다({@link fastifyPluginEncapsulate}) */
+  readonly fastify?: { readonly major: number | undefined; readonly pluginEncapsulate: FastifyPluginEncapsulateLookup };
   readonly koa?: { readonly routerPackage: string | undefined; readonly routerMajor: number | undefined };
   readonly nest?: { readonly major: number | undefined; readonly adapters: readonly ('express' | 'fastify')[]; readonly expressMajor: number | undefined };
   /** `next` 의존성 선언 */
@@ -62,7 +63,7 @@ export function detectFrameworks(dependencies: ProjectDependencies): DetectedFra
   return {
     ...(has('hono') ? { hono: { major: verify('hono') } } : {}),
     ...(has('express') ? { express: { major: verify('express') } } : {}),
-    ...(has('fastify') ? { fastify: { major: verify('fastify') } } : {}),
+    ...(has('fastify') ? { fastify: { major: verify('fastify'), pluginEncapsulate: memoized(() => fastifyPluginEncapsulate(dependencies)) } } : {}),
     ...(has('koa') || routerPackage !== undefined ? { koa: { routerPackage, routerMajor: routerPackage === undefined ? undefined : verify(routerPackage) } } : {}),
     ...(has('@nestjs/core') ? { nest: { major: nestMajor, adapters: nestAdapters.length === 0 ? ['express'] : nestAdapters, expressMajor: nestExpressMajor(nestMajor) } } : {}),
     next: has('next'),
@@ -70,6 +71,52 @@ export function detectFrameworks(dependencies: ProjectDependencies): DetectedFra
     unverified: [...unverified].sort(),
     manifestUnusable: dependencies.manifest === 'unusable',
   };
+}
+
+/**
+ * `fastify-plugin`이 `encapsulate: true`를 읽는지다. `'honored'`면 그 옵션을 준 플러그인에 skip-override를 쓰지 않고(캡슐화),
+ * `'ignored'`면 옵션과 상관없이 skip-override를 쓴다. 정하지 못하면 undefined다.
+ */
+export type FastifyPluginEncapsulate = 'honored' | 'ignored' | undefined;
+
+/**
+ * {@link FastifyPluginEncapsulate}를 처음 물을 때 정하는 함수다. 루트 밖 `package.json`을 찾는 걷기가 들어 있어, `encapsulate: true`를 쓰지
+ * 않는 프로젝트는 걷지 않는다.
+ */
+export type FastifyPluginEncapsulateLookup = () => FastifyPluginEncapsulate;
+
+/**
+ * 함수의 값을 처음 부를 때 한 번만 계산한다.
+ *
+ * @param compute 계산
+ * @returns 메모한 함수
+ */
+function memoized<T>(compute: () => T): () => T {
+  let done = false;
+  let value: T;
+  return () => {
+    if (!done) {
+      value = compute();
+      done = true;
+    }
+    return value;
+  };
+}
+
+/**
+ * 설치될 수 있는 `fastify-plugin`이 `encapsulate` 옵션을 읽는지 정한다. 프로젝트 어디서든 설치될 수 있는 버전(잠금 파일의 중첩 설치·모든
+ * workspace importer, 루트 밖 `package.json`의 선언)이 모두 같은 쪽이어야 한다 — workspace 패키지가 4.2.1을 고정하면 그 파일은 4.2.1로
+ * 풀린다(실제 실행으로 확인). 배포본 소스로 확인했다: 4.3.0·4.4.0·4.5.0·4.5.1·5.0.0·5.0.1·
+ * 5.1.0·6.0.0·6.0.1은 `fn[Symbol.for('skip-override')] = options.encapsulate !== true`이고, 1.6.1·2.3.4·3.0.1·4.0.0·4.1.0·4.2.0·4.2.1은 늘
+ * `true`를 쓴다(그 옵션은 4.3.0에서 들어왔다; 실제 fastify 4.29.1·5.12.8 실행은 3.0.1·4.2.1·4.3.0·4.5.1·5.1.0·6.0.1). 확인하지 않은 다음
+ * 주 버전(7 이상)과 구간을 정하지 못한 경우는 모른다.
+ *
+ * @param dependencies 프로젝트 의존성
+ * @returns 읽음·무시·모름
+ */
+function fastifyPluginEncapsulate(dependencies: ProjectDependencies): FastifyPluginEncapsulate {
+  if (dependencies.versionWithin('fastify-plugin', '4.3.0', '7.0.0') === true) return 'honored';
+  return dependencies.versionWithin('fastify-plugin', '0.0.0', '4.3.0') === true ? 'ignored' : undefined;
 }
 
 /**

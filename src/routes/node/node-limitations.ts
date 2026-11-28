@@ -50,6 +50,7 @@ export function nodeProjectLimitations(result: NodeRoutesResult): LimitationEntr
     [analysis.syntaxErrorFiles, `route-coverage: ${analysis.syntaxErrorFiles} source file(s) have syntax errors; route registrations in them may be incomplete`],
     [analysis.deeplyNestedFiles, `route-coverage: ${analysis.deeplyNestedFiles} source file(s) ${SYNTAX_DEPTH_CAUSE} and were not analyzed; route registrations in them are missing`],
     [analysis.truncatedCalls, `route-coverage: ${analysis.truncatedCalls} function call(s) were not followed (recursion, depth ${MAX_CALL_DEPTH}, or the frame limit); routes registered inside them may be missing`],
+    [analysis.unfollowedRouterCalls, `route-coverage: ${analysis.unfollowedRouterCalls} call(s) pass a router to a project function that has no route registration syntax of its own or that tsograph could not resolve; tsograph does not walk such functions, so routes registered by the functions they call may be missing`],
   ];
   entries.push(...candidates.filter(([count]) => count > 0).map(([, text]) => ({ text })));
   // 설정 해석 실패면 paths 별칭으로 붙인 라우터를 놓치거나 패키지로 볼 수 있어 문서 전체(스코프 없음)에 건다.

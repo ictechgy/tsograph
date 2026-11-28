@@ -552,9 +552,11 @@ find-my-way 8.2.2/9.9.0, @koa/router 15.7.0 and 13.1.1, NestJS 12.1.2) and re-ch
 synthetic fixtures under `fixtures/node/`.
 
 - **Registrations** are collected by a static interpreter that walks module top levels in order and
-  follows project functions that receive or create a router (`registerRoutes(app)`, `createApp()`,
-  Fastify plugins): `app.METHOD`/`all`/`on`/`route()` builders, `use()`/`route()`/`register()` mounts
-  with their prefixes, Hono `basePath()`, @koa/router `prefix`, Fastify `prefix` and `fastify-plugin`,
+  follows project functions that receive or create a router and contain registration syntax
+  (`registerRoutes(app)`, `createApp()`, Fastify plugins; calls that pass a router to other project
+  functions are counted under `route-coverage:` instead of walked): `app.METHOD`/`all`/`on`/`route()` builders, `use()`/`route()`/`register()` mounts
+  with their prefixes, Hono `basePath()`, @koa/router `prefix`, Fastify `prefix` and `fastify-plugin`
+  (including `encapsulate: true` from fastify-plugin 4.3.0),
   and NestJS `@Controller`/`@Get`… with `setGlobalPrefix`, URI versioning, and `RouterModule`. Values
   are followed through `const`s, imports, enums, `as const` objects, template literals, and CommonJS
   `require`/`module.exports`. Each path value is resolved within 4,096 steps and 64 KiB of joined
