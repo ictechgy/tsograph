@@ -36,7 +36,8 @@ const controllerFiles: Record<string, string> = {
     'export class ItemsModule {}',
     '@Module({ controllers: [RootController] })',
     'export class ChildModule {}',
-    "@Module({ imports: [RouterModule.register([{ path: 'shop', module: ItemsModule, children: [{ path: 'child', module: ChildModule }] }])] })",
+    // RouterModule은 경로만 붙인다. 모듈은 `imports`에도 있어야 앱에 실린다.
+    "@Module({ imports: [ItemsModule, ChildModule, RouterModule.register([{ path: 'shop', module: ItemsModule, children: [{ path: 'child', module: ChildModule }] }])] })",
     'export class AppModule {}',
   ].join('\n'),
 };
@@ -123,7 +124,7 @@ test('상수 배열·펼침 controllers와 두 모듈 등록을 읽고, 읽지 �
       'export class OneModule {}',
       '@Module({ controllers: SHARED })',
       'export class TwoModule {}',
-      "@Module({ imports: [RouterModule.register([{ path: 'two', module: TwoModule }])] })",
+      "@Module({ imports: [OneModule, TwoModule, RouterModule.register([{ path: 'two', module: TwoModule }])] })",
       'export class AppModule {}',
     ].join('\n'),
     'src/main.ts': "import { NestFactory } from '@nestjs/core';\nimport { FastifyAdapter } from '@nestjs/platform-fastify';\nimport { AppModule } from './app.module.js';\nexport async function create() {\n  return await NestFactory.create(AppModule, new FastifyAdapter());\n}\n",

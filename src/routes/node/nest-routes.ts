@@ -2,26 +2,36 @@
  * NestJS 10–12 컨트롤러 라우트를 데코레이터에서 추출한다.
  *
  * 확인한 @nestjs/core@12.1.2(`router/routes-resolver.js`·`router-explorer.js`·`route-path-factory.js`·`router-module.js`·
- * `legacy-route-converter.js`, `nest-application.js`)와 @nestjs/common@12.1.2(`decorators/http/*`, `utils/shared.utils.js`),
- * @nestjs/core 10.4.19·11.2.7의 같은 파일, @nestjs/platform-express@12.1.2 동작(오라클 실행으로 재확인):
+ * `legacy-route-converter.js`, `nest-application.js`, `scanner.js`, `metadata-scanner.js`)와 @nestjs/common@12.1.2
+ * (`decorators/http/*`, `utils/shared.utils.js`), @nestjs/core 10.4.19·11.2.7의 같은 파일, @nestjs/platform-express@12.1.2
+ * 동작(오라클 실행으로 재확인):
  * - 경로 = [전역 접두사] + [URI 버전 `/<prefix><version>`] + [RouterModule 모듈 경로] + [컨트롤러 경로] + [메서드 경로]이고,
  *   조각은 `stripEndSlash(a) + addLeadingSlash(b)`로 잇고 끝 슬래시를 뗀다(`RoutePathFactory.create`). `@Get()`의 경로는 `/`다.
- * - 모듈의 `controllers`에 든 컨트롤러만 등록된다. 컨트롤러 안 메서드는 정의 순서(`getAllMethodNames`, 상속 메서드는 뒤)로
- *   등록한다. Express 어댑터는 등록 순서 라우터라 컨트롤러 하나를 group으로 순서를 싣는다(다른 컨트롤러와는 비교하지 않는다).
- *   `@Next()`를 받는 핸들러, host·헤더 버전 필터(맞지 않으면 `next()`)가 붙은 라우트, `routeResolutionStrategy`를 켠 앱은
- *   순서를 싣지 않는다. Fastify 어댑터는 find-my-way라 구체성이다.
+ * - 모듈 메타데이터의 `controllers`에 든 컨트롤러만, 앱의 루트 모듈에서 `imports`로 닿는 모듈의 것만 등록된다
+ *   ({@link readNestModules}). 컨트롤러 안 메서드는 프로토타입의 메서드(정적 멤버 제외, 이름이 문자열·계산된 키여도 포함)를
+ *   정의 순서(`getAllMethodNames`, 상속 메서드는 뒤)로 등록한다. Express 어댑터는 등록 순서 라우터라 컨트롤러 하나를 group으로
+ *   순서를 싣는다(다른 컨트롤러와는 비교하지 않는다). `@Next()`를 받는 핸들러, host·헤더 버전 필터(맞지 않으면 `next()`)가 붙은
+ *   라우트, `routeResolutionStrategy`를 켠 앱은 순서를 싣지 않는다. Fastify 어댑터는 find-my-way라 구체성이다.
  * - Express 어댑터는 Nest 10이 Express 4(path-to-regexp 0.1), 11·12가 Express 5에 `LegacyRouteConverter`(`*`→`{*path}`)를 거친
  *   path-to-regexp 8이다. Express 기본값이라 대소문자 무시·끝 슬래시 선택이다.
+ * - 전역 접두사·버전은 앱(`NestFactory.create()` 호출)마다 따로 읽는다({@link readNestBootstraps}). 모듈에 닿는 앱들의 설정이
+ *   서로 다르거나 읽지 못했으면 접두사를 모르는 값(`pathAnchor: "base"`)으로 낸다.
+ *
+ * 읽지 못한 값은 "없음"이나 기본값으로 바꾸지 않는다: 경로는 dynamic, 접두사는 base, 등록 여부는 `route-coverage:`로 낸다.
  */
 
 import ts from 'typescript';
 
 import type { RouteDeclMethod } from '../../exchange/bridge-facts.ts';
 import { scopeIdOf } from '../../graph/symbol-ids.ts';
+import { createWriteIndex } from '../../scan/write-index.ts';
 import { compileExpress4Path } from './express4-path.ts';
 import type { FlatRoute, FrameworkRoutes } from './flat-route.ts';
 import { compileFindMyWayPath } from './fmw-path.ts';
 import { groupName } from './group-name.ts';
+import { NEUTRAL, type NestApp, type NestBootstrap, readNestBootstraps, versionList, type VersionValue } from './nest-bootstrap.ts';
+import { importedModule, isStatic, type NestModule, type NestModules, normalizeNestPath, readNestModules, routerModulePaths, type RouterModulePaths } from './nest-modules.ts';
+import { type NestScan, objectLiteralOf, optionProperty, propertyKey, stringList } from './nest-values.ts';
 import type { DetectedFrameworks } from './node-frameworks.ts';
 import type { NodeProject } from './node-project.ts';
 import type { CompiledPath } from './path-model.ts';
@@ -38,27 +48,6 @@ const MAPPING_DECORATORS: Readonly<Record<string, RouteDeclMethod | string>> = {
 /** 계약 method다. */
 const CONTRACT_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS', 'TRACE', 'HEAD', 'ANY']);
 
-/** 앱 부트스트랩 설정이다. */
-interface NestBootstrap {
-  /** 전역 접두사(없으면 ''). 확정하지 못했으면 undefined */
-  readonly globalPrefix: string | undefined;
-  /** 전역 접두사 제외 경로(리터럴만) */
-  readonly excluded: readonly { readonly path: string; readonly method: string | undefined }[] | undefined;
-  /** URI 버전 설정(없으면 undefined). 확정하지 못했으면 'unknown' */
-  readonly versioning: { readonly type: 'uri' | 'other'; readonly prefix: string; readonly defaultVersion: readonly VersionValue[] | undefined } | undefined | 'unknown';
-  readonly adapter: 'express' | 'fastify';
-  /** `routeResolutionStrategy` 옵션이 있으면 true(등록 순서를 바꾼다) */
-  readonly reordered: boolean;
-  /** 부트스트랩을 찾았는지 */
-  readonly found: boolean;
-}
-
-/** 버전 값(문자열 또는 VERSION_NEUTRAL)이다. */
-type VersionValue = string | typeof NEUTRAL;
-
-/** `VERSION_NEUTRAL` 표시다. */
-const NEUTRAL = Symbol('VERSION_NEUTRAL');
-
 /** 컨트롤러 하나다. */
 interface ControllerInfo {
   readonly node: ts.ClassDeclaration;
@@ -67,46 +56,211 @@ interface ControllerInfo {
   readonly version: readonly VersionValue[] | undefined | 'unknown';
 }
 
+/** 모듈 하나에 적용할 부트스트랩과, 그 모듈이 조건부로만 실리는지다. */
+interface ModuleBootstrap {
+  readonly bootstrap: NestBootstrap;
+  readonly conditional: boolean;
+}
+
+/** 추출하며 센, 조용히 빠질 수 있는 등록이다. */
+interface NestGaps {
+  /** `controllers`에 있지만 `@Controller()`를 읽지 못한 클래스 */
+  readonly unreadControllers: Set<ts.ClassDeclaration>;
+  /** 프로젝트가 정의한 데코레이터만 붙어 매핑을 읽지 못한 컨트롤러 메서드 */
+  readonly unreadMethods: Set<ts.MethodDeclaration>;
+}
+
 /**
  * NestJS 라우트를 추출한다.
  *
  * @param project 프로젝트
  * @param nest 감지 결과
  * @param includeFile 분석할 파일인지
- * @returns 프레임워크 결과(없으면 빈 목록)
+ * @returns 프레임워크 결과(어댑터의 dispatch 방식마다 하나)
  */
 export function extractNestRoutes(project: NodeProject, nest: NonNullable<DetectedFrameworks['nest']>, includeFile: (path: string) => boolean): FrameworkRoutes[] {
   const files = [...project.files].filter(([path]) => includeFile(path)).map(([, sourceFile]) => sourceFile);
-  const registration = registeredControllers(project, files);
-  const modulePaths = routerModulePaths(project, files);
-  const bootstrap = readBootstrap(project, files, nest.adapters);
+  const scan: NestScan = { project, checker: project.checker, files, writes: createWriteIndex(project.checker, () => files) };
+  const modules = readNestModules(scan);
+  const modulePaths = routerModulePaths(scan);
+  const bootstraps = readNestBootstraps(scan, nest.adapters);
+  const reach = reachOf(scan, modules, bootstraps.apps);
+  const fallback: NestBootstrap = { globalPrefix: '', excluded: [], versioning: undefined, adapter: nest.adapters.length === 1 && nest.adapters[0] === 'fastify' ? 'fastify' : 'express', reordered: false, found: false };
+  const gaps: NestGaps = { unreadControllers: new Set(), unreadMethods: new Set() };
   const routes: FlatRoute[] = [];
-  for (const controller of controllers(project, files)) {
-    // 어느 모듈의 controllers에도 없는 컨트롤러는 Nest가 등록하지 않는다. 여러 모듈에 있으면 모듈마다 등록한다.
-    for (const module of registration.registered.get(controller.node) ?? []) {
-      const modulePath = module !== undefined && modulePaths.has(module) ? modulePaths.get(module) ?? null : '';
-      routes.push(...controllerRoutes(project, controller, modulePath, bootstrap, nest));
+  for (const module of modules.all) {
+    const applied = moduleBootstrap(module, modules, bootstraps.apps, reach, fallback);
+    if (applied === undefined) continue;
+    const modulePath = modulePathOf(module, modulePaths);
+    for (const entry of module.controllers) {
+      const controller = controllerOf(scan, entry.declaration);
+      if (controller === undefined) gaps.unreadControllers.add(entry.declaration);
+      else routes.push(...controllerRoutes(scan, controller, modulePath, applied.bootstrap, nest, applied.conditional || entry.conditional, gaps));
     }
   }
-  const notes = bootstrap.found ? [] : ['unresolved-route-prefix: no NestFactory.create() bootstrap was found in the project; the global prefix and versioning are unknown, so NestJS routes use pathAnchor base'];
-  if (registration.unresolvedLists > 0) {
-    notes.push(`route-coverage: ${registration.unresolvedLists} NestJS module controllers list(s) could not be fully read statically; controllers registered only through the unread entries are missing`);
+  const notes = nestNotes(modules, bootstraps, reach, gaps);
+  const ordered = routes.filter((route) => route.trailingSlash !== 'strict');
+  const specific = routes.filter((route) => route.trailingSlash === 'strict');
+  const results: FrameworkRoutes[] = [];
+  // 라우트가 없을 때의 dispatch는 앱들의 어댑터(앱이 없으면 설치한 어댑터 패키지)로 정한다.
+  const adapters = bootstraps.apps.length === 0 ? [fallback.adapter] : bootstraps.apps.map((app) => app.bootstrap.adapter);
+  const emptyDispatch = adapters.every((adapter) => adapter === 'fastify') ? 'specificity' : 'registration-order';
+  if (ordered.length > 0 || specific.length === 0) results.push({ framework: 'nest', dispatch: ordered.length === 0 ? emptyDispatch : 'registration-order', routes: ordered, provided: [], middlewareCount: 0, notes });
+  if (specific.length > 0) results.push({ framework: 'nest', dispatch: 'specificity', routes: specific, provided: [], middlewareCount: 0, notes: results.length === 0 ? notes : [] });
+  return results;
+}
+
+/** 앱에서 닿는 모듈을 읽은 결과다. */
+interface NestReach {
+  /** 앱(목록 순서)마다 닿는 모듈 → 조건부로만 닿는지 */
+  readonly perApp: readonly ReadonlyMap<NestModule, boolean>[];
+  /** 루트 모듈을 정하지 못한 앱 수 */
+  readonly unresolvedRoots: number;
+  /** 닿는 모듈을 끝까지 따라가지 못했으면 true(읽지 못한 루트·`imports`가 있다) */
+  readonly incomplete: boolean;
+}
+
+/**
+ * 앱마다 루트 모듈에서 `imports`를 따라 닿는 모듈을 모은다.
+ *
+ * @param scan 문맥
+ * @param modules 모듈 그래프
+ * @param apps 앱 목록
+ * @returns 도달 결과
+ */
+function reachOf(scan: NestScan, modules: NestModules, apps: readonly NestApp[]): NestReach {
+  let unresolvedRoots = 0;
+  let incomplete = false;
+  const perApp = apps.map((app) => {
+    const reached = new Map<NestModule, boolean>();
+    const rootKey = app.root === undefined || ts.isSpreadElement(app.root) ? 'unknown' : importedModule(scan, app.root, (key) => modules.moduleOf(key) ?? { key, controllers: [], imports: [], unresolvedControllerLists: 0, unresolvedImportLists: 0 }, 0);
+    const root = rootKey === 'unknown' || rootKey === 'package' ? undefined : modules.moduleOf(rootKey);
+    if (root === undefined) {
+      unresolvedRoots += 1;
+      incomplete = true;
+      return reached;
+    }
+    const visit = (module: NestModule, conditional: boolean): void => {
+      const known = reached.get(module);
+      if (known !== undefined && (!known || conditional)) return;
+      reached.set(module, conditional);
+      if (module.unresolvedImportLists > 0) incomplete = true;
+      for (const imported of module.imports) {
+        const target = modules.moduleOf(imported.module);
+        if (target === undefined) incomplete = true;
+        else visit(target, conditional || imported.conditional);
+      }
+    };
+    visit(root, false);
+    return reached;
+  });
+  return { perApp, unresolvedRoots, incomplete };
+}
+
+/**
+ * 모듈 하나에 적용할 부트스트랩을 정한다.
+ *
+ * - 앱이 없으면 접두사를 모르는 기본 설정이다(`found: false` → base).
+ * - 테스트 모듈(`Test.createTestingModule()`)은 어느 앱 설정도 받지 않으므로 접두사를 모른다.
+ * - 모듈에 닿는 앱들의 설정이 같으면 그 설정, 다르면 모르는 설정이다.
+ * - 어느 앱에서도 닿지 않는 모듈은 등록되지 않는다. 다만 그래프를 끝까지 읽지 못했으면 읽지 못한 경로로 닿을 수 있어 조건부로 낸다.
+ *
+ * @param module 모듈
+ * @param modules 모듈 그래프
+ * @param apps 앱 목록
+ * @param reach 도달 결과
+ * @param fallback 앱이 없을 때의 설정
+ * @returns 적용할 설정, 등록되지 않으면 undefined
+ */
+function moduleBootstrap(module: NestModule, modules: NestModules, apps: readonly NestApp[], reach: NestReach, fallback: NestBootstrap): ModuleBootstrap | undefined {
+  if (apps.length === 0) return { bootstrap: fallback, conditional: false };
+  const reaching = apps.flatMap((app, index) => {
+    const conditional = reach.perApp[index]!.get(module);
+    return conditional === undefined ? [] : [{ bootstrap: app.bootstrap, conditional }];
+  });
+  if (reaching.length > 0) return { bootstrap: mergedBootstrap(reaching.map((entry) => entry.bootstrap)), conditional: reaching.every((entry) => entry.conditional) };
+  const unknown = { ...mergedBootstrap(apps.map((app) => app.bootstrap)), globalPrefix: undefined, excluded: undefined, versioning: 'unknown' as const };
+  if (modules.testing.includes(module)) return { bootstrap: unknown, conditional: false };
+  return reach.incomplete ? { bootstrap: mergedBootstrap(apps.map((app) => app.bootstrap)), conditional: true } : undefined;
+}
+
+/**
+ * 여러 앱의 설정을 하나로 합친다. 모두 같으면 그 설정, 다르면 접두사·버전을 모르는 설정이다(어댑터도 다르면 모름).
+ *
+ * @param bootstraps 설정 목록(하나 이상)
+ * @returns 합친 설정
+ */
+function mergedBootstrap(bootstraps: readonly NestBootstrap[]): NestBootstrap {
+  const first = bootstraps[0]!;
+  const keyOf = (bootstrap: NestBootstrap): string => JSON.stringify(bootstrap, (_key, value: unknown) => (value === NEUTRAL ? { neutral: true } : value === undefined ? { missing: true } : value));
+  if (bootstraps.every((bootstrap) => keyOf(bootstrap) === keyOf(first))) return first;
+  return {
+    globalPrefix: undefined,
+    excluded: undefined,
+    versioning: 'unknown',
+    adapter: bootstraps.every((bootstrap) => bootstrap.adapter === first.adapter) ? first.adapter : 'unknown',
+    reordered: bootstraps.some((bootstrap) => bootstrap.reordered),
+    found: true,
+  };
+}
+
+/**
+ * 모듈의 RouterModule 경로다.
+ *
+ * @param module 모듈
+ * @param modulePaths 읽은 모듈 경로
+ * @returns 경로(없으면 `''`), 확정하지 못했으면 null
+ */
+function modulePathOf(module: NestModule, modulePaths: RouterModulePaths): string | null {
+  if (modulePaths.unknown) return null;
+  if (!ts.isClassDeclaration(module.key) || !modulePaths.paths.has(module.key)) return '';
+  return modulePaths.paths.get(module.key) ?? null;
+}
+
+/**
+ * 조용히 빠질 수 있는 등록·설정을 limitation 문장으로 만든다.
+ *
+ * @param modules 모듈 그래프
+ * @param bootstraps 부트스트랩 결과
+ * @param reach 도달 결과
+ * @param gaps 추출하며 센 공백
+ * @returns 문장 목록
+ */
+function nestNotes(modules: NestModules, bootstraps: ReturnType<typeof readNestBootstraps>, reach: NestReach, gaps: NestGaps): string[] {
+  const notes: string[] = [];
+  if (bootstraps.apps.length === 0) notes.push('unresolved-route-prefix: no NestFactory.create() bootstrap was found in the project; the global prefix and versioning are unknown, so NestJS routes use pathAnchor base');
+  if (bootstraps.unprovenConfigCalls > 0) {
+    notes.push(`unresolved-route-prefix: ${bootstraps.unprovenConfigCalls} NestJS setGlobalPrefix()/enableVersioning() call(s) could not be tied to one NestFactory.create() application as its single unconditional setting; the global prefix or versioning is unknown, so affected routes use pathAnchor base`);
   }
-  return [{ framework: 'nest', dispatch: bootstrap.adapter === 'express' ? 'registration-order' : 'specificity', routes, provided: [], middlewareCount: 0, notes }];
+  const unresolvedLists = modules.all.reduce((sum, module) => sum + module.unresolvedControllerLists, 0);
+  if (unresolvedLists > 0) {
+    notes.push(`route-coverage: ${unresolvedLists} NestJS module controllers list(s) could not be fully read statically; controllers registered only through the unread entries are missing`);
+  }
+  const unresolvedImports = modules.all.reduce((sum, module) => sum + module.unresolvedImportLists, 0) + reach.unresolvedRoots;
+  if (unresolvedImports > 0) {
+    notes.push(`route-coverage: ${unresolvedImports} NestJS module imports list(s) or root module(s) could not be fully read statically; controllers of modules reached only through the unread entries are reported as conditional or missing`);
+  }
+  if (gaps.unreadControllers.size > 0) {
+    notes.push(`route-coverage: ${gaps.unreadControllers.size} class(es) listed in NestJS module controllers have no @Controller() decorator tsograph could read (for example a project wrapper built with applyDecorators()); their routes are missing`);
+  }
+  if (gaps.unreadMethods.size > 0) {
+    notes.push(`route-coverage: ${gaps.unreadMethods.size} NestJS controller method(s) carry only decorators defined in the project (for example a wrapper around @Get()); routes they declare are missing`);
+  }
+  return notes;
 }
 
 /**
  * 데코레이터가 `@nestjs/common`의 이름이면 그 호출 식을 돌려준다.
  *
- * @param project 프로젝트
+ * @param scan 문맥
  * @param decorator 데코레이터
  * @param names 이름 목록
  * @returns 이름과 호출 식
  */
-function nestDecorator(project: NodeProject, decorator: ts.Decorator, names: readonly string[]): { name: string; call: ts.CallExpression | undefined } | undefined {
+function nestDecorator(scan: NestScan, decorator: ts.Decorator, names: readonly string[]): { name: string; call: ts.CallExpression | undefined } | undefined {
   const expression = decorator.expression;
   const callee = ts.isCallExpression(expression) ? expression.expression : expression;
-  const binding = packageBindingOf(project.checker, callee);
+  const binding = packageBindingOf(scan.checker, callee);
   if (binding?.module !== '@nestjs/common' || !names.includes(binding.name)) return undefined;
   return { name: binding.name, call: ts.isCallExpression(expression) ? expression : undefined };
 }
@@ -122,455 +276,81 @@ function decoratorsOf(node: ts.Node): readonly ts.Decorator[] {
 }
 
 /**
- * `@Controller`가 붙은 클래스를 모은다.
+ * 클래스의 컨트롤러 정보를 읽는다. `@Controller()`가 자기에게 없으면 조상 클래스의 것을 쓴다 — Nest는 경로 메타데이터를
+ * 프로토타입 사슬로 읽는다(`Reflect.getMetadata`).
  *
- * @param project 프로젝트
- * @param files 분석할 소스
- * @returns 컨트롤러 목록
+ * @param scan 문맥
+ * @param node `controllers`에 든 클래스
+ * @returns 컨트롤러 정보, `@Controller()`를 찾지 못하면 undefined
  */
-function controllers(project: NodeProject, files: readonly ts.SourceFile[]): ControllerInfo[] {
-  const found: ControllerInfo[] = [];
-  for (const sourceFile of files) {
-    for (const statement of sourceFile.statements) {
-      if (!ts.isClassDeclaration(statement)) continue;
-      const decorator = decoratorsOf(statement).map((entry) => nestDecorator(project, entry, ['Controller'])).find((entry) => entry !== undefined);
-      if (decorator !== undefined) found.push(controllerInfo(project, statement, decorator.call));
-    }
+function controllerOf(scan: NestScan, node: ts.ClassDeclaration): ControllerInfo | undefined {
+  for (let current: ts.ClassDeclaration | undefined = node, depth = 0; current !== undefined && depth < 16; depth++) {
+    const decorator = decoratorsOf(current).map((entry) => nestDecorator(scan, entry, ['Controller'])).find((entry) => entry !== undefined);
+    if (decorator !== undefined) return controllerInfo(scan, node, decorator.call);
+    current = baseClassOf(scan, current);
   }
-  return found;
+  return undefined;
 }
 
 /**
- * `@Controller(prefixOrOptions)` 인자를 읽는다.
+ * 클래스가 상속한 프로젝트 클래스다.
  *
- * @param project 프로젝트
+ * @param scan 문맥
+ * @param node 클래스
+ * @returns 조상 클래스 또는 undefined
+ */
+function baseClassOf(scan: NestScan, node: ts.ClassDeclaration): ts.ClassDeclaration | undefined {
+  const heritage = node.heritageClauses?.find((clause) => clause.token === ts.SyntaxKind.ExtendsKeyword)?.types[0];
+  const base = heritage === undefined ? undefined : declarationOf(scan.checker, heritage.expression);
+  return base !== undefined && ts.isClassDeclaration(base) && scan.project.pathOf(base.getSourceFile()) !== undefined ? base : undefined;
+}
+
+/**
+ * `@Controller(prefixOrOptions)` 인자를 읽는다. 옵션 객체의 속성은 찾음·없음·모름으로 읽어, 모르는 `path`는 dynamic 경로,
+ * 모르는 `host`는 조건부 라우트, 모르는 `version`은 모르는 접두사가 되게 한다.
+ *
+ * @param scan 문맥
  * @param node 클래스
  * @param call 데코레이터 호출
  * @returns 컨트롤러 정보
  */
-function controllerInfo(project: NodeProject, node: ts.ClassDeclaration, call: ts.CallExpression | undefined): ControllerInfo {
+function controllerInfo(scan: NestScan, node: ts.ClassDeclaration, call: ts.CallExpression | undefined): ControllerInfo {
   const argument = call?.arguments[0];
   if (argument === undefined) return { node, paths: ['/'], hasHost: false, version: undefined };
-  const value = unwrap(argument);
-  if (!ts.isObjectLiteralExpression(value)) return { node, paths: stringList(project, value, '/'), hasHost: false, version: undefined };
-  const property = (name: string): ts.Expression | undefined => {
-    const entry = value.properties.find((item) => ts.isPropertyAssignment(item) && ts.isIdentifier(item.name) && item.name.text === name);
-    return entry !== undefined && ts.isPropertyAssignment(entry) ? entry.initializer : undefined;
-  };
-  const path = property('path');
-  const version = property('version');
+  if (ts.isSpreadElement(argument)) return { node, paths: undefined, hasHost: true, version: 'unknown' };
+  const options = objectLiteralOf(scan, argument);
+  if (options === undefined) return { node, paths: stringList(scan, argument, '/'), hasHost: false, version: undefined };
+  const path = optionProperty(scan, options, 'path');
+  const version = optionProperty(scan, options, 'version');
   return {
     node,
-    paths: path === undefined ? ['/'] : stringList(project, path, '/'),
-    hasHost: property('host') !== undefined,
-    version: version === undefined ? undefined : versionList(project, version),
+    paths: path.kind === 'absent' ? ['/'] : path.kind === 'found' ? stringList(scan, path.expression, '/') : undefined,
+    hasHost: optionProperty(scan, options, 'host').kind !== 'absent',
+    version: version.kind === 'absent' ? undefined : version.kind === 'found' ? versionList(scan, version.expression) : 'unknown',
   };
 }
 
 /**
- * 문자열 또는 문자열 배열 식을 읽는다. 빈 문자열·빈 배열은 기본값이다.
+ * 클래스와 조상 클래스의 인스턴스 메서드를 등록 순서(자기 메서드 먼저, 같은 이름은 자식이 가린다)로 모은다. 정적 메서드는
+ * 프로토타입에 없어 라우트가 되지 않는다. 이름이 문자열·리터럴 계산된 키인 메서드도 등록되고, 실행해야 이름을 아는 메서드는
+ * 가림을 판정할 수 없어 그대로 둔다.
  *
- * @param project 프로젝트
- * @param expression 식
- * @param fallback 기본값
- * @returns 문자열 목록 또는 undefined(확정하지 못함)
- */
-function stringList(project: NodeProject, expression: ts.Expression, fallback: string): string[] | undefined {
-  const node = unwrap(expression);
-  if (ts.isArrayLiteralExpression(node)) {
-    const values = node.elements.map((element) => constantString(project, element as ts.Expression));
-    if (values.some((entry) => entry === undefined)) return undefined;
-    return values.length === 0 ? [fallback] : (values as string[]);
-  }
-  const value = constantString(project, node);
-  return value === undefined ? undefined : [value];
-}
-
-/**
- * 상수 문자열(리터럴, const 변수, 열거형 멤버)을 읽는다.
- *
- * @param project 프로젝트
- * @param expression 식
- * @param depth 추적 깊이
- * @returns 문자열 또는 undefined
- */
-function constantString(project: NodeProject, expression: ts.Expression, depth = 0): string | undefined {
-  const node = unwrap(expression);
-  if (ts.isStringLiteralLike(node)) return node.text;
-  if (depth > 8) return undefined;
-  if (ts.isPropertyAccessExpression(node)) {
-    const value = project.checker.getConstantValue(node);
-    if (typeof value === 'string') return value;
-  }
-  if (!ts.isIdentifier(node) && !ts.isPropertyAccessExpression(node)) return undefined;
-  const declaration = declarationOf(project.checker, ts.isIdentifier(node) ? node : node.name);
-  if (declaration !== undefined && ts.isVariableDeclaration(declaration) && declaration.initializer !== undefined) return constantString(project, declaration.initializer, depth + 1);
-  if (declaration !== undefined && ts.isPropertyAssignment(declaration)) return constantString(project, declaration.initializer, depth + 1);
-  return undefined;
-}
-
-/**
- * 버전 값(문자열, 배열, `VERSION_NEUTRAL`)을 읽는다.
- *
- * @param project 프로젝트
- * @param expression 식
- * @returns 버전 목록 또는 'unknown'
- */
-function versionList(project: NodeProject, expression: ts.Expression): readonly VersionValue[] | 'unknown' {
-  const node = unwrap(expression);
-  const single = (entry: ts.Expression): VersionValue | undefined => {
-    const inner = unwrap(entry);
-    const binding = ts.isIdentifier(inner) ? packageBindingOf(project.checker, inner) : undefined;
-    if (binding?.module === '@nestjs/common' && binding.name === 'VERSION_NEUTRAL') return NEUTRAL;
-    return constantString(project, inner);
-  };
-  const values = ts.isArrayLiteralExpression(node) ? node.elements.map((element) => single(element as ts.Expression)) : [single(node)];
-  return values.some((entry) => entry === undefined) ? 'unknown' : [...new Set(values as VersionValue[])];
-}
-
-/** 모듈 `controllers` 등록을 읽은 결과다. */
-interface ControllerRegistration {
-  /** 컨트롤러 클래스 → 등록한 모듈 클래스들(동적 모듈이면 그 식을 감싼 클래스, 없으면 undefined) */
-  readonly registered: Map<ts.ClassDeclaration, Set<ts.ClassDeclaration | undefined>>;
-  /** 정적으로 읽지 못한 `controllers` 목록 수 */
-  unresolvedLists: number;
-}
-
-/** `controllers` 목록에서 따라가는 상수 참조·펼침의 최대 깊이다(순환 참조 방지). */
-const MAX_CONTROLLER_LIST_DEPTH = 8;
-
-/**
- * 모듈 `controllers` 목록에 든 컨트롤러와 그 모듈을 모은다(`@Module({controllers})`와 동적 모듈 객체의 `controllers`).
- * 배열 리터럴, 상수 배열 참조, 펼침(`...shared`)을 따라간다. 읽지 못한 목록은 세어 limitation으로 알린다 — 그 목록으로만
- * 등록한 컨트롤러를 조용히 빠뜨리지 않기 위해서다.
- *
- * @param project 프로젝트
- * @param files 분석할 소스
- * @returns 등록 결과
- */
-function registeredControllers(project: NodeProject, files: readonly ts.SourceFile[]): ControllerRegistration {
-  const registration: ControllerRegistration = { registered: new Map(), unresolvedLists: 0 };
-  for (const sourceFile of files) {
-    const visit = (node: ts.Node): void => {
-      if (ts.isPropertyAssignment(node) && ts.isIdentifier(node.name) && node.name.text === 'controllers') {
-        const list = controllerClasses(project, node.initializer, 0);
-        if (!list.complete) registration.unresolvedLists += 1;
-        const owner = owningClass(node);
-        for (const declaration of list.classes) addRegistration(registration.registered, declaration, owner);
-      }
-      ts.forEachChild(node, visit);
-    };
-    visit(sourceFile);
-  }
-  return registration;
-}
-
-/**
- * 컨트롤러 등록 하나를 더한다.
- *
- * @param registered 등록 목록(갱신)
- * @param controller 컨트롤러 클래스
- * @param owner 등록한 모듈 클래스
- */
-function addRegistration(registered: ControllerRegistration['registered'], controller: ts.ClassDeclaration, owner: ts.ClassDeclaration | undefined): void {
-  const modules = registered.get(controller) ?? new Set();
-  modules.add(owner);
-  registered.set(controller, modules);
-}
-
-/** `controllers` 목록을 읽은 결과다. */
-interface ControllerList {
-  /** 읽어 낸 컨트롤러 클래스 */
-  readonly classes: ts.ClassDeclaration[];
-  /** 목록 전체를 읽었는지(false면 빠진 원소가 있다) */
-  readonly complete: boolean;
-}
-
-/**
- * `controllers` 식이 가리키는 클래스 목록을 읽는다. 읽지 못한 원소가 있어도 읽은 클래스는 돌려준다.
- *
- * @param project 프로젝트
- * @param expression 목록 식
- * @param depth 따라간 깊이
- * @returns 읽은 클래스와 완전성
- */
-function controllerClasses(project: NodeProject, expression: ts.Expression, depth: number): ControllerList {
-  const node = unwrap(expression);
-  if (depth > MAX_CONTROLLER_LIST_DEPTH) return { classes: [], complete: false };
-  if (ts.isIdentifier(node)) return constantArray(project, node, depth);
-  if (!ts.isArrayLiteralExpression(node)) return { classes: [], complete: false };
-  const classes: ts.ClassDeclaration[] = [];
-  let complete = true;
-  for (const element of node.elements) {
-    const resolved = ts.isSpreadElement(element) ? controllerClasses(project, element.expression, depth + 1) : controllerClass(project, element);
-    classes.push(...resolved.classes);
-    complete &&= resolved.complete;
-  }
-  return { classes, complete };
-}
-
-/**
- * 배열 원소 하나를 클래스로 읽는다. Nest는 원소를 펼치지 않으므로(`scanner.js` `reflectControllers`) 클래스 식별자만 받는다.
- *
- * @param project 프로젝트
- * @param element 원소 식
- * @returns 읽은 클래스와 완전성
- */
-function controllerClass(project: NodeProject, element: ts.Expression): ControllerList {
-  const node = unwrap(element);
-  const declaration = ts.isIdentifier(node) ? declarationOf(project.checker, node) : undefined;
-  return declaration !== undefined && ts.isClassDeclaration(declaration) ? { classes: [declaration], complete: true } : { classes: [], complete: false };
-}
-
-/**
- * 식별자가 `const` 배열 선언을 가리키면 그 원소를 클래스 목록으로 읽는다.
- *
- * @param project 프로젝트
- * @param identifier 식별자
- * @param depth 따라간 깊이
- * @returns 읽은 클래스와 완전성
- */
-function constantArray(project: NodeProject, identifier: ts.Identifier, depth: number): ControllerList {
-  const declaration = declarationOf(project.checker, identifier);
-  if (declaration === undefined || !ts.isVariableDeclaration(declaration) || declaration.initializer === undefined) return { classes: [], complete: false };
-  const isConst = ts.isVariableDeclarationList(declaration.parent) && (declaration.parent.flags & ts.NodeFlags.Const) !== 0;
-  return isConst ? controllerClasses(project, declaration.initializer, depth + 1) : { classes: [], complete: false };
-}
-
-/**
- * 노드를 감싼 클래스 선언이다.
- *
- * @param node 노드
- * @returns 클래스 또는 undefined
- */
-function owningClass(node: ts.Node): ts.ClassDeclaration | undefined {
-  for (let current = node.parent; current !== undefined; current = current.parent) {
-    if (ts.isClassDeclaration(current)) return current;
-  }
-  return undefined;
-}
-
-/**
- * `RouterModule.register([...])`의 모듈 경로를 모은다(`flattenRoutePaths`·`normalizePath`와 같은 규칙).
- *
- * @param project 프로젝트
- * @param files 분석할 소스
- * @returns 모듈 클래스 → 모듈 경로(확정하지 못했으면 undefined 값)
- */
-function routerModulePaths(project: NodeProject, files: readonly ts.SourceFile[]): Map<ts.ClassDeclaration | undefined, string | undefined> {
-  const paths = new Map<ts.ClassDeclaration | undefined, string | undefined>();
-  for (const sourceFile of files) {
-    const visit = (node: ts.Node): void => {
-      if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) && node.expression.name.text === 'register') {
-        const binding = packageBindingOf(project.checker, node.expression.expression);
-        const routes = node.arguments[0];
-        if (binding?.module === '@nestjs/core' && binding.name === 'RouterModule' && routes !== undefined) collectRoutes(project, routes, '', paths);
-      }
-      ts.forEachChild(node, visit);
-    };
-    visit(sourceFile);
-  }
-  return paths;
-}
-
-/**
- * RouterModule 라우트 배열 하나를 읽는다.
- *
- * @param project 프로젝트
- * @param routes 라우트 배열 식
- * @param parent 부모 경로
- * @param paths 결과(갱신)
- */
-function collectRoutes(project: NodeProject, routes: ts.Expression, parent: string, paths: Map<ts.ClassDeclaration | undefined, string | undefined>): void {
-  const node = unwrap(routes);
-  if (!ts.isArrayLiteralExpression(node)) return;
-  for (const element of node.elements) {
-    const entry = unwrap(element as ts.Expression);
-    if (ts.isIdentifier(entry)) {
-      const declaration = declarationOf(project.checker, entry);
-      if (declaration !== undefined && ts.isClassDeclaration(declaration) && parent !== '') paths.set(declaration, normalizeNestPath(parent));
-      continue;
-    }
-    if (!ts.isObjectLiteralExpression(entry)) continue;
-    const property = (name: string): ts.Expression | undefined => {
-      const item = entry.properties.find((candidate) => ts.isPropertyAssignment(candidate) && ts.isIdentifier(candidate.name) && candidate.name.text === name);
-      return item !== undefined && ts.isPropertyAssignment(item) ? item.initializer : undefined;
-    };
-    const pathExpression = property('path');
-    const path = pathExpression === undefined ? undefined : constantString(project, pathExpression);
-    const combined = path === undefined ? undefined : normalizeNestPath(normalizeNestPath(parent) + normalizeNestPath(path));
-    const moduleExpression = property('module');
-    const module = moduleExpression !== undefined && ts.isIdentifier(unwrap(moduleExpression)) ? declarationOf(project.checker, unwrap(moduleExpression)) : undefined;
-    if (module !== undefined && ts.isClassDeclaration(module) && path !== undefined) paths.set(module, combined);
-    else if (module !== undefined && ts.isClassDeclaration(module)) paths.set(module, undefined);
-    const children = property('children');
-    if (children !== undefined && combined !== undefined) collectRoutes(project, children, combined, paths);
-  }
-}
-
-/**
- * Nest `normalizePath`를 옮긴다.
- *
- * @param path 경로
- * @returns 정리한 경로
- */
-function normalizeNestPath(path: string): string {
-  return path === '' ? '/' : `/${path.replace(/\/+$/u, '')}`.replace(/\/+/gu, '/');
-}
-
-/**
- * 부트스트랩(`NestFactory.create`)과 전역 접두사·버전 설정을 읽는다.
- *
- * @param project 프로젝트
- * @param files 분석할 소스
- * @param adapters 감지한 어댑터 패키지
- * @returns 부트스트랩 설정
- */
-function readBootstrap(project: NodeProject, files: readonly ts.SourceFile[], adapters: readonly ('express' | 'fastify')[]): NestBootstrap {
-  const creates: ts.CallExpression[] = [];
-  const configs: ts.CallExpression[] = [];
-  for (const sourceFile of files) {
-    const visit = (node: ts.Node): void => {
-      if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)) {
-        const name = node.expression.name.text;
-        const binding = packageBindingOf(project.checker, node.expression.expression);
-        if (name === 'create' && binding?.module === '@nestjs/core' && binding.name === 'NestFactory') creates.push(node);
-        if (name === 'setGlobalPrefix' || name === 'enableVersioning') configs.push(node);
-      }
-      ts.forEachChild(node, visit);
-    };
-    visit(sourceFile);
-  }
-  const adapter = creates.some((call) => usesFastifyAdapter(project, call)) || (creates.length === 0 && adapters.length === 1 && adapters[0] === 'fastify') ? 'fastify' : 'express';
-  const relevant = configs.filter((call) => receiverIsApp(project, call, creates));
-  return {
-    ...globalPrefixOf(project, relevant.filter((call) => (call.expression as ts.PropertyAccessExpression).name.text === 'setGlobalPrefix')),
-    versioning: versioningOf(project, relevant.filter((call) => (call.expression as ts.PropertyAccessExpression).name.text === 'enableVersioning')),
-    adapter,
-    reordered: creates.some((call) => call.arguments.some((argument) => ts.isObjectLiteralExpression(unwrap(argument)) && (unwrap(argument) as ts.ObjectLiteralExpression).properties.some((property) => property.name !== undefined && ts.isIdentifier(property.name) && property.name.text === 'routeResolutionStrategy'))),
-    found: creates.length > 0,
-  };
-}
-
-/**
- * `NestFactory.create(Module, new FastifyAdapter())`인지 본다.
- *
- * @param project 프로젝트
- * @param call create 호출
- * @returns Fastify 어댑터면 true
- */
-function usesFastifyAdapter(project: NodeProject, call: ts.CallExpression): boolean {
-  return call.arguments.slice(1).some((argument) => {
-    const node = unwrap(argument);
-    return ts.isNewExpression(node) && packageBindingOf(project.checker, node.expression)?.module === '@nestjs/platform-fastify';
-  });
-}
-
-/**
- * 설정 호출의 수신자가 `NestFactory.create()` 결과를 담은 변수인지 본다.
- *
- * @param project 프로젝트
- * @param call 설정 호출
- * @param creates create 호출 목록
- * @returns 그렇다면 true
- */
-function receiverIsApp(project: NodeProject, call: ts.CallExpression, creates: readonly ts.CallExpression[]): boolean {
-  const receiver = unwrap((call.expression as ts.PropertyAccessExpression).expression);
-  if (!ts.isIdentifier(receiver)) return false;
-  const declaration = declarationOf(project.checker, receiver);
-  return declaration !== undefined && ts.isVariableDeclaration(declaration) && declaration.initializer !== undefined && creates.includes(unwrap(declaration.initializer) as ts.CallExpression);
-}
-
-/**
- * 전역 접두사와 제외 경로를 읽는다. 호출이 여럿이거나 값을 확정하지 못하면 모른다.
- *
- * @param project 프로젝트
- * @param calls setGlobalPrefix 호출
- * @returns 접두사·제외
- */
-function globalPrefixOf(project: NodeProject, calls: readonly ts.CallExpression[]): Pick<NestBootstrap, 'globalPrefix' | 'excluded'> {
-  if (calls.length === 0) return { globalPrefix: '', excluded: [] };
-  if (calls.length > 1) return { globalPrefix: undefined, excluded: undefined };
-  const [prefixArgument, options] = calls[0]!.arguments;
-  const prefix = prefixArgument === undefined ? undefined : constantString(project, prefixArgument);
-  if (options === undefined) return { globalPrefix: prefix, excluded: [] };
-  const optionObject = unwrap(options);
-  if (!ts.isObjectLiteralExpression(optionObject)) return { globalPrefix: prefix, excluded: undefined };
-  const exclude = optionObject.properties.find((property) => ts.isPropertyAssignment(property) && ts.isIdentifier(property.name) && property.name.text === 'exclude');
-  if (exclude === undefined || !ts.isPropertyAssignment(exclude) || !ts.isArrayLiteralExpression(unwrap(exclude.initializer))) return { globalPrefix: prefix, excluded: exclude === undefined ? [] : undefined };
-  const excluded = (unwrap(exclude.initializer) as ts.ArrayLiteralExpression).elements.map((element) => excludedRoute(project, element as ts.Expression));
-  return { globalPrefix: prefix, excluded: excluded.some((entry) => entry === undefined) ? undefined : (excluded as { path: string; method: string | undefined }[]) };
-}
-
-/**
- * 제외 경로 하나(파라미터 없는 리터럴 문자열 또는 `{path, method: RequestMethod.X}`)를 읽는다.
- *
- * @param project 프로젝트
- * @param expression 원소 식
- * @returns 제외 경로 또는 undefined(확정하지 못함)
- */
-function excludedRoute(project: NodeProject, expression: ts.Expression): { path: string; method: string | undefined } | undefined {
-  const node = unwrap(expression);
-  const literal = constantString(project, node);
-  if (literal !== undefined) return /[:*({]/u.test(literal) ? undefined : { path: normalizeNestPath(literal), method: undefined };
-  if (!ts.isObjectLiteralExpression(node)) return undefined;
-  const find = (name: string): ts.Expression | undefined => {
-    const property = node.properties.find((item) => ts.isPropertyAssignment(item) && ts.isIdentifier(item.name) && item.name.text === name);
-    return property !== undefined && ts.isPropertyAssignment(property) ? property.initializer : undefined;
-  };
-  const path = find('path') === undefined ? undefined : constantString(project, find('path')!);
-  const method = find('method');
-  const methodName = method !== undefined && ts.isPropertyAccessExpression(unwrap(method)) ? (unwrap(method) as ts.PropertyAccessExpression).name.text : undefined;
-  if (path === undefined || /[:*({]/u.test(path) || (method !== undefined && methodName === undefined)) return undefined;
-  return { path: normalizeNestPath(path), method: methodName === 'ALL' ? undefined : methodName };
-}
-
-/**
- * URI 버전 설정을 읽는다.
- *
- * @param project 프로젝트
- * @param calls enableVersioning 호출
- * @returns 버전 설정, 없음(undefined), 또는 'unknown'
- */
-function versioningOf(project: NodeProject, calls: readonly ts.CallExpression[]): NestBootstrap['versioning'] {
-  if (calls.length === 0) return undefined;
-  const options = calls.length === 1 ? calls[0]!.arguments[0] : undefined;
-  const object = options === undefined ? undefined : unwrap(options);
-  if (object === undefined || !ts.isObjectLiteralExpression(object) || calls.length > 1) return 'unknown';
-  const find = (name: string): ts.Expression | undefined => {
-    const property = object.properties.find((item) => ts.isPropertyAssignment(item) && ts.isIdentifier(item.name) && item.name.text === name);
-    return property !== undefined && ts.isPropertyAssignment(property) ? property.initializer : undefined;
-  };
-  const type = find('type');
-  const typeName = type !== undefined && ts.isPropertyAccessExpression(unwrap(type)) ? (unwrap(type) as ts.PropertyAccessExpression).name.text : undefined;
-  if (typeName === undefined) return 'unknown';
-  const prefixExpression = find('prefix');
-  const prefix = prefixExpression === undefined ? 'v' : unwrap(prefixExpression).kind === ts.SyntaxKind.FalseKeyword ? '' : constantString(project, prefixExpression);
-  const defaultExpression = find('defaultVersion');
-  const defaultVersion = defaultExpression === undefined ? undefined : versionList(project, defaultExpression);
-  if (prefix === undefined || defaultVersion === 'unknown') return 'unknown';
-  return { type: typeName === 'URI' ? 'uri' : 'other', prefix, defaultVersion };
-}
-
-/**
- * 클래스와 조상 클래스의 메서드를 등록 순서(자기 메서드 먼저, 같은 이름은 자식이 가린다)로 모은다.
- *
- * @param project 프로젝트
+ * @param scan 문맥
  * @param node 클래스
  * @returns 메서드 목록
  */
-function methodsInOrder(project: NodeProject, node: ts.ClassDeclaration): ts.MethodDeclaration[] {
+function methodsInOrder(scan: NestScan, node: ts.ClassDeclaration): ts.MethodDeclaration[] {
   const seen = new Set<string>();
   const methods: ts.MethodDeclaration[] = [];
   for (let current: ts.ClassDeclaration | undefined = node, depth = 0; current !== undefined && depth < 16; depth++) {
     for (const member of current.members) {
-      if (!ts.isMethodDeclaration(member) || member.name === undefined || !ts.isIdentifier(member.name) || seen.has(member.name.text)) continue;
-      seen.add(member.name.text);
+      if (!ts.isMethodDeclaration(member) || isStatic(member)) continue;
+      const name = propertyKey(member.name);
+      if (name !== undefined && seen.has(name)) continue;
+      if (name !== undefined) seen.add(name);
       methods.push(member);
     }
-    const heritage: ts.ExpressionWithTypeArguments | undefined = current.heritageClauses?.find((clause) => clause.token === ts.SyntaxKind.ExtendsKeyword)?.types[0];
-    const base: ts.Declaration | undefined = heritage === undefined ? undefined : declarationOf(project.checker, heritage.expression);
-    current = base !== undefined && ts.isClassDeclaration(base) && project.pathOf(base.getSourceFile()) !== undefined ? base : undefined;
+    current = baseClassOf(scan, current);
   }
   return methods;
 }
@@ -578,31 +358,36 @@ function methodsInOrder(project: NodeProject, node: ts.ClassDeclaration): ts.Met
 /**
  * 컨트롤러 하나의 라우트를 만든다.
  *
- * @param project 프로젝트
+ * @param scan 문맥
  * @param controller 컨트롤러
  * @param modulePath RouterModule 모듈 경로(없으면 `''`, 확정하지 못했으면 null)
  * @param bootstrap 부트스트랩 설정
  * @param nest 감지 결과
+ * @param conditional 조건부로만 등록되는지
+ * @param gaps 추출하며 센 공백(갱신)
  * @returns 라우트 목록
  */
-function controllerRoutes(project: NodeProject, controller: ControllerInfo, modulePath: string | null, bootstrap: NestBootstrap, nest: NonNullable<DetectedFrameworks['nest']>): FlatRoute[] {
+function controllerRoutes(scan: NestScan, controller: ControllerInfo, modulePath: string | null, bootstrap: NestBootstrap, nest: NonNullable<DetectedFrameworks['nest']>, conditional: boolean, gaps: NestGaps): FlatRoute[] {
   const routes: FlatRoute[] = [];
-  const counter = { group: bootstrap.adapter === 'express' ? groupName('nest', project, controller.node.name ?? controller.node) : undefined, next: 0 };
+  const counter = { group: bootstrap.adapter === 'express' ? groupName('nest', scan.project, controller.node.name ?? controller.node) : undefined, next: 0 };
   for (const controllerPath of controller.paths ?? ['{dynamic}']) {
-    for (const method of methodsInOrder(project, controller.node)) {
-      const mapping = decoratorsOf(method).map((entry) => nestDecorator(project, entry, Object.keys(MAPPING_DECORATORS))).find((entry) => entry !== undefined);
-      if (mapping === undefined) continue;
-      const decorator = decoratorsOf(method).find((entry) => nestDecorator(project, entry, [mapping.name]) !== undefined)!;
+    for (const method of methodsInOrder(scan, controller.node)) {
+      const mapping = decoratorsOf(method).map((entry) => nestDecorator(scan, entry, Object.keys(MAPPING_DECORATORS))).find((entry) => entry !== undefined);
+      if (mapping === undefined) {
+        if (hasProjectDecorator(scan, method)) gaps.unreadMethods.add(method);
+        continue;
+      }
+      const decorator = decoratorsOf(method).find((entry) => nestDecorator(scan, entry, [mapping.name]) !== undefined)!;
       const pathArgument = mapping.call?.arguments[0];
-      const methodPaths = pathArgument === undefined ? ['/'] : stringList(project, pathArgument, '/');
-      const handler = handlerOf(project, method);
-      const methodVersion = methodVersionOf(project, method);
+      const methodPaths = pathArgument === undefined ? ['/'] : ts.isSpreadElement(pathArgument) ? undefined : stringList(scan, pathArgument, '/');
+      const handler = handlerOf(scan, method);
+      const methodVersion = methodVersionOf(scan, method);
       const verb = MAPPING_DECORATORS[mapping.name]!;
       const index = counter.next;
       counter.next += 1;
       for (const methodPath of methodPaths ?? ['{dynamic}']) {
         for (const path of fullPaths(bootstrap, modulePath, controllerPath, methodPath, methodVersion ?? controller.version, verb)) {
-          routes.push(nestRoute(bootstrap, nest, path, verb, handler, pathArgument ?? decorator, counter.group === undefined ? undefined : { group: counter.group, index }, controller, controller.paths === undefined || methodPaths === undefined));
+          routes.push(nestRoute(bootstrap, nest, path, verb, handler, pathArgument ?? decorator, counter.group === undefined ? undefined : { group: counter.group, index }, controller, controller.paths === undefined || methodPaths === undefined, conditional));
         }
       }
     }
@@ -611,30 +396,47 @@ function controllerRoutes(project: NodeProject, controller: ControllerInfo, modu
 }
 
 /**
+ * 메서드에 프로젝트가 정의한(패키지에서 가져오지 않은) 데코레이터가 있는지 본다. 그런 데코레이터는 `applyDecorators(Get(…))`처럼
+ * 요청 매핑을 감쌀 수 있다.
+ *
+ * @param scan 문맥
+ * @param method 메서드
+ * @returns 있으면 true
+ */
+function hasProjectDecorator(scan: NestScan, method: ts.MethodDeclaration): boolean {
+  return decoratorsOf(method).some((decorator) => {
+    let callee = unwrap(ts.isCallExpression(decorator.expression) ? decorator.expression.expression : decorator.expression);
+    while (ts.isPropertyAccessExpression(callee)) callee = unwrap(callee.expression);
+    return packageBindingOf(scan.checker, callee) === undefined;
+  });
+}
+
+/**
  * 메서드의 핸들러 정보다. `@Next()` 매개변수가 있으면 다음 핸들러로 넘길 수 있다.
  *
- * @param project 프로젝트
+ * @param scan 문맥
  * @param method 메서드
  * @returns 핸들러 정보
  */
-function handlerOf(project: NodeProject, method: ts.MethodDeclaration): HandlerInfo {
-  const path = project.pathOf(method.getSourceFile())!;
+function handlerOf(scan: NestScan, method: ts.MethodDeclaration): HandlerInfo {
+  const path = scan.project.pathOf(method.getSourceFile())!;
   const usr = method.body === undefined ? undefined : scopeIdOf(method.body, path);
-  const next = method.parameters.some((parameter) => decoratorsOf(parameter).some((decorator) => nestDecorator(project, decorator, ['Next']) !== undefined));
+  const next = method.parameters.some((parameter) => decoratorsOf(parameter).some((decorator) => nestDecorator(scan, decorator, ['Next']) !== undefined));
   return { usr, qualifiedName: usr ?? scopeIdOf(method, path), inline: false, mayCallNext: next };
 }
 
 /**
  * 메서드의 `@Version()` 값이다.
  *
- * @param project 프로젝트
+ * @param scan 문맥
  * @param method 메서드
  * @returns 버전 목록, 없음(undefined), 또는 'unknown'
  */
-function methodVersionOf(project: NodeProject, method: ts.MethodDeclaration): readonly VersionValue[] | undefined | 'unknown' {
-  const decorator = decoratorsOf(method).map((entry) => nestDecorator(project, entry, ['Version'])).find((entry) => entry !== undefined);
+function methodVersionOf(scan: NestScan, method: ts.MethodDeclaration): readonly VersionValue[] | undefined | 'unknown' {
+  const decorator = decoratorsOf(method).map((entry) => nestDecorator(scan, entry, ['Version'])).find((entry) => entry !== undefined);
   const argument = decorator?.call?.arguments[0];
-  return argument === undefined ? undefined : versionList(project, argument);
+  if (argument === undefined) return undefined;
+  return ts.isSpreadElement(argument) ? 'unknown' : versionList(scan, argument);
 }
 
 /** 조립한 경로 하나다. */
@@ -762,6 +564,7 @@ export function convertLegacyRoute(route: string): string {
  * @param order 순서
  * @param controller 컨트롤러
  * @param dynamicSource 컨트롤러·메서드 경로를 확정하지 못했는지
+ * @param conditional 조건부로만 등록되는지
  * @returns 라우트
  */
 function nestRoute(
@@ -774,11 +577,14 @@ function nestRoute(
   order: { group: string; index: number } | undefined,
   controller: ControllerInfo,
   dynamicSource: boolean,
+  conditional: boolean,
 ): FlatRoute {
-  const compiled: CompiledPath = dynamicSource ? { kind: 'dynamic', reason: 'non-literal', prefixes: undefined } : compileNestPath(bootstrap.adapter, nest.expressMajor, path.text);
+  // 어댑터를 모르면 경로 문법도 끝 슬래시·대소문자 규칙도 모르므로 경로를 dynamic으로 낸다.
+  const adapter = bootstrap.adapter;
+  const compiled: CompiledPath = dynamicSource || adapter === 'unknown' ? { kind: 'dynamic', reason: 'non-literal', prefixes: undefined } : compileNestPath(adapter, nest.expressMajor, path.text);
   const narrowed = controller.hasHost || path.versionFiltered;
-  const orderable = order !== undefined && !handler.mayCallNext && !narrowed && !bootstrap.reordered;
-  const express = bootstrap.adapter === 'express';
+  const orderable = order !== undefined && !handler.mayCallNext && !narrowed && !bootstrap.reordered && !conditional;
+  const express = adapter === 'express';
   return {
     handler,
     unsupportedMethods: CONTRACT_METHODS.has(verb) ? [] : [verb],
@@ -788,10 +594,10 @@ function nestRoute(
     anchor: path.anchor,
     locationNode,
     order: orderable ? order : undefined,
-    trailingSlash: express ? 'optional' : 'strict',
+    trailingSlash: express ? 'optional' : adapter === 'fastify' ? 'strict' : undefined,
     caseInsensitive: express,
     narrowed,
-    conditional: false,
+    conditional,
   };
 }
 

@@ -27,6 +27,19 @@
 
 ### Fixed
 
+- `routes --role server`의 NestJS 추출이 읽지 못한 값을 "없음"으로 확정하던 문제를 고쳤다.
+  - `setGlobalPrefix()`·`enableVersioning()`을 `NestFactory.create()` 호출(앱)마다 따로 읽고, 도우미 함수의 매개변수
+    (`configure(app)`), `let app; app = …`, 별칭, 앱을 돌려주는 함수, 이어 부른 호출을 따라간다. 어느 앱의 것인지 정하지 못했거나
+    조건 아래·둘 이상인 설정 호출은 접두사를 모르는 값(`pathAnchor: "base"`, `unresolved-route-prefix:`)으로 낸다. 예전에는
+    설정을 버리고 접두사 없는 root 경로를 내거나, 한 앱의 접두사를 다른 앱의 라우트에 붙였다.
+  - `@Controller()`·`@Module()`·`setGlobalPrefix()`·`enableVersioning()`·`RouterModule.register()` 인자의 축약 속성·문자열
+    키·전개·변수에 담은 옵션을 실제 값으로 읽고, 풀지 못하면 dynamic·`narrowed`·base로 낸다.
+  - 모듈 메타데이터(`@Module()`, 동적 모듈, `Test.createTestingModule()`)의 `controllers`만 등록으로 읽고, 앱의 루트 모듈에서
+    `imports`로 닿는 모듈만 싣는다. 무관한 `{ controllers: [...] }` 객체와 어디서도 import하지 않는 모듈은 사실을 만들지 않고,
+    조건부로만 import하는 모듈은 조건부 `route-coverage:`로 낸다.
+  - 정적 메서드를 라우트로 내지 않고, 이름이 문자열·계산된 키인 메서드와 조상 클래스의 `@Controller()`를 물려받은
+    컨트롤러를 낸다. `applyDecorators()`로 감싼 컨트롤러·매핑 데코레이터는 `route-coverage:`로 센다.
+  - 변수에 담은 `new FastifyAdapter()`와 `create<NestFastifyApplication>()`를 Fastify 앱으로 읽는다.
 - `routes --role server`가 Fastify에서 `const wrapped = fp(routes); fp(routes, { encapsulate: true })`나
   `plugin[Symbol.for('skip-override')] = false`처럼 감싼 뒤 같은 함수에 다시 쓰는 코드를 접두사 없는 정적 경로로 확정하던
   문제를 고쳤다. 감싼 자리만 보지 않고 그 함수의 모든 쓰기를 함께 보아, 마지막 쓰기를 정하지 못하면 접두사를 모르는 dynamic으로 낸다.

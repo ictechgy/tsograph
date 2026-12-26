@@ -1,0 +1,249 @@
+/**
+ * NestJS 추출이 "읽지 못함"을 "없음"·기본값으로 확정하지 않는지 검사한다(감사에서 재현한 모양을 합성 프로젝트로 줄인 것).
+ *
+ * 허용하는 결과는 실제 Nest가 등록하는 경로와 같은 정적 사실, 또는 dynamic·`pathAnchor: "base"`·조건부와 그 limitation뿐이다.
+ * 주석의 "실제"는 감사 보고서가 NestJS 11에서 실행해 확인한 경로다.
+ */
+
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+
+import { factLines, limitationsWith, type NodeDocumentView, packageJson, scanNodeProject } from './testing.test.ts';
+
+/** `NestFactory.create(AppModule)`만 하는 부트스트랩이다. */
+const PLAIN_MAIN = "import { NestFactory } from '@nestjs/core';\nimport { AppModule } from './app.module.js';\nexport async function bootstrap() {\n  const app = await NestFactory.create(AppModule);\n  await app.listen(3000);\n}\n";
+
+/**
+ * Nest 프로젝트 하나를 스캔한다(Express 어댑터, Nest 11).
+ *
+ * @param files 소스 파일
+ * @param dependencies 추가 의존성
+ * @returns 문서
+ */
+function scanNest(files: Record<string, string>, dependencies: Record<string, string> = {}): Promise<NodeDocumentView> {
+  return scanNodeProject({ 'package.json': packageJson({ '@nestjs/core': '11.1.0', '@nestjs/common': '11.1.0', ...dependencies }), ...files });
+}
+
+/**
+ * 컨트롤러 하나(`@Controller('u')`의 `GET me`)와 그것만 등록한 `AppModule`이다.
+ *
+ * @returns 소스 파일
+ */
+function singleController(): Record<string, string> {
+  return {
+    'src/u.controller.ts': "import { Controller, Get } from '@nestjs/common';\n@Controller('u')\nexport class UController {\n  @Get('me')\n  me() { return 'm'; }\n}\n",
+    'src/app.module.ts': "import { Module } from '@nestjs/common';\nimport { UController } from './u.controller.js';\n@Module({ controllers: [UController] })\nexport class AppModule {}\n",
+  };
+}
+
+/**
+ * `AppModule`을 만든 뒤 주어진 줄로 앱을 설정하는 `main.ts`다.
+ *
+ * @param lines `bootstrap()` 본문
+ * @param prelude 함수 밖에 둘 줄
+ * @returns 소스
+ */
+function mainWith(lines: readonly string[], prelude: readonly string[] = []): string {
+  return ["import { NestFactory } from '@nestjs/core';", "import { type INestApplication, VersioningType, RequestMethod } from '@nestjs/common';", "import { AppModule } from './app.module.js';", ...prelude, 'export async function bootstrap() {', ...lines.map((line) => `  ${line}`), '}', ''].join('\n');
+}
+
+test('Nest 앱 설정은 도우미 함수·나눠 쓴 대입·별칭·이어 부른 호출을 따라가 접두사와 버전을 붙인다', async () => {
+  const cases: [string, string][] = [
+    // 실제 `/api/v1/u/me`. 예전에는 도우미 안의 설정을 버리고 `/u/me`를 root로 냈다.
+    [mainWith(['const app = await NestFactory.create(AppModule);', 'configure(app);', 'await app.listen(3000);'], ["function configure(app: INestApplication) { app.setGlobalPrefix('api'); app.enableVersioning({ type: VersioningType.URI, defaultVersion: '1' }); }"]), 'GET root /api/v1/u/me optional #0 ci'],
+    // 실제 `/api/u/me`(버전 없는 컨트롤러는 `enableVersioning()` 기본 URI 버전에서도 버전 조각이 없다).
+    [mainWith(['let app: INestApplication;', 'app = await NestFactory.create(AppModule);', "app.setGlobalPrefix('api');", 'app.enableVersioning();']), 'GET root /api/u/me optional #0 ci'],
+    [mainWith(['const app = await NestFactory.create(AppModule);', 'const alias = app;', "alias.setGlobalPrefix('v1');"]), 'GET root /v1/u/me optional #0 ci'],
+    [mainWith(["(await NestFactory.create(AppModule)).setGlobalPrefix('api').enableVersioning({ type: VersioningType.URI, defaultVersion: '2' });"]), 'GET root /api/v2/u/me optional #0 ci'],
+    [mainWith(['const app = await make();', "app.setGlobalPrefix('made');"], ['async function make() { return await NestFactory.create(AppModule); }']), 'GET root /made/u/me optional #0 ci'],
+    [mainWith(["await NestFactory.create(AppModule).then((app) => { app.setGlobalPrefix('then'); return app.listen(3000); });"]), 'GET root /then/u/me optional #0 ci'],
+  ];
+  for (const [main, expected] of cases) {
+    const document = await scanNest({ ...singleController(), 'src/main.ts': main });
+    assert.deepEqual(factLines(document), [expected], main);
+    assert.equal(limitationsWith(document, 'unresolved-route-prefix:').length, 0, main);
+  }
+});
+
+test('조건부·귀속하지 못한·거듭 부른 Nest 설정 호출은 접두사를 확정하지 않고 base로 낸다', async () => {
+  const mains = [
+    // 환경에 따라 `/api/u/me` 또는 `/u/me`다.
+    mainWith(['const app = await NestFactory.create(AppModule);', "if (process.env.P) app.setGlobalPrefix('api');"]),
+    mainWith(['const app = await NestFactory.create(AppModule);', "if (process.env.SKIP) return;", "app.setGlobalPrefix('api');"]),
+    mainWith(['const app = await NestFactory.create(AppModule);', "if (process.env.P) configure(app);"], ["function configure(app: INestApplication) { app.setGlobalPrefix('api'); }"]),
+    // 수신자가 어느 앱인지 풀지 못한 설정 호출이 있으면 "설정 없음"으로 읽지 않는다.
+    mainWith(['const holder = { app: await NestFactory.create(AppModule) };', "holder.app.setGlobalPrefix('api');"]),
+    mainWith(['const app = await NestFactory.create(AppModule);', "app.setGlobalPrefix('a');", "app.setGlobalPrefix('b');"]),
+    mainWith(['const app = await NestFactory.create(AppModule);', 'app.setGlobalPrefix(process.env.PREFIX as string);']),
+    mainWith(['const app = await NestFactory.create(AppModule);', 'app.enableVersioning({ ...versioning });'], ["const versioning = { type: VersioningType.URI, defaultVersion: '1' };", 'versioning.defaultVersion = process.env.V as string;']),
+  ];
+  for (const main of mains) {
+    const document = await scanNest({ ...singleController(), 'src/main.ts': main });
+    assert.deepEqual(factLines(document), ['GET base /u/me optional #0 ci'], main);
+    assert.ok(limitationsWith(document, 'unresolved-route-prefix:').length >= 1, main);
+  }
+  const unattributed = await scanNest({ ...singleController(), 'src/main.ts': mains[3]! });
+  assert.equal(limitationsWith(unattributed, 'unresolved-route-prefix: 1 NestJS setGlobalPrefix()/enableVersioning() call(s) could not be tied').length, 1);
+});
+
+test('Nest 앱이 여럿이면 설정을 앱마다 따로 적용하고, 같은 모듈에 닿는 앱들의 설정이 다르면 base로 낸다', async () => {
+  const controllers = {
+    'src/a.controller.ts': "import { Controller, Get } from '@nestjs/common';\n@Controller('alpha')\nexport class AlphaController {\n  @Get()\n  a() { return 'a'; }\n}\n",
+    'src/b.controller.ts': "import { Controller, Get } from '@nestjs/common';\n@Controller('beta')\nexport class BetaController {\n  @Get()\n  b() { return 'b'; }\n}\n",
+    'src/modules.ts': "import { Module } from '@nestjs/common';\nimport { AlphaController } from './a.controller.js';\nimport { BetaController } from './b.controller.js';\n@Module({ controllers: [AlphaController] })\nexport class First {}\n@Module({ controllers: [BetaController] })\nexport class Second {}\n",
+  };
+  const main = (second: string): string => ["import { NestFactory } from '@nestjs/core';", "import { First, Second } from './modules.js';", 'export async function bootstrap() {', '  const first = await NestFactory.create(First);', "  first.setGlobalPrefix('v1');", `  const second = await NestFactory.create(${second});`, '  await Promise.all([first.listen(3000), second.listen(3001)]);', '}', ''].join('\n');
+  // 실제 `/v1/alpha`와 `/beta`. 예전에는 첫 앱의 접두사를 둘째 앱에도 붙여 `/v1/beta`를 냈다.
+  assert.deepEqual(factLines(await scanNest({ ...controllers, 'src/main.ts': main('Second') })), ['GET root /beta optional #0 ci', 'GET root /v1/alpha optional #0 ci']);
+  // 같은 모듈을 설정이 다른 두 앱이 싣는다(`/v1/alpha`와 `/alpha`): 어느 접두사인지 하나로 정할 수 없다.
+  const shared = await scanNest({ ...controllers, 'src/main.ts': main('First') });
+  assert.deepEqual(factLines(shared), ['GET base /alpha optional #0 ci']);
+  // 한 변수가 두 앱을 차례로 담으면 그 변수에 대한 설정이 어느 앱의 것인지 가리지 못한다.
+  const reused = await scanNest({ ...controllers, 'src/main.ts': ["import { NestFactory } from '@nestjs/core';", "import { First, Second } from './modules.js';", 'export async function bootstrap() {', '  let app = await NestFactory.create(First);', "  app.setGlobalPrefix('v1');", '  app = await NestFactory.create(Second);', '}', ''].join('\n') });
+  assert.deepEqual(factLines(reused), ['GET base /alpha optional #0 ci', 'GET base /beta optional #0 ci']);
+});
+
+test('Nest HTTP 어댑터는 변수에 담은 FastifyAdapter와 타입 인자로도 정하고, 정하지 못하면 경로를 dynamic으로 낸다', async () => {
+  const fastify = { '@nestjs/platform-fastify': '11.1.0' };
+  const main = (create: readonly string[]): string => ["import { NestFactory } from '@nestjs/core';", "import { FastifyAdapter, type NestFastifyApplication } from '@nestjs/platform-fastify';", "import { AppModule } from './app.module.js';", 'export async function bootstrap(given: unknown) {', ...create.map((line) => `  ${line}`), '  await app.listen(3000);', '}', ''].join('\n');
+  // 예전에는 인라인 `new FastifyAdapter()`만 알아봐, 변수에 담으면 Express 규칙(끝 슬래시 선택·대소문자 무시·등록 순서)으로 냈다.
+  for (const create of [['const adapter = new FastifyAdapter();', 'const app = await NestFactory.create(AppModule, adapter);'], ['const app = await NestFactory.create<NestFastifyApplication>(AppModule, given as never);']]) {
+    const document = await scanNest({ ...singleController(), 'src/main.ts': main(create) }, fastify);
+    assert.deepEqual(factLines(document), ['GET root /u/me strict'], create.join(' '));
+    assert.equal(document.dispatch, 'specificity');
+  }
+  const unknown = await scanNest({ ...singleController(), 'src/main.ts': main(['const app = await NestFactory.create(AppModule, given as never);']) }, fastify);
+  assert.deepEqual(factLines(unknown), ['GET root /u/me - dynamic']);
+  // Fastify 어댑터 패키지가 없으면 읽지 못한 둘째 인자는 옵션이다.
+  const options = await scanNest({ ...singleController(), 'src/main.ts': main(['const app = await NestFactory.create(AppModule, given as never);']).replace("import { FastifyAdapter, type NestFastifyApplication } from '@nestjs/platform-fastify';\n", '') });
+  assert.deepEqual(factLines(options), ['GET root /u/me optional ci']);
+});
+
+test('@Controller 옵션의 축약·문자열 키·전개를 실제 값으로 읽고, 읽지 못하면 dynamic·narrowed·base로 낸다', async () => {
+  const project = (controller: readonly string[], main = PLAIN_MAIN): Record<string, string> => ({
+    'src/c.controller.ts': ["import { Controller, Get } from '@nestjs/common';", ...controller, 'export class CController {', "  @Get('x')", "  x() { return 'x'; }", '}', ''].join('\n'),
+    'src/app.module.ts': "import { Module } from '@nestjs/common';\nimport { CController } from './c.controller.js';\n@Module({ controllers: [CController] })\nexport class AppModule {}\n",
+    'src/main.ts': main,
+  });
+  const versioned = mainWith(['const app = await NestFactory.create(AppModule);', 'app.enableVersioning({ type: VersioningType.URI });']);
+  const cases: [readonly string[], string, string][] = [
+    // 실제 `/orders/x`. 예전에는 축약 속성을 "path 없음"으로 읽어 `/x`를 냈다.
+    [["const path = 'orders';", '@Controller({ path })'], PLAIN_MAIN, 'GET root /orders/x optional #0 ci'],
+    [["@Controller({ 'path': 'quoted' })"], PLAIN_MAIN, 'GET root /quoted/x optional #0 ci'],
+    // 실제 `/spread/x`이고 host 조건이 붙는다.
+    [["const base = { path: 'spread', host: 'admin.example.test' };", '@Controller({ ...base })'], PLAIN_MAIN, 'GET root /spread/x optional ci narrowed'],
+    [['@Controller({ path: \'users\', "host": \'admin.example.test\' })'], PLAIN_MAIN, 'GET root /users/x optional ci narrowed'],
+    // 실제 `/v2/users/x`.
+    [["const path = 'users';", "const version = '2';", '@Controller({ path, version })'], versioned, 'GET root /v2/users/x optional #0 ci'],
+    [["const options = { path: 'held' };", '@Controller(options)'], PLAIN_MAIN, 'GET root /held/x optional #0 ci'],
+    // 전개한 객체를 읽지 못하면 path·host·version 모두 모른다.
+    [['declare const base: { path: string };', '@Controller({ ...base })'], PLAIN_MAIN, 'GET base /{dynamic}/x - dynamic ci narrowed'],
+    [["let path = 'a';", "if (process.env.P) path = 'b';", '@Controller({ path })'], PLAIN_MAIN, 'GET root /{dynamic}/x - dynamic #0 ci'],
+    [["const options = { path: 'held' };", "options.path = 'changed';", '@Controller(options)'], PLAIN_MAIN, 'GET root /{dynamic}/x - dynamic #0 ci'],
+  ];
+  for (const [controller, main, expected] of cases) {
+    assert.deepEqual(factLines(await scanNest(project(controller, main))), [expected], controller.join(' '));
+  }
+});
+
+test('전역 접두사 exclude와 RouterModule 경로를 변수·축약으로 써도 읽고, 읽지 못하면 base로 낸다', async () => {
+  const health = {
+    'src/h.controller.ts': "import { Controller, Get } from '@nestjs/common';\n@Controller('health')\nexport class HController {\n  @Get()\n  check() { return 'ok'; }\n}\n",
+    'src/app.module.ts': "import { Module } from '@nestjs/common';\nimport { HController } from './h.controller.js';\n@Module({ controllers: [HController] })\nexport class AppModule {}\n",
+  };
+  // 실제 `/health`. 예전에는 축약한 `exclude`를 빈 목록으로 읽어 `/api/health`를 냈다.
+  const excluded = await scanNest({ ...health, 'src/main.ts': mainWith(['const app = await NestFactory.create(AppModule);', "app.setGlobalPrefix('api', { exclude });"], ["const exclude = ['health'];"]) });
+  assert.deepEqual(factLines(excluded), ['GET root /health optional #0 ci']);
+  const mutated = await scanNest({ ...health, 'src/main.ts': mainWith(['const app = await NestFactory.create(AppModule);', "app.setGlobalPrefix('api', { exclude });"], ["const exclude = ['health'];", "exclude.push('other');"]) });
+  assert.deepEqual(factLines(mutated), ['GET base /health optional #0 ci']);
+
+  const feature = (register: string, prelude = ''): Record<string, string> => ({
+    'src/a.controller.ts': "import { Controller, Get } from '@nestjs/common';\n@Controller({ 'path': 'users' })\nexport class ControllerA {\n  @Get('name')\n  echo() { return 'A'; }\n}\n",
+    'src/app.module.ts': ["import { Module } from '@nestjs/common';", "import { RouterModule } from '@nestjs/core';", "import { ControllerA } from './a.controller.js';", '@Module({ controllers: [ControllerA] })', 'export class Feature {}', prelude, `@Module({ imports: [Feature, RouterModule.register(${register})] })`, 'export class AppModule {}', ''].join('\n'),
+    'src/main.ts': PLAIN_MAIN,
+  });
+  // 실제 `/api/users/name`. 예전에는 변수에 담은 routes와 문자열 키 path를 읽지 못해 `/name`을 root로 냈다.
+  assert.deepEqual(factLines(await scanNest(feature('routes', "const routes = [{ path: 'api', module: Feature }];"))), ['GET root /api/users/name optional #0 ci']);
+  assert.deepEqual(factLines(await scanNest(feature("[{ 'path': 'api', 'module': Feature }]"))), ['GET root /api/users/name optional #0 ci']);
+  // 읽지 못한 routes는 어느 모듈이 경로를 받는지 모른다.
+  assert.deepEqual(factLines(await scanNest(feature('buildRoutes()', 'declare function buildRoutes(): never[];'))), ['GET base /users/name optional #0 ci']);
+  assert.deepEqual(factLines(await scanNest(feature('routes', "const routes = [{ path: 'api', module: Feature }];\nroutes.length = 0;"))), ['GET base /users/name optional #0 ci']);
+});
+
+test('모듈 메타데이터의 controllers만 등록으로 읽고, 무관한 객체와 바뀐 배열은 등록으로 확정하지 않는다', async () => {
+  const controllers = "import { Controller, Get } from '@nestjs/common';\n@Controller('debug')\nexport class Ghost {\n  @Get()\n  g() { return 'g'; }\n}\n@Controller('live')\nexport class Live {\n  @Get()\n  l() { return 'l'; }\n}\n";
+  const project = (module: readonly string[]): Record<string, string> => ({
+    'src/c.controller.ts': controllers,
+    'src/app.module.ts': ["import { Module } from '@nestjs/common';", "import { Ghost, Live } from './c.controller.js';", ...module, 'export class AppModule {}', ''].join('\n'),
+    'src/main.ts': PLAIN_MAIN,
+  });
+  // 실제 `/live`만. 예전에는 무관한 `{ controllers: [Ghost] }`로 `/debug`를 내고, 축약한 `controllers`의 `/live`를 빠뜨렸다.
+  const unrelated = await scanNest(project(['export const meta = { controllers: [Ghost] };', 'const controllers = [Live];', '@Module({ controllers })']));
+  assert.deepEqual(factLines(unrelated), ['GET root /live optional #0 ci']);
+  assert.equal(limitationsWith(unrelated, 'route-coverage:').length, 0);
+  // 실제 `/live`(원소를 바꿨다). 초기값의 `/debug`를 확정하지 않고 읽지 못한 목록으로 알린다.
+  const mutated = await scanNest(project(['const list = [Ghost];', 'list[0] = Live;', '@Module({ controllers: list })']));
+  assert.deepEqual(factLines(mutated), []);
+  assert.equal(limitationsWith(mutated, 'route-coverage: 1 NestJS module controllers list(s) could not be fully read statically').length, 1);
+  const quoted = await scanNest(project(["@Module({ 'controllers': [Live] })"]));
+  assert.deepEqual(factLines(quoted), ['GET root /live optional #0 ci']);
+  const spread = await scanNest(project(['declare const extra: object;', '@Module({ controllers: [Live], ...extra })']));
+  assert.deepEqual(factLines(spread), []);
+  assert.equal(limitationsWith(spread, 'route-coverage: 1 NestJS module controllers list(s) could not be fully read statically').length, 1);
+});
+
+test('루트 모듈에서 닿지 않는 모듈의 컨트롤러는 내지 않고, 조건부·읽지 못한 imports로만 닿으면 조건부로 낸다', async () => {
+  const sources = (imports: string, prelude = ''): Record<string, string> => ({
+    'src/c.controller.ts': "import { Controller, Get } from '@nestjs/common';\n@Controller('dead')\nexport class DeadController {\n  @Get('x')\n  x() { return 'x'; }\n}\n@Controller('admin')\nexport class AdminController {\n  @Get()\n  a() { return 'a'; }\n}\n@Controller('core')\nexport class CoreController {\n  @Get()\n  c() { return 'c'; }\n}\n",
+    'src/app.module.ts': ["import { Module, forwardRef, type DynamicModule } from '@nestjs/common';", "import { AdminController, CoreController, DeadController } from './c.controller.js';", '@Module({ controllers: [DeadController] })', 'export class NeverImportedModule {}', '@Module({ controllers: [AdminController] })', 'export class AdminModule {}', '@Module({})', 'export class DynamicFeature {', '  static register(): DynamicModule { return { module: DynamicFeature, controllers: [CoreController] }; }', '}', prelude, `@Module({ imports: ${imports} })`, 'export class AppModule {}', ''].join('\n'),
+    'src/main.ts': PLAIN_MAIN,
+  });
+  // 어느 모듈도 import하지 않은 모듈은 Nest가 싣지 않는다. 예전에는 `/dead/x`를 냈다.
+  const reached = await scanNest(sources('[forwardRef(() => AdminModule), DynamicFeature.register()]'));
+  assert.deepEqual(factLines(reached), ['GET root /admin optional #0 ci', 'GET root /core optional #0 ci']);
+  assert.equal(limitationsWith(reached, 'route-coverage:').length, 0);
+  // 조건부로만 import하는 모듈의 라우트는 사실이 아니라 스코프 있는 route-coverage다.
+  const conditional = await scanNest(sources("[DynamicFeature.register(), ...(process.env.ENABLE_ADMIN ? [AdminModule] : [])]"));
+  assert.deepEqual(factLines(conditional), ['GET root /core optional #0 ci']);
+  assert.deepEqual(limitationsWith(conditional, 'route-coverage: 1 route registration(s) run only under a condition').map((entry) => entry.scope), [{ templates: ['/admin'], methods: ['GET'] }]);
+  // imports를 읽지 못하면 닿지 않는 모듈도 실릴 수 있다: 사실로 확정하지도, 조용히 빼지도 않는다.
+  const unread = await scanNest(sources('pick()', 'declare function pick(): never[];'));
+  assert.deepEqual(factLines(unread), []);
+  assert.equal(limitationsWith(unread, 'route-coverage: 1 NestJS module imports list(s) or root module(s) could not be fully read statically').length, 1);
+  // `DynamicFeature.register()`를 부르는 자리가 보이지 않아 그 동적 모듈의 컨트롤러는 읽지 않는다(위 문장의 "missing").
+  assert.equal(limitationsWith(unread, 'route-coverage: 2 route registration(s) run only under a condition').length, 1);
+});
+
+test('정적 메서드는 라우트가 아니고, 문자열·계산된 이름 메서드와 상속한 컨트롤러는 라우트다', async () => {
+  const document = await scanNest({
+    'src/t.controller.ts': [
+      "import { Controller, Get, applyDecorators } from '@nestjs/common';",
+      'const ApiGet = (path: string) => applyDecorators(Get(path));',
+      'const ApiController = (path: string) => applyDecorators(Controller(`api/${path}`));',
+      "const KEY = 'computed';",
+      "@Controller('t')",
+      'export class TController {',
+      "  @Get('hi') static hello() { return 'h'; }",
+      "  @Get('world') 'foo-bar'() { return 'w'; }",
+      "  @Get('two') ['two']() { return 't'; }",
+      "  @Get('key') [KEY]() { return 'k'; }",
+      "  @ApiGet('custom') custom() { return 'c'; }",
+      '}',
+      "@Controller('base')",
+      'export class BaseController {',
+      "  @Get('shared') shared() { return 's'; }",
+      '}',
+      'export class ChildController extends BaseController {}',
+      "@ApiController('wrapped')",
+      'export class WrappedController {',
+      "  @Get('w') w() { return 'w'; }",
+      '}',
+    ].join('\n'),
+    'src/app.module.ts': "import { Module } from '@nestjs/common';\nimport { ChildController, TController, WrappedController } from './t.controller.js';\n@Module({ controllers: [TController, ChildController, WrappedController] })\nexport class AppModule {}\n",
+    'src/main.ts': PLAIN_MAIN,
+  });
+  // 실제 등록: `/t/world`·`/t/two`·`/t/key`·`/t/custom`·`/base/shared`·`/api/wrapped/w`. 정적 `hello`의 `/t/hi`는 없다.
+  assert.deepEqual(factLines(document), ['GET root /base/shared optional #0 ci', 'GET root /t/key optional #2 ci', 'GET root /t/two optional #1 ci', 'GET root /t/world optional #0 ci']);
+  assert.equal(limitationsWith(document, 'route-coverage: 1 class(es) listed in NestJS module controllers have no @Controller() decorator tsograph could read').length, 1);
+  assert.equal(limitationsWith(document, 'route-coverage: 1 NestJS controller method(s) carry only decorators defined in the project').length, 1);
+});
