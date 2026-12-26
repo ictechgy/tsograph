@@ -338,6 +338,9 @@ function extractClientContext(project: NodeProject, service: string | undefined,
           if (url.dynamic) limitations.add('dynamic-route-calls: request path or configuration cannot be proven without execution');
           if (url.pathAnchor === 'base') limitations.add('unresolved-route-prefix: request base or relative URL prefix is not statically known');
           if (method === undefined || !methods.has(method)) limitations.add('route-call-coverage: some request methods cannot be proven');
+          // 요청 interceptor는 config를 바꿔 돌려줄 수 있어, 변경·유출된 axios 클라이언트의 호출은 method도 선언대로가 아닐 수 있다.
+          const intercepted = sink.library === 'axios' && (sink.unsafe || options.unsafe) && values.requestInterceptorsSeen;
+          if (intercepted) limitations.add('route-call-coverage: axios request interceptors can replace the request method; calls through a client that is mutated or escapes use methodDynamic');
           if (sink.unsafe) {
             uncertainReceiverCount++;
             if (uncertainReceivers.length < 8) {
@@ -348,7 +351,7 @@ function extractClientContext(project: NodeProject, service: string | undefined,
           const factService = sink.typedService ?? service;
           const id = scopeIdOf(node, path);
           facts.push({ kind: 'route-call', ...url,
-            ...(method !== undefined && methods.has(method) ? { method: method as HttpMethod } : { methodDynamic: true }),
+            ...(method !== undefined && methods.has(method) && !intercepted ? { method: method as HttpMethod } : { methodDynamic: true }),
             ...(factService === undefined ? {} : { service: factService }), ...(test ? { testSource: true } : {}),
             location: project.locationOf(node), symbol: { qualifiedName: id, usr: id } });
         }

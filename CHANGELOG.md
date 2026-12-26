@@ -55,6 +55,18 @@
   나왔다. 이제 RouterModule 경로는 그 호출을 `imports`에 둔 모듈이 앱에 실릴 때만 앱별로 적용하고(조건부·달지 못한 호출이 이름
   붙인 모듈은 base), 동적 모듈은 정적 모듈과 따로 두어 그 호출을 import한 모듈에서만 닿는다. 바뀌는 동작: 같은 컨트롤러가 같은
   설정·모듈 경로로 여러 모듈에 실리면 사실을 한 번만 낸다.
+- routes(client): TypeScript 파일에서 지역 `require()`로 받은 axios의 전역 변경이 다른 파일의 호출에 전해지지 않던 문제를
+  고쳤다(재검토 H7). `init.ts`의 `const local = require('axios'); local.defaults.baseURL = 'https://example.test/v2';`가 있어도
+  `api.ts`의 `axios.get('/users')`·`axios.create().get('/inst')`를 root `/users`·`/inst`로 확정했다(실제 `/v2/users`·`/v2/inst`).
+  이제 그 변경도 패키지 이름으로 적어 모든 axios 호출을 dynamic으로 낸다. 또 요청 interceptor
+  (`interceptors.request.use((c) => ({ ...c, url: '/other', method: 'post' }))`)를 등록할 수 있는 프로젝트에서 변경·유출된
+  클라이언트의 axios 호출은 URL뿐 아니라 method도 `methodDynamic: true`로 낸다(전역·인스턴스, ESM·CommonJS 초기화 모두). 바뀌는
+  동작: `interceptors`를 읽는 프로젝트(응답 쪽만 쓰는 접근 제외)의 그런 호출은 `method: "GET"` 대신 `methodDynamic`이다.
+- routes(client): 반복문 머리가 묶은 `require`와 이름만 같은 `createRequire`를 CommonJS 로더로 읽던 문제를 고쳤다(재검토 M1).
+  `for (const require of [() => ({ get: (p) => p })]) { const a = require('axios'); a.get('/local'); }`가 GET `/local`을 냈다.
+  이제 `for`·`for…of`·`for…in` 머리의 변수도 지역 바인딩이고, `const require = createRequire(…)`는 `createRequire`가
+  `module`·`node:module`에서 온 것(`import { createRequire }`, 기본·네임스페이스 가져오기의 `.createRequire`,
+  `require('module')`)일 때만 로더다.
 - routes(Fastify): 최상위 `await` 뒤에 쓴 skip-override를 그보다 앞선 등록에 소급해 접두사 없는 경로로 확정하던 문제를 고쳤다
   (재검토 H4). `app.register(routes, { prefix: '/v1' }); await app.ready(); fp(routes);`는 `ready()`에서 플러그인이 캡슐화된 채
   실행돼 `/v1/x`인데 `/x`를 냈다(`routes[Symbol.for('skip-override')] = true`도 같다). 이제 `await` 뒤의 쓰기는 같은 파일의 모듈

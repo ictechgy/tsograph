@@ -29,7 +29,7 @@ const INSTALLED_AXIOS: Record<string, string> = {
   'node_modules/axios/index.d.ts': [
     'export interface AxiosInstance {',
     '  defaults: { baseURL?: string; headers: Record<string, string> };',
-    '  interceptors: { request: { use(handler: (value: unknown) => unknown): number } };',
+    '  interceptors: { request: { use(handler: (value: any) => any): number }; response: { use(handler: (value: any) => any): number } };',
     '  get(url: string, config?: object): Promise<unknown>;',
     '  request(config: object): Promise<unknown>;',
     '  (config: object): Promise<unknown>;',
@@ -71,14 +71,44 @@ test('axios 전역 기본값·interceptor 변경은 설치 여부·파일과 무
     const label = Object.keys(installed).length === 0 ? 'not installed' : 'installed';
     for (const mutation of mutations) {
       // 실제 URL은 `https://x.test/base/users`다(axios.getUri). 예전에는 설치한 경우와 다른 파일에서 바꾼 경우 `/users`를 root로 냈다.
+      // 요청 interceptor는 config를 바꿔 돌려줄 수 있어 method도 선언대로가 아닐 수 있다(재검토 H7).
+      const method = mutation.includes('interceptors') ? 'dynamic' : 'GET';
       const sameFile = await scanCalls({ ...installed, 'src/api.ts': `${calls}${mutation}\n` });
-      assert.deepEqual(sameFile, [[null, 'GET', 'base'], [null, 'GET', 'base']], `${label}, same file: ${mutation}`);
+      assert.deepEqual(sameFile, [[null, method, 'base'], [null, method, 'base']], `${label}, same file: ${mutation}`);
       const otherFile = await scanCalls({ ...installed, 'src/api.ts': calls, 'src/main.ts': `import axios from 'axios';\n${mutation}\n` });
-      assert.deepEqual(otherFile, [[null, 'GET', 'base'], [null, 'GET', 'base']], `${label}, other file: ${mutation}`);
+      assert.deepEqual(otherFile, [[null, method, 'base'], [null, method, 'base']], `${label}, other file: ${mutation}`);
     }
     // 바꾸지 않으면 그대로 확정한다.
     assert.deepEqual(await scanCalls({ ...installed, 'src/api.ts': calls }), [['/users', 'GET', 'root'], ['/inst', 'GET', 'root']], label);
   }
+});
+
+test('지역 require()로 받은 axios의 전역 변경도 다른 파일의 axios 호출에 전한다', async () => {
+  const api = "import axios from 'axios';\nimport './init';\nconst api = axios.create();\naxios.get('/users');\napi.get('/inst');\n";
+  const config = { 'tsconfig.json': '{"compilerOptions":{"module":"commonjs","esModuleInterop":true,"target":"ES2022","strict":true}}' };
+  for (const installed of [{}, INSTALLED_AXIOS]) {
+    const label = Object.keys(installed).length === 0 ? 'not installed' : 'installed';
+    // 실제 axios 1.20.0(재검토 H7): `/v2/users`·`/v2/inst`. 예전에는 TS 파일의 `local`을 프로젝트 변수로만 보아 root `/users`·`/inst`를 냈다.
+    for (const init of ["export {};\nconst local = require('axios');\nlocal.defaults.baseURL = 'https://example.test/v2';\n", "export {};\ndeclare const require: (id: string) => any;\nconst local = require('axios');\nlocal.defaults.baseURL = 'https://example.test/v2';\n", "export {};\nconst local = require('axios').default;\nlocal.defaults.baseURL = 'https://example.test/v2';\n"]) {
+      assert.deepEqual(await scanCalls({ ...installed, ...config, 'src/init.ts': init, 'src/api.ts': api }), [[null, 'GET', 'base'], [null, 'GET', 'base']], `${label}: ${init}`);
+    }
+    // 실제: 직접 호출은 POST `/other`다. 예전에는 GET `/users`를 냈다.
+    const intercepted = "export {};\nconst local = require('axios');\nlocal.interceptors.request.use((c: any) => ({ ...c, url: '/other', method: 'post' }));\n";
+    assert.deepEqual(await scanCalls({ ...installed, ...config, 'src/init.ts': intercepted, 'src/api.ts': api }), [[null, 'dynamic', 'base'], [null, 'dynamic', 'base']], label);
+    // 바꾸지 않는 require()는 그대로 확정한다.
+    assert.deepEqual(await scanCalls({ ...installed, ...config, 'src/init.ts': "export {};\nconst local = require('axios');\nvoid local.defaults.baseURL;\n", 'src/api.ts': api }), [['/users', 'GET', 'root'], ['/inst', 'GET', 'root']], label);
+  }
+});
+
+test('요청 interceptor를 등록한 인스턴스의 호출만 method를 모르는 값으로 내고, 응답 interceptor는 method를 바꾸지 않는다', async () => {
+  const instance = "import axios from 'axios';\nconst api = axios.create();\napi.interceptors.request.use((c: any) => ({ ...c, url: '/other', method: 'post' }));\naxios.get('/users');\napi.get('/inst');\n";
+  assert.deepEqual(await scanCalls({ ...INSTALLED_AXIOS, 'src/api.ts': instance }), [['/users', 'GET', 'root'], [null, 'dynamic', 'base']]);
+  // 응답 interceptor만 쓰는 프로젝트는 요청을 바꾸는 근거가 없어 선언한 method를 그대로 둔다(URL은 변경된 클라이언트라 모른다).
+  const response = "import axios from 'axios';\nconst api = axios.create();\napi.interceptors.response.use((r: any) => r);\napi.get('/inst');\n";
+  assert.deepEqual(await scanCalls({ ...INSTALLED_AXIOS, 'src/api.ts': response }), [[null, 'GET', 'base']]);
+  // interceptor 객체를 구조 분해로 꺼내도 요청 쪽에 닿을 수 있다.
+  const destructured = "import axios from 'axios';\nconst { interceptors } = axios;\ninterceptors.request.use((c: any) => ({ ...c, method: 'post' }));\naxios.get('/users');\n";
+  assert.deepEqual(await scanCalls({ ...INSTALLED_AXIOS, 'src/api.ts': destructured }), [[null, 'dynamic', 'base']]);
 });
 
 test('axios(arg)·axios.request(arg)의 인자가 문자열 URL임을 증명하지 못하면 method를 GET으로 확정하지 않는다', async () => {
@@ -123,6 +153,17 @@ test('매개변수·지역 선언으로 가린 require는 패키지 로더로 �
   // 진짜 CommonJS 로더와 `createRequire()`로 만든 로더는 그대로 알아본다.
   assert.deepEqual(await scanCalls({ 'src/a.cjs': "const axios = require('axios');\naxios.get('/real');\n" }), [['/real', 'GET', 'root']]);
   assert.deepEqual(await scanCalls({ 'src/a.mjs': "import { createRequire } from 'node:module';\nconst require = createRequire(import.meta.url);\nconst axios = require('axios');\naxios.get('/created');\n" }), [['/created', 'GET', 'root']]);
+  // 반복문 머리가 묶은 `require`도 지역 바인딩이다(재검토 M1). 예전에는 블록의 선언만 보아 정적 GET `/local`을 냈다.
+  for (const head of ['for (const require of [() => ({ get: (p) => p })])', 'for (let require = () => ({ get: (p) => p }), i = 0; i < 1; i += 1)', 'for (const require in { axios: 1 })']) {
+    assert.deepEqual(await scanCalls({ 'src/a.js': `export {};\n${head} { const a = require('axios'); a.get('/local'); }\n` }), [], head);
+  }
+  // `createRequire`는 `module`·`node:module`에서 온 것만 로더를 만든다. 이름만 같은 프로젝트 함수가 만든 `require`는 지역 바인딩이다.
+  const fake = ['export {};', 'function createRequire() { return () => ({ get: (p) => p }); }', 'const require = createRequire();', "const a = require('axios');", "a.get('/local');"].join('\n');
+  assert.deepEqual(await scanCalls({ 'src/a.js': fake }), []);
+  assert.deepEqual(await scanCalls({ 'src/a.js': "import { createRequire } from './loader.js';\nconst require = createRequire(import.meta.url);\nconst a = require('axios');\na.get('/local');\n", 'src/loader.js': 'export function createRequire() { return () => ({ get: (p) => p }); }\n' }), []);
+  for (const loader of ["import { createRequire } from 'module';\nconst require = createRequire(import.meta.url);", "import * as nodeModule from 'node:module';\nconst require = nodeModule.createRequire(import.meta.url);", "import nodeModule from 'node:module';\nconst require = nodeModule.createRequire(import.meta.url);"]) {
+    assert.deepEqual(await scanCalls({ 'src/a.mjs': `${loader}\nconst axios = require('axios');\naxios.get('/created');\n` }), [['/created', 'GET', 'root']], loader);
+  }
   // `declare const require`는 값을 만들지 않고 런타임 로더에 타입만 붙인다.
   assert.deepEqual(await scanCalls({ 'src/a.ts': "declare const require: any;\nconst axios = require('axios');\naxios.get('/ambient');\nexport {};\n" }), [['/ambient', 'GET', 'root']]);
 });

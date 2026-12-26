@@ -119,6 +119,8 @@ export class ClientValues {
    * 달라서, 심볼이 아니라 패키지 이름으로 모든 파일에 전한다.
    */
   readonly #mutatedPackages = new Set<string>();
+  /** 분석하는 소스에 요청 interceptor를 다룰 수 있는 `interceptors` 접근이 있는지다({@link requestInterceptorsSeen}). */
+  #requestInterceptorsSeen = false;
   readonly #mutatedThisFields = new Set<ts.Symbol>();
   readonly #mutatedPrototypes = new Set<ts.Symbol>();
   #mutationAnalysisIncomplete = false;
@@ -225,6 +227,7 @@ export class ClientValues {
           } else this.#indexAssignmentSources(initializer, node.expression, null);
         }
         if (ts.isNewExpression(node)) constructions.push(node);
+        if (readsRequestInterceptors(node)) this.#requestInterceptorsSeen = true;
         ts.forEachChild(node, indexAliases);
       };
       indexAliases(source);
@@ -1191,6 +1194,14 @@ export class ClientValues {
     return this.#mutatedPackages.has(module);
   }
 
+  /**
+   * 프로젝트가 요청 interceptor를 등록할 수 있는지다. `interceptors` 속성을 읽는 자리(응답 쪽 `interceptors.response`만 쓰는
+   * 접근은 제외)가 분석하는 소스에 하나라도 있으면 true다. 요청 interceptor는 config를 통째로 바꿔 돌려줄 수 있어
+   * (`(c) => ({ ...c, url: '/other', method: 'post' })`) 변경·유출된 클라이언트의 호출은 URL뿐 아니라 method도 선언대로라고
+   * 볼 수 없다.
+   */
+  get requestInterceptorsSeen(): boolean { return this.#requestInterceptorsSeen; }
+
   /** 속성 접근의 루트 식별자에 붙은 심볼이다. */
   rootSymbol(expression: ts.Expression): ts.Symbol | undefined {
     let node = unwrap(expression);
@@ -1557,6 +1568,10 @@ export class ClientValues {
         && (!current.contentsMayEscape || !this.#definitelyPrimitive(node as ts.Expression));
       if (symbol !== undefined && (memberChanged || wholeChanged)) {
         this.mutated.add(symbol);
+        this.#notePackageMutation(node as ts.Identifier);
+      } else if (symbol !== undefined && current.projection.length > 0) {
+        // `const local = require('axios'); local.defaults.baseURL = …`: TS 파일의 `local`은 프로젝트 변수라 위에서 걸리지 않지만,
+        // 바뀌는 것은 다른 파일의 `import axios from 'axios'`와 같은 패키지 전역 객체다.
         this.#notePackageMutation(node as ts.Identifier);
       }
       if (ts.isArrowFunction(node) && current.contentsMayEscape) {
@@ -2116,6 +2131,28 @@ function bindingSources(declaration: ts.BindingElement): readonly {
     return ts.isVariableDeclaration(owner) && owner.initializer !== undefined
       ? [{ expression: owner.initializer, projection }] : [];
   }
+}
+
+/**
+ * 노드가 요청 interceptor에 닿을 수 있는 `interceptors` 읽기인지 본다: `x.interceptors`·`x['interceptors']`(바로 `.response`로
+ * 이어지는 접근은 응답 쪽이라 제외)와 구조 분해 `const { interceptors } = x`다.
+ *
+ * @param node 노드
+ * @returns 맞으면 true
+ */
+function readsRequestInterceptors(node: ts.Node): boolean {
+  if (ts.isBindingElement(node)) {
+    const name = node.propertyName ?? node.name;
+    return (ts.isIdentifier(name) || ts.isStringLiteralLike(name)) && name.text === 'interceptors';
+  }
+  const named = (ts.isPropertyAccessExpression(node) && node.name.text === 'interceptors')
+    || (ts.isElementAccessExpression(node) && ts.isStringLiteralLike(node.argumentExpression) && node.argumentExpression.text === 'interceptors');
+  if (!named) return false;
+  let parent = node.parent;
+  while (ts.isParenthesizedExpression(parent) || ts.isNonNullExpression(parent) || ts.isAsExpression(parent)) parent = parent.parent;
+  const response = (ts.isPropertyAccessExpression(parent) && parent.name.text === 'response')
+    || (ts.isElementAccessExpression(parent) && ts.isStringLiteralLike(parent.argumentExpression) && parent.argumentExpression.text === 'response');
+  return !response;
 }
 
 /** 소스 trivia에 영향받지 않고 interceptor 속성 접근 사슬을 찾는다. */

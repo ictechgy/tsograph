@@ -66,11 +66,16 @@ Unknown spreads, mutable/escaped configuration, interceptors, hooks, adapters an
 retain `dynamic`, `methodDynamic`, `pathAnchor: "base"` or limitations. A change to a package's
 global client (`axios.defaults.baseURL = …`, `axios.interceptors.request.use(…)`) is matched by
 package name, so it reaches every axios call and `axios.create()` instance in every file whether or
-not the package is installed. `axios(arg)`/`axios.request(arg)` whose argument is not proven to be a
+not the package is installed, including a change made through `const local = require('axios')` in a
+TypeScript file. A request interceptor may return a different config, so when the analyzed sources
+read `interceptors` (other than `interceptors.response`), axios calls through a mutated or escaped
+client are `methodDynamic` as well. `axios(arg)`/`axios.request(arg)` whose argument is not proven to be a
 string URL may carry a config object, so its method is `methodDynamic`; an options object with
 `__proto__: value` may inherit `method`, so it is unknown too. A function declaration that is
 reassigned (`request = other`) is not followed as a wrapper, and `require('axios')` is a package
-import only where `require` is not a parameter or local declaration. Wrappers with additional
+import only where `require` is not a parameter, loop variable or local declaration
+(`const require = createRequire(…)` counts as the loader only when `createRequire` comes from
+`module`/`node:module`). Wrappers with additional
 statements, rewritten/default/rest arguments, class methods, URL/Request
 objects, computed method access, runtime configuration, ky prefix+baseUrl combinations and global
 fetch replacement are outside the proven scope. The coverage limitation remains even for zero calls.

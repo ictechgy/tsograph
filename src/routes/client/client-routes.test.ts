@@ -503,8 +503,9 @@ test('logical aliases and runtime roots invalidate every reachable client or con
     const stable = { method: 'GET' };
     axios.get('/bare'); http.get('/alias'); fetch('/nullish', nullishValue);
     fetch('/or', orValue); fetch('/and', andValue); fetch('/stable', stable);`);
+  // 요청 interceptor를 등록한 전역 axios의 호출은 method도 선언대로라고 볼 수 없다(재검토 H7).
   assert.deepEqual(doc.facts.map((fact) => [fact.channel, fact.method, fact.methodDynamic]), [
-    [null, 'GET', undefined], [null, 'GET', undefined], [null, undefined, true],
+    [null, undefined, true], [null, undefined, true], [null, undefined, true],
     [null, undefined, true], [null, undefined, true], ['/stable', 'GET', undefined],
   ]);
   assert.equal(doc.limitations.some((limitation) => limitation.includes('configuration mutation analysis is incomplete')), false);
