@@ -154,3 +154,60 @@ function mayCallNext(node: ts.SignatureDeclaration, nextParameterIndex: number):
   const parameters = node.parameters.filter((parameter) => !(ts.isIdentifier(parameter.name) && parameter.name.text === 'this'));
   return parameters.length > nextParameterIndex || parameters.some((parameter) => parameter.dotDotDotToken !== undefined);
 }
+
+/**
+ * 함수가 "찾지 못함" 처리기인지 본다: 본문이 갈래 없이(if·switch·`?:`·단락 평가·반복문·try 없음) 404 상태를 쓴다
+ * (`res.status(404)`, `res.sendStatus(404)`, `res.writeHead(404)`, `res.statusCode = 404`, `ctx.status = 404`, `ctx.throw(404)`).
+ * 갈래가 있는 함수(`if (!found) { res.status(404).end(); return; } res.json(…)`)는 정상 응답도 하므로 처리기가 아니다 — 숫자
+ * `404`가 본문에 있다는 것만으로 등록을 버리면 그 경로의 선언과 한계가 함께 사라진다.
+ *
+ * @param fn 함수
+ * @returns 모든 응답이 404면 true
+ */
+export function respondsOnlyNotFound(fn: ts.SignatureDeclaration): boolean {
+  const body = (fn as { body?: ts.Node }).body;
+  if (body === undefined) return false;
+  let sets = false;
+  let branches = false;
+  const visit = (node: ts.Node): void => {
+    if (branches) return;
+    if (node !== fn && ts.isFunctionLike(node)) return;
+    if (ts.isIfStatement(node) || ts.isSwitchStatement(node) || ts.isConditionalExpression(node) || ts.isIterationStatement(node, false) || ts.isTryStatement(node)
+      || (ts.isBinaryExpression(node) && isBranchingOperator(node.operatorToken.kind))) {
+      branches = true;
+      return;
+    }
+    if (isNotFoundStatus(node)) sets = true;
+    ts.forEachChild(node, visit);
+  };
+  visit(body);
+  return sets && !branches;
+}
+
+/**
+ * 노드가 404 상태를 쓰는 식인지 본다(상태를 정하는 호출의 인자, 상태 속성에 대한 대입).
+ *
+ * @param node 노드
+ * @returns 그렇다면 true
+ */
+function isNotFoundStatus(node: ts.Node): boolean {
+  const isNotFound = (value: ts.Expression | undefined): boolean => value !== undefined && ts.isNumericLiteral(unwrap(value)) && (unwrap(value) as ts.NumericLiteral).text === '404';
+  if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)) {
+    return ['status', 'sendStatus', 'writeHead', 'throw'].includes(node.expression.name.text) && isNotFound(node.arguments[0]);
+  }
+  if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken && ts.isPropertyAccessExpression(node.left)) {
+    return ['status', 'statusCode'].includes(node.left.name.text) && isNotFound(node.right);
+  }
+  return false;
+}
+
+/**
+ * 오른쪽을 경우에 따라서만 평가하는 연산자(`&&`·`||`·`??`와 그 대입형)인지 본다.
+ *
+ * @param kind 연산자
+ * @returns 그렇다면 true
+ */
+function isBranchingOperator(kind: ts.SyntaxKind): boolean {
+  return kind === ts.SyntaxKind.AmpersandAmpersandToken || kind === ts.SyntaxKind.BarBarToken || kind === ts.SyntaxKind.QuestionQuestionToken
+    || kind === ts.SyntaxKind.AmpersandAmpersandEqualsToken || kind === ts.SyntaxKind.BarBarEqualsToken || kind === ts.SyntaxKind.QuestionQuestionEqualsToken;
+}

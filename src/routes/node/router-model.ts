@@ -75,6 +75,11 @@ export interface RouterTarget {
   readonly routeNode?: ts.Node;
   /** route 빌더를 만든 호출이 실행된 프레임의 timeline(레이어의 스택 위치) */
   readonly routeTimeline?: readonly number[];
+  /**
+   * 식이 이 대상을 가리킨다는 것이 조건부다: `?:`·`||`·`??`·`&&`의 한 갈래, 다시 대입되는 변수의 후보 값, return이 여러 개인
+   * 함수의 반환값. 이 대상에 대한 등록과 이 대상을 붙이는 mount는 조건부 사건이다.
+   */
+  readonly conditional?: true;
 }
 
 /** 사건이 일어난 실행 위치다. */

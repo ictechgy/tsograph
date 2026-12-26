@@ -27,6 +27,33 @@
 
 ### Fixed
 
+- routes(Express·Koa·Hono): 조건부 mount 아래의 라우트를 무조건 등록된 정적 사실로 내던 문제를 고쳤다(Astra H04, Fable H2,
+  Opus H2). `if (flag) app.use('/maybe', r)`의 `/maybe/ping`이 root 사실이었다(프로덕션에 없는 디버그 라우터가 선언으로 나갔다).
+  mount의 조건을 순서 판정에만 쓰고 자식으로 내려보내지 않았기 때문이다. 이제 조건부 mount 아래는 그 경로에서 조건부
+  (`route-coverage:` + 템플릿 스코프)이고, 같은 라우터를 조건 없이 붙인 경로는 그대로 선언이다. `cond ? a : b`·`a || b`·`a ?? b`로
+  고른 수신자·자식, return이 여러 개인 팩토리의 반환값도 모든 후보가 조건부다.
+- routes(Node): 재대입·변형된 값을 초기값으로 확정하던 문제를 고쳤다(Astra H05, Fable H3, Opus H5). `let p = '/before'; p = '/after';
+  app.use(p, r)`가 `/before/ping`으로, `opts.prefix = '/v2'`(별칭·도우미 매개변수를 통한 쓰기 포함)를 거친 Fastify 옵션이 `/v1`로, 본문에서
+  다시 쓴 매개변수가 호출 인자 값으로 나왔다. 프로젝트 소스의 쓰기·변형 색인(`src/scan/write-index.ts`)을 두어, 다시 쓰이는 바인딩과
+  속성이 바뀔 수 있는 객체는 모르는 값(dynamic·`pathAnchor: "base"`)으로 낸다. 다시 대입한 라우터 변수의 등록은 모든 후보가 조건부다
+  (예전에는 버려진 첫 라우터의 `/x/one`도 사실이었다). 다시 쓰이지 않는 `let`과 `let app; app = express();`는 예전처럼 읽는다.
+  바뀌는 동작: 같은 이름을 두 번 대입한 CommonJS 내보내기(`module.exports = a; module.exports = b`)는 첫 값으로 읽지 않는다.
+- routes(Node): 조건 없는 `return`·`throw` 뒤의 등록을 사실로 내고, 조건부 `return` 뒤의 등록을 무조건으로 보던 문제를 고쳤다
+  (Devin TSOGRAPH-H2, Fable M4). 이제 언제나 빠져나가는 문장 뒤는 걷지 않고, 빠져나갈 수 있는 문장 뒤는 조건부다. 조건 아래에서
+  정의한 함수(`if (flag) setImmediate(() => app.get(…))`)와 내보내지도 참조하지도 않는 함수 선언의 등록도 선언으로 내지 않는다.
+- routes(Node): 매개변수를 인자 자리로만 묶어 라우트를 다른 라우터에 붙이던 문제를 고쳤다(Fable M3, Opus L1). TypeScript의 `this`
+  의사 매개변수가 한 칸을 차지해 `reg(admin, pub)`의 `/a-only`가 `/public` 아래로 갔고, `reg(...pair, pub, admin)`도 한 칸씩 밀렸다.
+  이제 `this`는 자리를 차지하지 않고, 전개 인자부터 뒤와 나머지 매개변수는 묶지 않는다.
+- routes(Node): 라우터를 도우미에 넘기다 잃어도 한계가 비던 문제를 고쳤다(Astra M01, Fable M5). 구조 분해 매개변수
+  (`setup({ app })`)는 인자 객체의 속성에 묶어 사실을 내고, 묶지 못한 라우터 인자·객체 변수에 담아 넘긴 라우터(`relay(config)`)·
+  `f.call(null, app)`은 `route-coverage:`로 센다. 인자를 라우터로 풀지 못한 매개변수(`helper(routers[0])`)는 타입 주석이 라우터면
+  base 사실로, 아니면 `route-coverage:`로 남긴다. 축약 속성(`{ app }`)의 값을 변수로 풀지 못하던 것도 함께 고쳤다.
+- routes(Express·Koa): 본문에 숫자 `404`가 있다는 이유로 `use()` 처리기를 통째로 버리던 문제를 고쳤다(Opus M3). 조건에 따라 404도
+  내고 정상 응답도 하는 `app.use('/legacy', …)`가 사실도 한계도 없이 빠졌다. 이제 갈래 없이 404 상태를 쓰는 함수만 "찾지 못함"
+  처리기로 뺀다.
+- routes(Express·Koa·Hono): 라우트 없이 mount와 미들웨어만 곱으로 느는 공유 mount 트리가 지수적으로 펼쳐지던 문제를 고쳤다
+  (Astra M10). 펼친 라우트 수만 세던 상한에 걸리지 않았다. 펼치며 지나간 레이어 수에도 상한(800,000)을 두고, 넘으면 종료 코드 `2`와
+  `more than 800000 mounted layers` 문구로 끝난다(`graph`는 같은 원인의 `entry-points:` 한계).
 - routes `--respect-gitignore`: `limitationScopes[].limitationIndex`가 다른 한계를 가리키던 문제를 고쳤다(Astra H01). 스코프 색인을 만든
   뒤에 `gitignore-selection:` 줄을 끼워 넣고 다시 정렬해, 그 줄보다 뒤에 정렬되는 `route-coverage:`·`route-prefix:` 스코프가 한 칸씩
   밀렸다(범위가 `gitignore-selection:` 문장에 붙었다). 이제 그 줄을 색인을 만들기 전에 넣고, 나중에 한계를 더하는 경로도 문장으로

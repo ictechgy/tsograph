@@ -49,6 +49,27 @@ export function symbolAt(checker: ts.TypeChecker, node: ts.Node): ts.Symbol | un
 }
 
 /**
+ * 식별자가 읽는 **값**의 심볼을 얻는다. 축약 속성의 이름(`{ app }`의 `app`)은 그 자리의 심볼이 객체의 속성이라, 값인 같은 이름의
+ * 변수·매개변수 심볼로 바꿔 준다.
+ *
+ * @param checker TypeChecker
+ * @param identifier 식별자
+ * @returns 값 심볼
+ */
+export function valueSymbolAt(checker: ts.TypeChecker, identifier: ts.Identifier): ts.Symbol | undefined {
+  const parent = identifier.parent as ts.Node | undefined;
+  if (parent !== undefined && ts.isShorthandPropertyAssignment(parent) && parent.name === identifier) {
+    try {
+      return checker.getShorthandAssignmentValueSymbol(parent);
+    } catch {
+      // 구문 오류가 있는 파일에서 checker가 던지는 경우는 해석하지 못한 것으로 본다.
+      return undefined;
+    }
+  }
+  return symbolAt(checker, identifier);
+}
+
+/**
  * 별칭(import·재수출)을 끝까지 따라간다. 풀 수 없으면 원래 심볼이다.
  *
  * @param checker TypeChecker

@@ -52,6 +52,41 @@ export interface FrameworkRoutes {
   readonly notes: readonly string[];
 }
 
+/** 조건부 mount 아래를 펼치는 중인지 세는 상태다(펼치기 문맥이 구현한다). */
+export interface ConditionScope {
+  /** 지금 펼치는 자리 위에 있는 조건부 mount 수. 0보다 크면 그 아래 등록은 모두 조건부다 */
+  conditionalDepth: number;
+}
+
+/**
+ * mount 하나의 자식을 펼친다. 조건부 mount(`if (flag) app.use('/admin', router)`, `app.use('/x', flag ? a : b)`)면 그 아래를 걷는
+ * 동안 조건부 깊이를 올려, 자식 라우터에 조건 없이 등록한 라우트도 이 경로에서는 조건부가 되게 한다.
+ *
+ * @param scope 조건 상태
+ * @param conditional 이 mount가 조건부인지
+ * @param walk 자식을 펼치는 일
+ */
+export function walkMounted(scope: ConditionScope, conditional: boolean, walk: () => void): void {
+  if (!conditional) return walk();
+  scope.conditionalDepth += 1;
+  try {
+    walk();
+  } finally {
+    scope.conditionalDepth -= 1;
+  }
+}
+
+/**
+ * mount 사건의 자식 하나가 조건부로 붙는지 본다: mount 호출이 조건 아래이거나, 붙이는 값이 여러 후보 중 하나다.
+ *
+ * @param site mount 호출 위치
+ * @param child 붙인 대상
+ * @returns 조건부면 true
+ */
+export function isConditionalMount(site: EventSite, child: import('./router-model.ts').RouterTarget): boolean {
+  return site.conditional || child.conditional === true;
+}
+
 /** 순서 번호를 매기는 계수기다. */
 export interface OrderCounter {
   readonly group: string | undefined;

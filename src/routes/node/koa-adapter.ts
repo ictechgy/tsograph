@@ -18,8 +18,9 @@
 import ts from 'typescript';
 
 import type { HttpMethod, RouteDeclMethod } from '../../exchange/bridge-facts.ts';
-import { type CopyCutoff, eventsByInstance, type FlatProvided, type FlatRoute, type FrameworkRoutes, type OrderCounter, partitionEvents, takeOrder } from './flat-route.ts';
+import { type CopyCutoff, eventsByInstance, type FlatProvided, type FlatRoute, type FrameworkRoutes, isConditionalMount, type OrderCounter, partitionEvents, takeOrder, walkMounted } from './flat-route.ts';
 import { instanceGroupName } from './group-name.ts';
+import { respondsOnlyNotFound } from './handler-ref.ts';
 import { classifyPackageMiddleware } from './middleware-packages.ts';
 import type { NodeFactBudget } from './node-facts.ts';
 import type { NodeProject } from './node-project.ts';
@@ -251,7 +252,8 @@ function packageMiddlewareBinding(fn: ts.Expression, context: InterpreterContext
 }
 
 /**
- * 함수 본문이 404 응답을 만드는지 본다(`ctx.status = 404` 등). 끝에 붙인 "찾지 못함" 처리기는 라우트가 아니다.
+ * 함수가 "찾지 못함" 처리기인지 본다(모든 응답이 404). 끝에 붙인 그런 처리기는 선언 없는 경로를 받는 라우트가 아니라서 decl로
+ * 내지 않는다(문서화한 결정). 정상 응답도 하는 함수는 처리기가 아니다.
  *
  * @param fn 함수 식
  * @param frame 프레임
@@ -260,14 +262,7 @@ function packageMiddlewareBinding(fn: ts.Expression, context: InterpreterContext
  */
 function setsNotFound(fn: ts.Expression, frame: Frame, context: InterpreterContext): boolean {
   const found = context.resolveFunction(fn, frame);
-  let hit = false;
-  const visit = (node: ts.Node): void => {
-    if (hit) return;
-    if (ts.isNumericLiteral(node) && node.text === '404') hit = true;
-    ts.forEachChild(node, visit);
-  };
-  if (found !== undefined) visit(found.node);
-  return hit;
+  return found !== undefined && respondsOnlyNotFound(found.node);
 }
 
 /**
@@ -301,6 +296,8 @@ interface FlattenContext {
   readonly active: Set<RouterInstance>;
   /** 프레임워크가 함께 쓰는 사실 하한 계수기. 상한을 넘으면 남은 사건을 펼치지 않는다 */
   readonly budget: NodeFactBudget;
+  /** 지금 펼치는 자리 위의 조건부 mount 수 */
+  conditionalDepth: number;
 }
 
 /** 라우터 경로 옵션이다. */
@@ -333,7 +330,7 @@ export function flattenKoa(project: NodeProject, instances: readonly RouterInsta
   const koa = instances.filter((instance) => instance.framework === 'koa');
   const koaEvents = events.filter((event) => event.target.instance.framework === 'koa');
   const grammar: KoaGrammar = routerMajor === undefined ? undefined : routerMajor >= 14 ? 8 : 6;
-  const context: FlattenContext = { byInstance: eventsByInstance(koaEvents), grammar, routes: [], provided: [], middlewareCount: 0, exclusiveRoutes: 0, active: new Set(), budget };
+  const context: FlattenContext = { byInstance: eventsByInstance(koaEvents), grammar, routes: [], provided: [], middlewareCount: 0, exclusiveRoutes: 0, active: new Set(), budget, conditionalDepth: 0 };
   const mounted = new Set(koaEvents.flatMap((event) => (event.kind === 'mount' ? event.children.map((child) => child.instance) : [])));
   for (const root of koa.filter((instance) => !mounted.has(instance))) {
     const counter: OrderCounter = { group: root.kind === 'opaque' ? undefined : instanceGroupName('koa', project, root), next: 0, assigned: new Map() };
@@ -397,7 +394,7 @@ function walkInstance(context: FlattenContext, instance: RouterInstance, outer: 
  * @param isOrdered 순서를 증명했는지
  */
 function handleEvent(context: FlattenContext, event: RouterEvent, outer: OuterPrefix, policy: RouterPolicy, counter: OrderCounter, isOrdered: boolean): void {
-  if (context.budget.isExceeded) return;
+  if (!context.budget.visit()) return;
   if (event.kind === 'route') return routeEvent(context, event, outer, policy, counter, isOrdered);
   if (event.kind === 'mount') return mountEvent(context, event, outer, policy, counter, isOrdered);
   if (event.kind === 'provided') return context.provided.push(providedOf(context, event, outer, policy)), undefined;
@@ -419,7 +416,8 @@ function routeEvent(context: FlattenContext, event: RouteEvent, outer: OuterPref
   for (const [element, path] of event.paths.entries()) {
     const joined = joinKoa([path.value, policy.prefix, ...outer.pieces], policy.strict === true);
     const compiled = compileJoined(context, joined, event.openEnded === true);
-    const provable = isOrdered && policy.exclusive === false && !event.handler.mayCallNext && !event.site.conditional;
+    const conditional = event.site.conditional || context.conditionalDepth > 0;
+    const provable = isOrdered && policy.exclusive === false && !event.handler.mayCallNext && !conditional;
     const route: FlatRoute = {
       handler: event.handler,
       unsupportedMethods: event.unsupportedMethods,
@@ -432,7 +430,7 @@ function routeEvent(context: FlattenContext, event: RouteEvent, outer: OuterPref
       trailingSlash: compiled.trailingSlash(policy.strict),
       caseInsensitive: policy.sensitive === false,
       narrowed: event.narrowed || policy.host,
-      conditional: event.site.conditional,
+      conditional,
     };
     context.routes.push(route);
     context.budget.add(route);
@@ -452,7 +450,10 @@ function routeEvent(context: FlattenContext, event: RouteEvent, outer: OuterPref
 function mountEvent(context: FlattenContext, event: MountEvent, outer: OuterPrefix, policy: RouterPolicy, counter: OrderCounter, isOrdered: boolean): void {
   const cutoff: CopyCutoff | undefined = event.mode === 'copy' ? { root: event.site.frame.root, position: event.site.position } : undefined;
   const pieces = event.target.instance.kind === 'app' ? outer.pieces : [...(event.prefix === undefined ? [] : [event.prefix.value]), policy.prefix, ...outer.pieces];
-  for (const child of event.children) walkInstance(context, child.instance, { pieces, anchor: outer.anchor }, counter, cutoff, isOrdered && !event.site.conditional);
+  for (const child of event.children) {
+    const conditional = isConditionalMount(event.site, child);
+    walkMounted(context, conditional, () => walkInstance(context, child.instance, { pieces, anchor: outer.anchor }, counter, cutoff, isOrdered && !conditional));
+  }
 }
 
 /**

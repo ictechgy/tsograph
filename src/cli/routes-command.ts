@@ -22,6 +22,7 @@ import {
 import {
   createRouteDocument,
   MAX_FLATTENED_ROUTES,
+  MAX_MOUNTED_LAYERS,
   MAX_ROUTE_FACTS,
   type RouteFactLimitCause,
   RouteFactLimitError,
@@ -236,6 +237,10 @@ export function renderDocument(build: () => unknown, maxLength: number = MAX_OUT
 function routeFactLimitMessage(cause: RouteFactLimitCause): string {
   if (cause === 'flattened-routes') {
     return `the project's routers expand to more than ${MAX_FLATTENED_ROUTES} route registrations when routers mounted at `
+      + 'several paths are flattened, which exceeds the flattening limit; scan a smaller project root.';
+  }
+  if (cause === 'mounted-layers') {
+    return `the project's routers expand to more than ${MAX_MOUNTED_LAYERS} mounted layers (routes, mounts and middleware) when routers mounted at `
       + 'several paths are flattened, which exceeds the flattening limit; scan a smaller project root.';
   }
   return `the project produces more than ${MAX_ROUTE_FACTS} route-decl facts, which isthmus rejects; scan a smaller project root.`;

@@ -462,6 +462,12 @@ class ScopeAccumulator {
 export const MAX_FLATTENED_ROUTES_PER_FACT = 2;
 
 /**
+ * 펼치며 지나가는 사건(라우트·mount·미들웨어·제공 경로) 수의 상한을 펼친 라우트 상한의 몇 배로 둘지다. 라우트마다 그 위의 mount를
+ * 함께 지나가므로 여유를 두되, 라우트 없이 mount·미들웨어만 곱으로 느는 트리는 여기서 멈춘다.
+ */
+export const MAX_VISITS_PER_FLATTENED_ROUTE = 4;
+
+/**
  * 펼치는 동안 문서가 낼 사실 수의 하한을 센다. 공유 하위 라우터를 여러 경로에 붙이면 펼친 라우트가 mount 단계마다 곱으로
  * 늘어(라우터 22개로 400만 개), 사실을 모두 만든 뒤의 상한 검사(route-document)에 닿기 전에 메모리를 다 쓴다. 그래서
  * 어댑터가 라우트를 펼칠 때마다 세고, 하한이 상한을 넘으면 펼치기를 멈춘다(문서는 사실 상한 실패로 끝난다).
@@ -483,6 +489,10 @@ export class NodeFactBudget {
   private readonly routeLimit: number;
   /** 지금까지 펼친 라우트 수다(조건부·method 없는 등록 포함) */
   private flattened = 0;
+  /** 펼치며 지나간 사건 수의 상한이다. 펼친 라우트 상한의 [MAX_VISITS_PER_FLATTENED_ROUTE]배다 */
+  private readonly visitLimit: number;
+  /** 지금까지 지나간 사건 수다(라우트·mount·미들웨어·제공 경로) */
+  private visited = 0;
   /** 세기 전에 모아 둔 라우트다. 처음 센 뒤에는 undefined다 */
   private pending: FlatRoute[] | undefined = [];
   /** 모아 둔 라우트의 (라우트, method) 쌍 수 */
@@ -494,6 +504,19 @@ export class NodeFactBudget {
   constructor(limit: number) {
     this.limit = limit;
     this.routeLimit = limit * MAX_FLATTENED_ROUTES_PER_FACT;
+    this.visitLimit = this.routeLimit * MAX_VISITS_PER_FLATTENED_ROUTE;
+  }
+
+  /**
+   * 사건 하나를 지나간다고 센다. 라우트가 하나도 없는 mount 트리(미들웨어만 둔 라우터를 단계마다 두 경로에 붙인 DAG)는 펼친 라우트
+   * 수가 늘지 않아, 이 수를 세지 않으면 방문이 단계마다 곱으로 늘어도 멈추지 않는다.
+   *
+   * @returns 계속 펼쳐도 되면 true, 상한을 넘었으면 false
+   */
+  visit(): boolean {
+    if (this.isExceeded) return false;
+    this.visited += 1;
+    return !this.isExceeded;
   }
 
   /** 하한이나 펼친 라우트 수가 상한을 넘었는지다. 넘었으면 어댑터는 남은 사건을 펼치지 않는다. */
@@ -507,7 +530,8 @@ export class NodeFactBudget {
    */
   get exceededCause(): RouteFactLimitCause | undefined {
     if (this.keys.size > this.limit) return 'facts';
-    return this.flattened > this.routeLimit ? 'flattened-routes' : undefined;
+    if (this.flattened > this.routeLimit) return 'flattened-routes';
+    return this.visited > this.visitLimit ? 'mounted-layers' : undefined;
   }
 
   /**

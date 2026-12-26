@@ -36,7 +36,7 @@ import { MAX_ROUTE_FILE_BYTES } from './next-routes.ts';
 import { type ChannelPolicy, channelFor, dynamicChannel, normalizeBasePath, type RouteChannel } from './route-channel.ts';
 import { joinTemplate } from './next-path.ts';
 import { MAX_SCAN_DEPTH, MAX_SCANNED_ENTRIES } from './project-scan.ts';
-import { buildNodeFacts, type LimitationEntry as NodeLimitationEntry, MAX_FLATTENED_ROUTES_PER_FACT } from './node/node-facts.ts';
+import { buildNodeFacts, type LimitationEntry as NodeLimitationEntry, MAX_FLATTENED_ROUTES_PER_FACT, MAX_VISITS_PER_FLATTENED_ROUTE } from './node/node-facts.ts';
 import { nodeProjectLimitations } from './node/node-limitations.ts';
 import type { NodeRoutesResult } from './node/node-routes.ts';
 
@@ -47,11 +47,18 @@ export const MAX_ROUTE_FACTS = 100_000;
 export const MAX_FLATTENED_ROUTES = MAX_ROUTE_FACTS * MAX_FLATTENED_ROUTES_PER_FACT;
 
 /**
+ * Node 라우터를 펼치며 지나가는 레이어(라우트·mount·미들웨어·제공 경로) 수의 상한이다. 라우트 없이 mount와 미들웨어만 곱으로 느는
+ * 트리는 펼친 등록 수가 늘지 않으므로 이 수로 멈춘다.
+ */
+export const MAX_MOUNTED_LAYERS = MAX_FLATTENED_ROUTES * MAX_VISITS_PER_FLATTENED_ROUTE;
+
+/**
  * 사실 상한 실패의 원인이다. `facts`는 문서가 낼 서로 다른 사실이 상한을 넘은 경우다. `flattened-routes`는 Node 라우터를
  * 펼친 등록 수가 {@link MAX_FLATTENED_ROUTES}를 넘어 펼치기를 멈춘 경우다 — 같은 사실로 합쳐지거나 사실을 내지 않는(조건부)
  * 등록도 세므로 사실 수와 다르다. 사실이 거의 없는 프로젝트에 사실 수 초과를 알리면 거짓 원인이 되므로 둘을 나눈다.
+ * `mounted-layers`는 펼치며 지나간 레이어 수가 {@link MAX_MOUNTED_LAYERS}를 넘은 경우다(라우트가 없어도 넘을 수 있다).
  */
-export type RouteFactLimitCause = 'facts' | 'flattened-routes';
+export type RouteFactLimitCause = 'facts' | 'flattened-routes' | 'mounted-layers';
 
 /** 사실 수나 Node 라우터 펼치기가 상한을 넘었다. 부분 문서를 내지 않고 실패한다. */
 export class RouteFactLimitError extends Error {
@@ -64,7 +71,9 @@ export class RouteFactLimitError extends Error {
   constructor(limitCause: RouteFactLimitCause = 'facts') {
     super(limitCause === 'facts'
       ? `project produces more than ${MAX_ROUTE_FACTS} route-decl facts`
-      : `project routers expand to more than ${MAX_FLATTENED_ROUTES} route registrations`);
+      : limitCause === 'flattened-routes'
+        ? `project routers expand to more than ${MAX_FLATTENED_ROUTES} route registrations`
+        : `project routers expand to more than ${MAX_MOUNTED_LAYERS} mounted layers`);
     this.name = 'RouteFactLimitError';
     this.limitCause = limitCause;
   }
