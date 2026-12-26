@@ -99,10 +99,37 @@ function describeGitignoreSelection(result: CommandResult): CommandResult {
   let document: Record<string, unknown>;
   try { document = JSON.parse(result.standardOutput) as Record<string, unknown>; } catch { return result; }
   if (!Array.isArray(document.limitations)) return result;
-  document.limitations = [...new Set([...document.limitations, gitignoreSelectionLimitation()!])].sort();
+  const previous = document.limitations as readonly unknown[];
+  const limitations = [...new Set([...previous, gitignoreSelectionLimitation()!])].sort();
+  document.limitations = limitations;
+  if (Array.isArray(document.limitationScopes)) {
+    const scopes = relocateLimitationScopes(document.limitationScopes, previous, limitations);
+    if (scopes.length === 0) delete document.limitationScopes; else document.limitationScopes = scopes;
+  }
   const text = encodeSortedJsonWithinLimit(document, 16 * 1024 * 1024);
   return text === undefined ? inputFailure('the selected report exceeds its output budget; pass a narrower project.')
     : { ...result, standardOutput: text };
+}
+
+/**
+ * 문장 목록이 바뀐 뒤 스코프의 `limitationIndex`를 같은 문장의 새 위치로 옮긴다.
+ *
+ * 스코프는 정렬된 `limitations`의 위치로 문장을 가리킨다. 문장을 더해 다시 정렬하면 위치가 밀리므로, 색인을 그대로
+ * 두면 스코프가 다른 문장에 붙고 원래 문장은 전역 한계가 되어 isthmus의 error가 warning으로 낮아진다. 문장을 찾지
+ * 못한 스코프는 버린다(그 한계는 문서 전체에 적용되어 거짓 error가 없는 쪽이다).
+ *
+ * @param scopes 원래 스코프
+ * @param previous 원래 문장 목록
+ * @param limitations 새 문장 목록
+ * @returns 새 위치를 가리키는 스코프(위치 순)
+ */
+function relocateLimitationScopes(scopes: readonly unknown[], previous: readonly unknown[], limitations: readonly unknown[]): unknown[] {
+  const positions = new Map(limitations.map((text, index) => [text, index]));
+  return scopes.flatMap((scope) => {
+    if (typeof scope !== 'object' || scope === null) return [];
+    const index = positions.get(previous[(scope as { limitationIndex?: unknown }).limitationIndex as number]);
+    return index === undefined ? [] : [{ ...scope, limitationIndex: index }];
+  }).sort((left, right) => left.limitationIndex - right.limitationIndex);
 }
 
 async function dispatchCli(

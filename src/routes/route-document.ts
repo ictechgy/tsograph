@@ -27,6 +27,7 @@ import {
 import { dispatchOrderProblem } from '../exchange/dispatch-order.ts';
 import { httpLimitationScopeProblem } from '../exchange/http-limitation-scope.ts';
 import { compareStrings } from '../exchange/sorted-json.ts';
+import { gitignoreSelectionLimitation } from '../scan/gitignore.ts';
 import { MAX_SYNTAX_DEPTH, SYNTAX_DEPTH_CAUSE } from '../schema/syntax-depth.ts';
 import type { NextRouteConfig } from './next-config.ts';
 import type { DeclaredRoute, FrameworkSources, NextRoutesResult, RouteGaps } from './next-routes.ts';
@@ -354,7 +355,10 @@ function buildLimitations(input: NextDocumentPart, decision: BasePathDecision): 
  */
 function assembleLimitations(unsorted: readonly LimitationEntry[]): Pick<RouteDeclDocument, 'limitations' | 'limitationScopes'> {
   const byText = new Map<string, LimitationEntry>();
-  for (const entry of unsorted) {
+  // `--respect-gitignore`의 선택 설명은 색인을 만들기 전에 넣는다. 조립 뒤에 문장을 끼워 넣으면 정렬 위치가 밀려
+  // 스코프의 `limitationIndex`가 다른 문장을 가리키고, 원래 문장은 스코프 없는 전역 한계가 된다.
+  const selection = gitignoreSelectionLimitation();
+  for (const entry of selection === undefined ? unsorted : [...unsorted, { text: selection }]) {
     const existing = byText.get(entry.text);
     byText.set(entry.text, existing === undefined || (existing.range !== undefined && JSON.stringify(existing.range) === JSON.stringify(entry.range)) ? entry : { text: entry.text });
   }

@@ -27,6 +27,14 @@
 
 ### Fixed
 
+- routes `--respect-gitignore`: `limitationScopes[].limitationIndex`가 다른 한계를 가리키던 문제를 고쳤다(Astra H01). 스코프 색인을 만든
+  뒤에 `gitignore-selection:` 줄을 끼워 넣고 다시 정렬해, 그 줄보다 뒤에 정렬되는 `route-coverage:`·`route-prefix:` 스코프가 한 칸씩
+  밀렸다(범위가 `gitignore-selection:` 문장에 붙었다). 이제 그 줄을 색인을 만들기 전에 넣고, 나중에 한계를 더하는 경로도 문장으로
+  색인을 다시 잡는다.
+- `--respect-gitignore`: 하위 `.gitignore`의 디렉터리 재포함(`!generated/`)이 무시되던 문제를 고쳤다(Astra M15). 루트가 `generated/`를
+  빼고 `pkg/.gitignore`가 `!generated/`로 되살리면 git은 `pkg/generated/x.ts`를 포함하지만 tsograph는 뺐다. 파일 판정에서 부모
+  디렉터리를 같은 matcher로 다시 물어, 이미 재포함된 부모가 상위 규칙으로 다시 제외됐기 때문이다. 부모는 내려갈 때 이미 판정했으므로
+  이제 파일 자신의 규칙만 본다.
 - change-impact: 커밋 캡처가 blob마다 `git cat-file blob` 프로세스를 띄우던 것을 `git cat-file --batch` 한 번으로 바꿨다(Fable M7,
   Opus M4, Devin TSOGRAPH-M1). 크기는 `ls-tree -l`로 먼저 받아 예산을 읽기 전에 판정하고, before·after가 공유하는 blob id는 한 번만
   읽는다. 1,500파일 저장소에서 캡처 준비가 43초(약 3,000회 실행)에서 git 8회 실행으로 줄었다. stdin에는 `ls-tree`·`ls-files`가 돌려준

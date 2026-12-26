@@ -226,3 +226,51 @@ test('ignore 진입 선택을 완전한 닫힌 프로그램으로 간주해 expo
     assert.ok(selected.limitations.some((line: string) => line.startsWith('bound-dispatch: the scan is incomplete')));
   });
 });
+
+test('--respect-gitignore를 켜도 스코프는 같은 limitation 문장을 가리킨다 (Astra H01)', async () => {
+  await fixture({
+    'package.json': '{"name":"demo","dependencies":{"express":"^5.0.0"}}',
+    'index.js': "const express = require('express');\nconst app = express();\nconst handler = (req, res) => res.end();\n"
+      + "app.get('/b', handler);\nif (process.env.DEBUG) app.get('/a', handler);\n",
+  }, async root => {
+    const env = { fileSystem: createNodeFileSystem(), toolVersion: '0.0.0-test', now: () => new Date(0) };
+    const command = ['routes', '--project', root, '--role', 'server', '--service', 'demo'];
+    const plain = JSON.parse((await runCli(command, env)).standardOutput);
+    const selected = JSON.parse((await runCli([...command, '--respect-gitignore'], env)).standardOutput);
+    const scoped = (document: { limitations: string[]; limitationScopes?: { limitationIndex: number; templates?: string[] }[] }) =>
+      (document.limitationScopes ?? []).map(({ limitationIndex, ...range }) => [document.limitations[limitationIndex], range]);
+    assert.equal(plain.limitationScopes.length, 1);
+    assert.match(plain.limitations[plain.limitationScopes[0].limitationIndex], /^route-coverage: 1 route registration\(s\) run only under a condition/u);
+    // 선택 설명이 정렬상 앞에 끼어도 스코프는 route-coverage 문장을 따라간다. 색인이 그대로면 전역 한계가 되어 isthmus error가 warning으로 낮아진다.
+    assert.ok(selected.limitations[0].startsWith('gitignore-selection:'));
+    assert.deepEqual(scoped(selected), scoped(plain));
+    assert.deepEqual(selected.limitations.filter((line: string) => !line.startsWith('gitignore-selection:')), plain.limitations);
+    assert.deepEqual(selected.facts, plain.facts);
+  });
+});
+
+test('하위 .gitignore가 다시 포함한 디렉터리의 자식을 Git처럼 고른다 (Astra M15)', async () => {
+  const paths = ['pkg/generated/x.ts', 'pkg/generated/drop.log', 'pkg/generated/deep/y.ts', 'pkg/other/z.ts', 'out/a.ts', 'out/keep/b.ts',
+    'pkg/build/c.ts', 'vendor/lib/d.ts'];
+  await fixture({
+    '.gitignore': 'pkg/generated/\n*.log\nout/\nvendor/*\n!vendor/lib/\n',
+    'pkg/.gitignore': '!generated/\nbuild/\n',
+    // 제외된 부모 아래의 재포함은 여전히 효력이 없다.
+    'out/.gitignore': '!keep/\n',
+    ...Object.fromEntries(paths.map(path => [path, 'export const value=1;'])),
+  }, async root => {
+    const expected = ignoredByGit(root, paths);
+    assert.deepEqual(expected, new Set(['pkg/generated/drop.log', 'out/a.ts', 'out/keep/b.ts', 'pkg/build/c.ts']));
+    withGitignoreSelection(() => {
+      assert.deepEqual(new Set(paths.filter(path => !acceptsGitignoreEntry(root, join(root, path)))), expected);
+    });
+    const env = { fileSystem: createNodeFileSystem(), toolVersion: '0.0.0-test', now: () => new Date(0) };
+    writeFileSync(join(root, 'tsconfig.json'), ambientTypesFreeConfig);
+    writeFileSync(join(root, 'pkg/generated/x.ts'), 'export function reincluded() {}');
+    const chosen = await runCli(['graph', '--project', root, '--respect-gitignore'], env);
+    assert.equal(chosen.exitCode, 0, chosen.standardError);
+    const ids = JSON.parse(chosen.standardOutput).nodes.map((node: { id: string }) => node.id);
+    assert.ok(ids.includes('pkg/generated/x.ts#reincluded'), ids.join(','));
+    assert.ok(!ids.some((id: string) => id.startsWith('out/') || id.startsWith('pkg/build/')));
+  });
+});
