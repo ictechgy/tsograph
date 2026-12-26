@@ -19,7 +19,7 @@ import ts from 'typescript';
 import type { SourceModule } from '../source-module.ts';
 import { bump, type OrmCounts, unwrap, walk } from './orm-facts.ts';
 import { type DrizzleTable, type OrmColumn, qualifiedChannel, type TableName } from './orm-model.ts';
-import { objectMember, type OrmEvaluator, type OrmValue, type OrmValueRules, propertyNameText, UNKNOWN } from './orm-values.ts';
+import { type DrizzleSchemaSource, objectMember, type OrmEvaluator, type OrmValue, type OrmValueRules, propertyNameText, UNKNOWN } from './orm-values.ts';
 import { dynamicChannel } from '../relation-facts.ts';
 
 /** 표면 이름(계수·limitation용)이다. */
@@ -73,7 +73,7 @@ export class DrizzleCatalog {
    * 모든 export를 다시 평가해, 비용이 호출 수 × export 수가 된다. 선언 탐색이 끝난 사용 스캔에서만 묻고 그동안 평가기
    * 메모를 비우지 않으므로, 깊이 상한·순환 감지에 걸리지 않고 만든 표는 다시 계산해도 같다(걸린 표는 두지 않는다).
    */
-  private readonly relationalMemo = new Map<ts.Expression | ts.TypeNode | undefined, ReadonlyMap<string, DrizzleTable>>();
+  private readonly relationalMemo = new Map<DrizzleSchemaSource, ReadonlyMap<string, DrizzleTable>>();
   /** 프로젝트 casing(여럿이거나 비리터럴이면 undefined)이다. */
   private casing: Casing | undefined = 'none';
 
@@ -109,12 +109,13 @@ export class DrizzleCatalog {
   /**
    * 관계형 쿼리 스키마(`drizzle(c, { schema })`의 값 또는 `typeof schema` 타입)의 키 → 테이블 표다. 스키마 식·타입마다
    * 한 번만 만든다(평가 깊이 상한·순환 감지에 걸린 표만 다시 만든다). 스키마를 풀지 못하면 프로젝트의 export 이름이
-   * 유일한 테이블로 대신한다(스키마 키는 export 이름이다).
+   * 유일한 테이블로 대신한다(스키마 키는 export 이름이다). 다만 옵션을 줬는데 읽지 못한 경우(`'unknown'`)는 키가 어느 테이블인지
+   * 모르므로 빈 표다 — 쓰는 쪽이 dynamic 사실과 limitation으로 낸다.
    *
-   * @param schema 스키마 식·타입 또는 undefined
+   * @param schema 스키마 식·타입, undefined, 또는 `'unknown'`
    * @returns 키 → 테이블(읽기 전용, 호출자끼리 공유한다)
    */
-  relationalTables(schema: ts.Expression | ts.TypeNode | undefined): ReadonlyMap<string, DrizzleTable> {
+  relationalTables(schema: DrizzleSchemaSource): ReadonlyMap<string, DrizzleTable> {
     const cached = this.relationalMemo.get(schema);
     if (cached !== undefined) return cached;
     const cutoffsBefore = this.evaluator.cutoffCount;
@@ -127,14 +128,47 @@ export class DrizzleCatalog {
   /**
    * `relationalTables`의 계산 본문이다(메모 없이 스키마 값을 풀어 표를 만든다).
    *
-   * @param schema 스키마 식·타입 또는 undefined
+   * @param schema 스키마 식·타입, undefined, 또는 `'unknown'`
    * @returns 키 → 테이블
    */
-  private schemaTables(schema: ts.Expression | ts.TypeNode | undefined): ReadonlyMap<string, DrizzleTable> {
-    const value = schema === undefined ? UNKNOWN : ts.isTypeNode(schema) ? this.evaluator.typeValue(schema) : this.evaluator.valueOf(schema);
+  private schemaTables(schema: DrizzleSchemaSource): ReadonlyMap<string, DrizzleTable> {
+    if (schema === 'unknown') return this.unreadSchema();
+    if (schema === undefined) return this.exportNameIndex();
+    const value = ts.isTypeNode(schema) ? this.evaluator.typeValue(schema) : this.evaluator.valueOf(schema);
     const tables = new Map<string, DrizzleTable>();
     if (this.collectSchemaTables(value, tables, 0)) return tables;
-    return this.exportNameIndex();
+    // 스키마 객체를 찾았는데 끝까지 읽지 못했거나(선언 뒤에 바뀐 키, 풀지 못한 전개), 다시 대입·변형되는 변수로 줬으면 키가 어느
+    // 테이블인지 모른다. 값의 출처가 아예 보이지 않는 스키마(호출 결과, 타입으로만 아는 `typeof schema`)는 예전처럼 export
+    // 이름으로 대신한다.
+    const rewritten = !ts.isTypeNode(schema) && (value.kind === 'object' || this.isRewrittenBinding(schema));
+    return rewritten ? this.unreadSchema() : this.exportNameIndex();
+  }
+
+  /**
+   * 식이 다시 대입되거나 속성이 바뀌는 프로젝트 변수인지 본다(`let s = {…}; s = {…};`, `s.row = other`).
+   *
+   * @param expression 식
+   * @returns 그런 변수면 true
+   */
+  private isRewrittenBinding(expression: ts.Expression): boolean {
+    const node = unwrap(expression);
+    if (!ts.isIdentifier(node)) return false;
+    const origin = this.evaluator.binder.originOf(node);
+    const declaration = origin.kind === 'declaration' ? origin.declaration : undefined;
+    const symbol = declaration !== undefined && (ts.isVariableDeclaration(declaration) || ts.isBindingElement(declaration) || ts.isParameter(declaration)) ? this.evaluator.binder.declaredSymbol(declaration) : undefined;
+    if (symbol === undefined) return false;
+    const writes = this.evaluator.binder.writes;
+    return writes.isReassigned(symbol) || writes.isMutated(symbol) || writes.isDeeplyMutated(symbol);
+  }
+
+  /**
+   * 읽지 못한 스키마의 표(비어 있다)를 돌려주고 그 사실을 limitation으로 남긴다. `db.query.<key>`는 dynamic 사실로 나간다.
+   *
+   * @returns 빈 표
+   */
+  private unreadSchema(): ReadonlyMap<string, DrizzleTable> {
+    this.counts.namingUnverified.add(`${DRIZZLE}: drizzle() options or their schema could not be read (a reassigned variable, a later property write, an unresolved spread or a computed value); db.query keys are not tied to tables and their usage is dynamic`);
+    return new Map();
   }
 
   /**
@@ -375,6 +409,8 @@ export class DrizzleCatalog {
         continue;
       }
       const key = property.name === undefined ? undefined : propertyNameText(property.name);
+      // 선언 뒤에 바뀌는 키(`schema.row = other`)는 리터럴의 값을 믿지 않는다.
+      if (key !== undefined && this.evaluator.propertyOf(value.node, key) === null) return false;
       const member = ts.isPropertyAssignment(property) ? this.evaluator.valueOf(property.initializer)
         : ts.isShorthandPropertyAssignment(property) ? this.evaluator.valueOf(property.name) : UNKNOWN;
       if (key !== undefined && member.kind === 'drizzle-table') tables.set(key, member.table);
@@ -453,15 +489,18 @@ function drizzleDatabaseType(target: OrmValue | { readonly kind: 'global' }, nod
 }
 
 /**
- * `drizzle(client, options)`·`drizzle({ client, … })`의 옵션 객체다. 식별자는 값으로 따라간다.
+ * `drizzle(client, options)`·`drizzle({ client, … })`의 옵션 객체다. 식별자는 값으로 따라간다. 둘째 인자는 늘 옵션이므로
+ * 객체로 읽지 못하면 "옵션 없음"이 아니라 모름이다(`let opts = {…}; opts = {…}; drizzle(client, opts)`). 인자가 하나면 클라이언트·
+ * 연결 문자열일 수 있어 객체로 읽힐 때만 옵션이다.
  *
  * @param call drizzle 호출
  * @param evaluator 평가기
- * @returns 옵션 객체 또는 undefined(옵션 없음·객체 아님)
+ * @returns 옵션 객체, undefined(옵션 없음), 또는 `'unknown'`(줬지만 읽지 못함)
  */
-function drizzleOptions(call: ts.CallExpression, evaluator: OrmEvaluator): ts.ObjectLiteralExpression | undefined {
-  const argument = call.arguments.length >= 2 ? call.arguments[1] : call.arguments[0];
-  return argument === undefined ? undefined : objectOf(argument, evaluator);
+function drizzleOptions(call: ts.CallExpression, evaluator: OrmEvaluator): ts.ObjectLiteralExpression | undefined | 'unknown' {
+  const [first, second] = call.arguments;
+  if (second !== undefined) return objectOf(second, evaluator) ?? 'unknown';
+  return first === undefined ? undefined : objectOf(first, evaluator);
 }
 
 /**
@@ -485,21 +524,25 @@ function objectOf(expression: ts.Expression, evaluator: OrmEvaluator): ts.Object
  * @param evaluator 평가기
  * @returns 스키마 식 또는 undefined
  */
-function drizzleSchemaOption(call: ts.CallExpression, evaluator: OrmEvaluator): ts.Expression | undefined {
+function drizzleSchemaOption(call: ts.CallExpression, evaluator: OrmEvaluator): ts.Expression | undefined | 'unknown' {
   const options = drizzleOptions(call, evaluator);
-  // 뒤의 속성·전개가 앞을 덮는 순서로 읽는다. 풀지 못한 전개가 가릴 수 있으면 앞의 `schema`를 확정하지 않는다.
-  return options === undefined ? undefined : evaluator.propertyOf(options, 'schema') ?? undefined;
+  if (options === undefined || options === 'unknown') return options;
+  // 뒤의 속성·전개가 앞을 덮는 순서로 읽는다. 풀지 못한 전개가 가리거나 선언 뒤의 쓰기가 바꿀 수 있으면 `schema`를 모른다 —
+  // "스키마 없음"으로 읽으면 export 이름이 같은 다른 테이블로 확정하게 된다.
+  const schema = evaluator.propertyOf(options, 'schema');
+  return schema === null ? 'unknown' : schema;
 }
 
 /**
  * 옵션 객체의 `casing` 값이다.
  *
- * @param options 옵션 객체 또는 undefined
+ * @param options 옵션 객체, undefined(옵션 없음), 또는 `'unknown'`(읽지 못한 옵션)
  * @param evaluator 평가기
- * @returns casing 또는 `unknown`(풀지 못한 스프레드·비리터럴·모르는 값)
+ * @returns casing 또는 `unknown`(읽지 못한 옵션·풀지 못한 스프레드·비리터럴·모르는 값)
  */
-function casingOption(options: ts.ObjectLiteralExpression | undefined, evaluator: OrmEvaluator): Casing | 'unknown' {
+function casingOption(options: ts.ObjectLiteralExpression | undefined | 'unknown', evaluator: OrmEvaluator): Casing | 'unknown' {
   if (options === undefined) return 'none';
+  if (options === 'unknown') return 'unknown';
   const member = evaluator.propertyOf(options, 'casing');
   if (member === null) return 'unknown';
   if (member === undefined) return 'none';

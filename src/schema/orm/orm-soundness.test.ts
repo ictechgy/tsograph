@@ -266,6 +266,86 @@ test('Drizzle: 먼저 끝나는 갈래가 있는 이름 생성기는 dynamic이�
   ]);
 });
 
+test('nullish일 수 있는 왼쪽의 대체값과 다시 대입한 구조 분해 변수로 이름을 확정하지 않는다', () => {
+  // 실제 Drizzle 0.44.0(재검토 H8): `live`와 `after`다. 예전에는 조건식의 nullish 갈래를 버려 `old`를, 구조 분해 초기값의 `before`를 냈다.
+  const lines = names({
+    'src/a.ts': [
+      "import { pgTable, text } from 'drizzle-orm/pg-core';",
+      "const maybe = false ? 'old' : null;",
+      "export const t1 = pgTable(maybe ?? 'live', { id: text() });",
+      "let { table } = { table: 'before' };",
+      "table = 'after';",
+      'export const t2 = pgTable(table, { id: text() });',
+      "let late: string | undefined = 'first';",
+      'late = undefined;',
+      "export const t3 = pgTable(late || 'second', { id: text() });",
+      // 양쪽이 같은 값이면 그 값이고, nullish일 수 없는 왼쪽과 다시 대입하지 않은(또는 같은 값으로만 대입한) 구조 분해는 그대로 읽는다.
+      "const same = process.env.X ? 'same_t' : undefined;",
+      "export const t4 = pgTable(same ?? 'same_t', { id: text() });",
+      "const known = 'known_t';",
+      "export const t5 = pgTable(known ?? 'unused', { id: text() });",
+      "const { kept } = { kept: 'kept_t' };",
+      'export const t6 = pgTable(kept, { id: text() });',
+      "let { again } = { again: 'again_t' };",
+      "again = 'again_t';",
+      'export const t7 = pgTable(again, { id: text() });',
+      '',
+    ].join('\n'),
+  });
+  assert.deepEqual(lines.filter((line) => !line.endsWith(' dyn')), ['same_t', 'same_t.id', 'known_t', 'known_t.id', 'kept_t', 'kept_t.id', 'again_t', 'again_t.id']);
+  assert.equal(lines.filter((line) => line.endsWith(' dyn')).length, 3);
+});
+
+test('Drizzle: 읽지 못한 drizzle() 옵션·schema는 "없음"이 아니라 모름이라 export 이름으로 대신하지 않는다', () => {
+  const schema = "import { pgTable, text } from 'drizzle-orm/pg-core';\nexport const row = pgTable('decoy', { id: text() });\nexport const actual = pgTable('live', { id: text() });\n";
+  const usage = (setup: readonly string[]): string[] => {
+    const result = extractProject({
+      'src/schema.ts': schema,
+      'src/db.ts': ["import { drizzle } from 'drizzle-orm/node-postgres';", "import { actual } from './schema';", 'declare const client: any;', ...setup, 'export async function run() { return db.query.row.findMany(); }', ''].join('\n'),
+    });
+    const lines = usrLines(result).filter((line) => line.startsWith('src/db.ts')).map((line) => line.slice(line.indexOf(' ') + 1));
+    return [...lines, ...result.limitations.filter((line) => line.includes('drizzle() options or their schema could not be read')).map(() => 'unread')];
+  };
+  // 실제(재검토 H9): `db.query.row`는 `live`다. 예전에는 읽지 못한 옵션을 "스키마 없음"으로 보고 export 이름 `row`의 `decoy`를 냈다.
+  const unknown = ['db.query.row dyn @src/db.ts#run', 'unread'];
+  assert.deepEqual(usage(['const opts = { schema: { row: actual } };', 'opts.schema = { row: actual };', 'const db = drizzle(client, opts);']), unknown);
+  assert.deepEqual(usage(['let opts = { schema: { row: actual } };', 'opts = { schema: { row: actual } };', 'const db = drizzle(client, opts);']), unknown);
+  assert.deepEqual(usage(['declare function build(): any;', 'const db = drizzle(client, build());']), unknown);
+  assert.deepEqual(usage(['let tables = { row: actual };', 'tables = { row: actual };', 'const db = drizzle(client, { schema: tables });']), unknown);
+  assert.deepEqual(usage(['const tables: Record<string, unknown> = { row: actual };', 'tables.row = actual;', 'const db = drizzle(client, { schema: tables });']), unknown);
+  // 바뀌지 않는 옵션은 그대로 읽고, 옵션이 없거나 값의 출처가 보이지 않는 스키마는 예전처럼 export 이름으로 찾는다.
+  assert.deepEqual(usage(['const opts = { schema: { row: actual } };', 'const db = drizzle(client, opts);']), ['live @src/db.ts#run']);
+  assert.deepEqual(usage(['const db = drizzle(client);']), ['decoy @src/db.ts#run']);
+  assert.deepEqual(usage(['declare function load(): any;', 'const db = drizzle(client, { schema: load() });']), ['decoy @src/db.ts#run']);
+});
+
+test('TypeORM·Sequelize: 다시 대입해 읽지 못한 옵션 변수로 entityPrefix·freezeTableName이 없다고 확정하지 않는다', () => {
+  // 실제 TypeORM 0.3.26(재검토 H9): `p_rows`다. 예전에는 옵션을 읽지 못하면 접두사 없는 `rows`를 냈다.
+  const typeorm = (options: readonly string[]): { lines: string[]; limited: boolean } => {
+    const result = extractProject({ 'src/a.ts': [typeormImport, "@Entity('rows') export class Row { @PrimaryColumn() id!: number; }", ...options, 'export const ds = new DataSource(options);', ''].join('\n') });
+    return { lines: usrLines(result).map((line) => line.slice(line.indexOf(' ') + 1)), limited: result.limitations.some((line) => line.includes('typeorm: DataSource options could not be read')) };
+  };
+  const literal = "{ type: 'postgres', entities: [Row], entityPrefix: 'p_' }";
+  assert.deepEqual(typeorm([`let options: any = ${literal};`, `options = ${literal};`]), { lines: ["Entity('rows') class Row dyn @src/a.ts#model:Row"], limited: true });
+  assert.deepEqual(typeorm(['declare function load(): any;', 'const options = load();']), { lines: ["Entity('rows') class Row dyn @src/a.ts#model:Row"], limited: true });
+  assert.deepEqual(typeorm([`const options: any = ${literal};`]), { lines: ['p_rows @src/a.ts#model:Row', 'p_rows.id @src/a.ts#model:Row.id'], limited: false });
+  // 실제 Sequelize 6.37.7: `Pet`이다. 예전에는 읽지 못한 생성자 옵션을 건너뛰어 기본 복수형 `Pets`를 냈다.
+  const sequelize = (construct: readonly string[]): string[] => {
+    const result = extractProject({ 'src/a.ts': ["import { Sequelize, DataTypes } from 'sequelize';", ...construct, "export const Pet = sequelize.define('Pet', { name: DataTypes.STRING });", ''].join('\n') });
+    return usrLines(result).map((line) => line.slice(line.indexOf(' ') + 1, line.lastIndexOf(' @'))).filter((line) => !line.includes('.'));
+  };
+  const frozen = '{ define: { freezeTableName: true } }';
+  assert.deepEqual(sequelize([`let options: any = ${frozen};`, `options = ${frozen};`, "const sequelize = new Sequelize('sqlite::memory:', options);"]), ['sequelize model Pet dyn']);
+  assert.deepEqual(sequelize(['declare function load(): any;', "const sequelize = new Sequelize('db', 'user', 'pass', load());"]), ['sequelize model Pet dyn']);
+  assert.deepEqual(sequelize(['declare const config: any;', 'const sequelize = new Sequelize(config);']), ['sequelize model Pet dyn']);
+  // 읽을 수 있는 옵션, 옵션 없는 생성자, 문자열임이 보이는 인자는 그대로다.
+  assert.deepEqual(sequelize([`const options: any = ${frozen};`, "const sequelize = new Sequelize('sqlite::memory:', options);"]), ['Pet']);
+  assert.deepEqual(sequelize(["const sequelize = new Sequelize('sqlite::memory:');"]), ['Pets']);
+  assert.deepEqual(sequelize(['const sequelize = new Sequelize(process.env.DATABASE_URL as string);']), ['Pets']);
+  assert.deepEqual(sequelize(['declare const config: any;', 'const sequelize = new Sequelize(config.database, config.username, config.password);']), ['Pets']);
+  assert.deepEqual(sequelize(["const sequelize = new Sequelize('db', process.env.DB_USER!);"]), ['Pets']);
+});
+
 test('import x = require()만 쓰는 프로젝트도 ORM 단계를 연다', () => {
   // 예전에는 다른 지원 패키지 import가 하나도 없으면 ORM 단계를 건너뛰어 사실도 limitation도 없었다.
   const files = { 'src/a.ts': "import core = require('drizzle-orm/sqlite-core');\nexport const b = core.sqliteTable('b_rows', { id: core.integer() });\n" };

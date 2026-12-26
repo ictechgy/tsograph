@@ -22,7 +22,9 @@ Prisma 규칙은 [README](../README.ko.md#tsograph-schema)에 있다. 출력은 
   그 변수는 모르는 값이다(SQL 리터럴 자체의 관계는 그대로 내고 호출 인자는 dynamic 사실로 낸다). 객체 리터럴을 담은
   변수의 속성을 선언 뒤에 바꾸면(`T.u = 'b'`, `Object.assign(T, …)`, 별칭·프로젝트 함수의 매개변수를 통한 쓰기) 그
   속성은 리터럴의 값으로 읽지 않는다. `left ?? right`·`left || right`는 왼쪽이 `null`·`undefined` 리터럴이면 오른쪽,
-  왼쪽을 알면 왼쪽이다. 왼쪽을 모를 때 오른쪽이 이름을 정하는 값(문자열·객체·테이블 등)이면 확정하지 않고
+  왼쪽을 알면 왼쪽이다. 단 아는 왼쪽이 nullish일 수 있으면(`const maybe = flag ? 'old' : null`처럼 nullish 갈래가 있는
+  조건식, 그런 값을 받은 변수) 오른쪽도 결과일 수 있어 두 값이 같을 때만 그 값이다(`maybe ?? 'live'`는 dynamic). 구조
+  분해로 만든 변수(`let { table } = { table: 'before' }; table = 'after';`)도 다시 대입하면 같은 규칙을 따른다. 왼쪽을 모를 때 오른쪽이 이름을 정하는 값(문자열·객체·테이블 등)이면 확정하지 않고
   (`process.env.TABLE ?? 'defaults'`는 dynamic), 클라이언트·저장소 같은 수신자면 오른쪽으로 읽는다
   (`globalThis.pool ?? new Pool()`).
 - **이름 해석 단계는 관련 패키지가 있을 때만 돈다.** 소스가 아래 패키지 중 하나를 import·require(`import x =
@@ -84,7 +86,10 @@ tsograph는 기본 스키마(`public`)를 추측하지 않는다.
   첫 인자가 테이블일 때만. `insert(t).values({…})`·`update(t).set({…})`의 키는 컬럼. `t.column` 접근은 컬럼.
   `db.query.<key>.findMany/findFirst`: `<key>`는 `drizzle(…, { schema })`의 스키마 키(모듈 이름공간·객체·스프레드,
   또는 `NodePgDatabase<typeof schema>` 같은 타입 인자)이고, 스키마를 풀지 못하면 이름이 유일한 테이블 변수로 찾는다
-  (스키마 키는 export 이름이다). `columns` 키는 컬럼, `with` 키는 `relations(table, ({ one, many }) => …)`의 대상
+  (스키마 키는 export 이름이다). 다만 옵션·스키마를 **줬는데 읽지 못한** 경우는 "스키마 없음"이 아니다: `drizzle(client,
+  opts)`의 둘째 인자를 객체로 읽지 못함(다시 대입한 변수, 호출 결과), 선언 뒤에 쓴 `opts.schema = …`·풀지 못한 전개가
+  가린 `schema`, 다시 대입·변형한 변수나 끝까지 읽지 못한 객체로 준 스키마는 키를 export 이름으로 대신하지 않고
+  dynamic 사실과 `orm-naming-unverified:`로 낸다(읽지 못한 옵션은 `casing`도 모른다). `columns` 키는 컬럼, `with` 키는 `relations(table, ({ one, many }) => …)`의 대상
   테이블(중첩 포함). 모르는 키는 dynamic, 수신자를 증명하지 못한 `x.query.k.findMany`는 `unresolved-orm-receivers:`.
 - **`sql` 태그**: 보간이 테이블이면 `"schema"."table"`, 컬럼이면 `"table"."column"`, `sql.raw('…')`는 원문,
   `sql.identifier('…')`는 인용 이름, `sql.empty()`는 빈 문자열, 중첩 `sql\`…\``는 펼치고 나머지는 바인드 파라미터 `?`다
@@ -124,6 +129,8 @@ tsograph는 기본 스키마(`public`)를 추측하지 않는다.
   그대로 두므로 정적으로 낸다. 여러 DataSource의 `entityPrefix`가 다르거나 비리터럴이면 테이블 이름은 dynamic이고,
   스키마가 다르면 한정하지 않는다. `namingStrategy`·`entityPrefix`를 풀지 못한 전개나 선언 뒤의 속성 쓰기
   (`options.entityPrefix = …`)가 정할 수 있으면 사용자 전략이 있는 것처럼 다룬다(테이블 dynamic, 명시 컬럼만).
+  DataSource 옵션 인자 자체를 객체로 읽지 못해도(다시 대입한 변수, 호출 결과) 같다 — "옵션 없음"으로 보고 접두사 없는
+  기본 이름을 내지 않는다.
   `TypeOrmModule.forRootAsync`의 `useFactory`(식 본문·블록·메서드 축약형의 반환 객체를 읽는다)를 풀지 못하면 기본
   전략을 가정하고 limitation에 남긴다.
 - **사용**: 저장소(`getRepository(User)`·`x.getRepository(User)`·`Repository<User>`·`@InjectRepository(User)`·
@@ -149,7 +156,9 @@ tsograph는 기본 스키마(`public`)를 추측하지 않는다.
   그래도 정적으로 낸다. 모델·전역 옵션 가운데 이름에 영향을 주는 값이 **있지만 읽지 못하면**(`tableName:
   process.env.T`, `underscored: flag`, 선언 뒤에 바꾼 옵션 객체) "지정하지 않음"으로 보지 않는다: 그 모델의 파생 이름을
   내지 않고(`tableName`·`schema`를 읽었으면 테이블만 낸다) 읽지 못한 `field`의 컬럼, 읽지 못한 `as`·`foreignKey`로 만든
-  외래 키도 내지 않는다.
+  외래 키도 내지 않는다. 생성자의 옵션 자리(인자 하나면 그 인자, 둘이면 둘째, 셋 이상이면 넷째)에 준 값을 객체로 읽지
+  못하고 문자열임이 구문으로 보이지도 않으면(다시 대입한 변수, 호출 결과, `new Sequelize(config)`) 전역 `define`을
+  모르는 것으로 본다(`process.env.X`·문자열 리터럴·템플릿·`as string` 같은 연결 문자열 인자는 옵션이 아니다).
 - **테이블**: `tableName`, 없으면 `freezeTableName ? modelName : underscoredIf(pluralize(modelName), underscored)`.
   `pluralize`·`singularize`는 inflection 1.13.4의 규칙 데이터(`uncountable_words`·`plural_rules`·`singular_rules`,
   `src/schema/orm/inflection-rules.ts`에 스크립트로 옮김)와 `_apply_rules`를, `underscore`는 inflection `underscore`를,

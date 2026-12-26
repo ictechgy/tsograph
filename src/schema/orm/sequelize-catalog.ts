@@ -160,7 +160,9 @@ export class SequelizeCatalog {
     const seen = new Map<string, SequelizeModelOptions>();
     for (const node of constructions) {
       if (!isSequelizeClass(this.evaluator.valueOf(node.expression))) continue;
-      const options = lastObjectArgument(node.arguments ?? [], this.evaluator);
+      const options = constructorOptions(node.arguments ?? [], this.evaluator);
+      // 옵션을 줬는데 읽지 못했으면(다시 대입한 변수, 호출 결과) `define`이 있을 수 있어 기본값으로 확정하지 않는다.
+      if (options === 'unknown') return this.unverifiedDefine();
       const define = options === undefined ? undefined : this.evaluator.propertyOf(options, 'define');
       const value = define === undefined || define === null ? undefined : this.evaluator.valueOf(define);
       const read = value?.kind === 'object' ? this.readOptions(value.node).verified : define === undefined ? {} : undefined;
@@ -713,18 +715,65 @@ function associateTargetName(parent: ts.PropertyAssignment | ts.BinaryExpression
 }
 
 /**
- * 인자 중 마지막 객체(리터럴 또는 const)다.
+ * `new Sequelize(…)`의 옵션 객체다. Sequelize 6 생성자는 인자 수로 옵션 자리를 정한다: 하나면 그 인자(객체일 때), 둘이면
+ * 둘째(`(uri, options)`, 객체일 때), 셋 이상이면 넷째(`(database, username, password, options)`)다. 옵션 자리의 인자를 객체로
+ * 읽지 못했고 문자열임이 구문으로 보이지도 않으면 "옵션 없음"이 아니라 모름이다.
  *
  * @param args 인자 목록
  * @param evaluator 평가기
- * @returns 객체 리터럴 또는 undefined
+ * @returns 객체 리터럴, undefined(옵션 없음), 또는 `'unknown'`(줬지만 읽지 못함)
  */
-function lastObjectArgument(args: readonly ts.Expression[], evaluator: OrmEvaluator): ts.ObjectLiteralExpression | undefined {
+function constructorOptions(args: readonly ts.Expression[], evaluator: OrmEvaluator): ts.ObjectLiteralExpression | undefined | 'unknown' {
+  const slot = args.length >= 3 ? args[3] : args[args.length - 1];
+  if (slot !== undefined) {
+    const value = evaluator.valueOf(slot);
+    if (value.kind === 'object') return value.node;
+    if (value.kind !== 'string' && !looksLikeString(slot, 0)) return 'unknown';
+  }
+  // 옵션 자리가 비었거나 문자열이면, 예전처럼 다른 자리의 객체 인자를 옵션으로 읽는다(`(database, username, { … })`).
   for (let index = args.length - 1; index >= 0; index--) {
     const value = evaluator.valueOf(args[index]!);
     if (value.kind === 'object') return value.node;
   }
   return undefined;
+}
+
+/**
+ * 식이 문자열임이 구문으로 보이는지 본다: 문자열·템플릿 리터럴, `+` 연결, `process.env.X`·`import.meta.env.X`, `String(…)`,
+ * 양쪽이 모두 그런 `??`·`||`, `as string`, 그리고 `: string`으로 선언했거나 그런 식을 초기값으로 가진 `const`다. 연결 URI·
+ * 비밀번호 같은 인자를 읽지 못한 옵션 객체와 구별하는 데 쓴다.
+ *
+ * @param expression 식
+ * @param depth 따라간 깊이
+ * @returns 문자열로 보이면 true
+ */
+function looksLikeString(expression: ts.Expression, depth: number): boolean {
+  let node = expression;
+  while (ts.isParenthesizedExpression(node) || ts.isNonNullExpression(node) || ts.isSatisfiesExpression(node)) node = node.expression;
+  if (depth > 4) return false;
+  if (ts.isStringLiteralLike(node) || ts.isTemplateExpression(node)) return true;
+  if (ts.isAsExpression(node)) return node.type.kind === ts.SyntaxKind.StringKeyword || looksLikeString(node.expression, depth + 1);
+  if (ts.isBinaryExpression(node)) {
+    const operator = node.operatorToken.kind;
+    if (operator === ts.SyntaxKind.PlusToken) return looksLikeString(node.left, depth + 1) || looksLikeString(node.right, depth + 1);
+    const fallback = operator === ts.SyntaxKind.QuestionQuestionToken || operator === ts.SyntaxKind.BarBarToken;
+    return fallback && looksLikeString(node.left, depth + 1) && looksLikeString(node.right, depth + 1);
+  }
+  if (ts.isCallExpression(node)) return ts.isIdentifier(node.expression) && node.expression.text === 'String';
+  if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) return isEnvironmentObject(node.expression);
+  return false;
+}
+
+/**
+ * 식이 환경 변수 객체(`process.env`, `import.meta.env`)인지 본다. 그 속성은 문자열(또는 undefined)이다.
+ *
+ * @param expression 식
+ * @returns 맞으면 true
+ */
+function isEnvironmentObject(expression: ts.Expression): boolean {
+  if (!ts.isPropertyAccessExpression(expression) || expression.name.text !== 'env') return false;
+  const owner = expression.expression;
+  return (ts.isIdentifier(owner) && owner.text === 'process') || (ts.isMetaProperty(owner) && owner.name.text === 'meta');
 }
 
 /** 전역 define을 확정하지 못했을 때 모델 자신의 옵션만으로 만든 부분 옵션 표식이다. */

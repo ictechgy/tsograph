@@ -403,11 +403,20 @@ export class TypeormCatalog {
    */
   private namingOptions(optionObjects: readonly (ts.Expression | undefined)[]): NamingOptions {
     const all: NamingOptions[] = [];
+    let custom = false;
     for (const expression of optionObjects) {
-      const value = expression === undefined ? undefined : this.evaluator.valueOf(expression);
-      if (value?.kind === 'object') all.push(this.readNaming(value.node));
+      if (expression === undefined) continue;
+      const value = this.evaluator.valueOf(expression);
+      if (value.kind === 'object') {
+        const read = this.readNaming(value.node);
+        custom ||= read.custom;
+        all.push(read);
+        continue;
+      }
+      // 옵션을 줬는데 읽지 못했으면(다시 대입한 변수, 호출 결과) "옵션 없음"이 아니다: namingStrategy·entityPrefix가 있을 수 있다.
+      this.counts.namingUnverified.add(`${TYPEORM}: DataSource options could not be read (a reassigned variable, a call result or another computed value); namingStrategy and entityPrefix are unknown, so only explicitly named columns are emitted and table names are dynamic`);
+      all.push({ custom: true, prefix: undefined, schema: undefined });
     }
-    const custom = all.some((options) => options.custom);
     if (custom) {
       this.counts.namingUnverified.add(`${TYPEORM}: a custom namingStrategy is configured; only explicitly named tables and columns are emitted, other table names are dynamic`);
     }
@@ -415,7 +424,7 @@ export class TypeormCatalog {
     if (prefixes.size > 1) this.counts.namingUnverified.add(`${TYPEORM}: DataSource options disagree on entityPrefix; table names are dynamic`);
     const schemas = new Set(all.map((options) => options.schema));
     return {
-      custom,
+      custom: all.some((options) => options.custom),
       prefix: prefixes.size === 0 ? '' : prefixes.size === 1 ? [...prefixes][0] : undefined,
       schema: schemas.size === 1 ? [...schemas][0] : undefined,
     };

@@ -26,8 +26,8 @@ export type OrmValue =
   | { readonly kind: 'drizzle-creator'; readonly rename: ((name: string) => string) | undefined }
   | { readonly kind: 'drizzle-table'; readonly table: DrizzleTable }
   /** `schema`는 관계형 쿼리 스키마를 주는 식(`drizzle(c, { schema })`) 또는 타입 인자(`typeof schema`)다. */
-  | { readonly kind: 'drizzle-db'; readonly schema: ts.Expression | ts.TypeNode | undefined }
-  | { readonly kind: 'drizzle-query'; readonly schema: ts.Expression | ts.TypeNode | undefined }
+  | { readonly kind: 'drizzle-db'; readonly schema: DrizzleSchemaSource }
+  | { readonly kind: 'drizzle-query'; readonly schema: DrizzleSchemaSource }
   | { readonly kind: 'typeorm-entity'; readonly entity: TypeormEntity }
   | { readonly kind: 'typeorm-repository'; readonly entity: TypeormEntity }
   | { readonly kind: 'typeorm-manager' }
@@ -600,9 +600,33 @@ export class OrmEvaluator {
     const left = this.valueOf(expression.left);
     const isLogicalOr = expression.operatorToken.kind === ts.SyntaxKind.BarBarToken;
     if (left.kind === 'string' && left.value === '' && isLogicalOr) return this.valueOf(expression.right);
-    if (left.kind !== 'unknown') return left;
+    // 왼쪽이 `cond ? 'old' : null`처럼 nullish일 수 있으면 오른쪽도 결과일 수 있다: 두 값이 같을 때만 그 값이다.
+    if (left.kind !== 'unknown') return this.mayBeNullish(expression.left, 0) ? sameValue([left, this.valueOf(expression.right)]) : left;
     const right = this.valueOf(expression.right);
     return NAMING_KINDS.has(right.kind) ? UNKNOWN : right;
+  }
+
+  /**
+   * 식이 `null`·`undefined`가 될 수 있는지 구문으로 본다: nullish 리터럴, nullish 갈래가 있는 조건식, 오른쪽이 nullish일 수 있는
+   * `??`·`||`, 그런 식을 초기값·대입값으로 가진 변수다. 조건식의 값({@link literalValue})은 nullish 갈래를 빼고 읽으므로,
+   * 대체식(`??`·`||`)은 이것으로 빠진 갈래를 되살린다.
+   *
+   * @param expression 식
+   * @param depth 변수·갈래를 따라간 깊이
+   * @returns nullish일 수 있으면 true(깊이 상한을 넘으면 그럴 수 있다고 본다)
+   */
+  private mayBeNullish(expression: ts.Expression, depth: number): boolean {
+    const node = skipExpressionWrappers(expression);
+    if (depth > 8 || isNullish(node)) return true;
+    if (ts.isConditionalExpression(node)) return this.mayBeNullish(node.whenTrue, depth + 1) || this.mayBeNullish(node.whenFalse, depth + 1);
+    if (ts.isBinaryExpression(node) && isFallbackOperator(node.operatorToken.kind)) return this.mayBeNullish(node.right, depth + 1);
+    if (!ts.isIdentifier(node)) return false;
+    const origin = this.binder.originOf(node);
+    const declaration = origin.kind === 'declaration' ? origin.declaration : undefined;
+    if (declaration === undefined || !ts.isVariableDeclaration(declaration) || declaration.initializer === undefined) return false;
+    const symbol = this.binder.declaredSymbol(declaration);
+    const assigned = symbol === undefined ? [] : this.binder.writes.writes(symbol)?.assignments ?? [];
+    return [declaration.initializer, ...assigned.map((assignment) => assignment.right)].some((value) => this.mayBeNullish(value, depth + 1));
   }
 
   /**
@@ -945,6 +969,20 @@ export class OrmEvaluator {
    * @returns 값
    */
   private bindingElementValue(element: ts.BindingElement): OrmValue {
+    const destructured = this.destructuredValue(element);
+    // `let { table } = { table: 'before' }; table = 'after';`: 구조 분해로 만든 지역 변수도 다시 대입될 수 있다.
+    const symbol = this.binder.declaredSymbol(element);
+    if (symbol === undefined || !this.binder.writes.isReassigned(symbol)) return destructured;
+    return this.reassignedValue(destructured, this.binder.writes.writes(symbol));
+  }
+
+  /**
+   * 구조 분해 원소가 선언될 때 받는 값이다(그 뒤의 대입은 보지 않는다).
+   *
+   * @param element 구조 분해 원소
+   * @returns 값
+   */
+  private destructuredValue(element: ts.BindingElement): OrmValue {
     const pattern = element.parent;
     const owner = pattern.parent;
     if (!ts.isObjectBindingPattern(pattern)) return UNKNOWN;
@@ -1121,6 +1159,12 @@ function skipExpressionWrappers(expression: ts.Expression): ts.Expression {
 }
 
 /**
+ * Drizzle 관계형 쿼리 스키마의 출처다: 스키마 식·타입, 없음(undefined), 또는 `'unknown'`(옵션을 줬지만 읽지 못함 — 변수에 다시
+ * 대입한 옵션, 선언 뒤에 쓴 `schema` 속성, 풀지 못한 전개). `'unknown'`은 "스키마 없음"이 아니므로 export 이름으로 대신하지 않는다.
+ */
+export type DrizzleSchemaSource = ts.Expression | ts.TypeNode | undefined | 'unknown';
+
+/**
  * 여러 값이 모두 같은 대상이면 그 값, 아니면 unknown이다(하나라도 모르면 unknown).
  *
  * @param values 값 목록
@@ -1174,9 +1218,9 @@ function sameTarget(left: OrmValue, right: OrmValue): boolean {
  * @param right 오른쪽 스키마 출처
  * @returns 같으면 true
  */
-function sameSchemaSource(left: ts.Expression | ts.TypeNode | undefined, right: ts.Expression | ts.TypeNode | undefined): boolean {
+function sameSchemaSource(left: DrizzleSchemaSource, right: DrizzleSchemaSource): boolean {
   if (left === right) return true;
-  if (left === undefined || right === undefined) return false;
+  if (left === undefined || right === undefined || left === 'unknown' || right === 'unknown') return false;
   return left.getSourceFile() === right.getSourceFile() && left.getText() === right.getText();
 }
 

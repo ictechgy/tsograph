@@ -67,6 +67,18 @@
   이제 `for`·`for…of`·`for…in` 머리의 변수도 지역 바인딩이고, `const require = createRequire(…)`는 `createRequire`가
   `module`·`node:module`에서 온 것(`import { createRequire }`, 기본·네임스페이스 가져오기의 `.createRequire`,
   `require('module')`)일 때만 로더다.
+- schema(ORM): nullish일 수 있는 왼쪽의 대체값과 다시 대입한 구조 분해 변수를 초기값으로 확정하던 문제를 고쳤다(재검토 H8).
+  `const maybe = false ? 'old' : null; pgTable(maybe ?? 'live', …)`는 `old`를, `let { table } = { table: 'before' };
+  table = 'after'; pgTable(table, …)`는 `before`를 냈다(실제 `live`·`after`). 이제 `??`·`||`의 아는 왼쪽이 nullish일 수 있으면
+  오른쪽과 같은 값일 때만 그 값이고, 구조 분해로 만든 변수도 쓰기 색인으로 재대입을 본다.
+- schema(ORM): 줬지만 읽지 못한 옵션을 "옵션 없음"으로 처리해 다른 이름을 확정하던 문제를 고쳤다(재검토 H9, 회귀). Drizzle은
+  `const opts = { schema: { row: actual } }; opts.schema = { row: actual }; drizzle(client, opts)`의 `db.query.row`를 export 이름이
+  같은 다른 테이블(`decoy`)로 냈고, TypeORM은 다시 대입한 DataSource 옵션 변수의 `entityPrefix: 'p_'`를 잃어 `rows`를, Sequelize는
+  다시 대입한 생성자 옵션의 `define.freezeTableName`을 잃어 `Pets`를 냈다. 이제 세 곳 모두 "읽지 못함"을 쓰는 자리까지 전한다:
+  Drizzle은 키를 export 이름으로 대신하지 않고 dynamic 사실로, TypeORM·Sequelize는 테이블 이름을 dynamic으로 내며
+  `orm-naming-unverified:`를 남긴다. 바뀌는 동작: `new DataSource(loadOptions())`·`new Sequelize(config)`처럼 옵션 자리의 값을
+  객체로 읽지 못하는 프로젝트는 기본 이름을 정적 사실로 내지 않는다(`process.env.X`·문자열 리터럴 같은 연결 문자열 인자와 옵션이
+  없는 생성자는 그대로다).
 - routes(Fastify): 최상위 `await` 뒤에 쓴 skip-override를 그보다 앞선 등록에 소급해 접두사 없는 경로로 확정하던 문제를 고쳤다
   (재검토 H4). `app.register(routes, { prefix: '/v1' }); await app.ready(); fp(routes);`는 `ready()`에서 플러그인이 캡슐화된 채
   실행돼 `/v1/x`인데 `/x`를 냈다(`routes[Symbol.for('skip-override')] = true`도 같다). 이제 `await` 뒤의 쓰기는 같은 파일의 모듈
