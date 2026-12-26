@@ -91,6 +91,18 @@
   delegate 이름이 여러 스키마에 걸리면 파일이 속한 패키지(스키마를 찾은 디렉터리 중 가장 깊은 곳)의 스키마로 정한다. 다른
   패키지 밖의 소스가 그 패키지 안을 가져오거나(상대·`paths` import, package.json 이름, generator output) 다른 스키마의
   generator output을 읽지 못하면 좁히지 않고 dynamic으로 둔다. MongoDB 패키지 안의 같은 호출은 사실로 내지 않는다.
+- change: 현재 디렉터리가 실행 중인 Node를 담고 있으면 그 아래의 git을 고르던 예외를 파일 시스템 루트로 좁혔다(재검토 M3).
+  Node를 vendoring한 작업 공간이나 홈 디렉터리에서 실행하면 `./tools/bin/git` 같은 심은 실행 파일도 골랐다. 이제 현재
+  디렉터리가 `/`·`C:\`일 때만 현재 디렉터리 검사를 건너뛴다(저장소 안의 git은 어느 경우에도 고르지 않는다). 바뀌는 동작:
+  git이 현재 디렉터리 아래에만 있으면(예: 홈 디렉터리에서 실행하고 git이 `~/…/bin`에만 있는 경우) "trusted Git executable
+  unavailable"로 거부하므로 다른 디렉터리에서 실행해야 한다.
+- change: 바이트를 싣지 않은 큰 파일의 변경이 `contentDigest`와 작업 트리 안정성 검사에 반영되지 않던 문제를 고쳤다
+  (재검토 M4). TS 파일 하나와 5 MiB `data.bin`에서 자산만 바꾸면 `changes`는 modified인데 양쪽 `contentDigest`가 같았고,
+  두 번 읽는 사이에 자산이 바뀌어도 알지 못했다. 이제 digest에 싣지 않은 파일의 경로와 Git blob id(정렬)를 더한다. 큰 파일이
+  없는 캡처의 digest 값은 그대로다.
+- change: 캡처 시간 상한을 git 호출에만 적용하던 문제를 고쳤다(재검토 M5). 일반 작업 트리는 `ls-files` 뒤에 git 호출이 없어
+  파일 읽기가 120초를 넘겨도 캡처가 성공했다. 이제 작업 트리 파일마다, 큰 파일을 해시하는 조각마다, 캡처를 돌려주기 직전에
+  상한을 확인하고 넘으면 종료 코드 2다.
 - routes(Next): 내보낸 설정 객체를 별칭이나 `module['exports']`로 고친 쓰기를 놓쳐 옛 `basePath`로 경로를 확정하던 문제를
   고쳤다(재검토 M2). `module.exports = { basePath: '/old' }; const cfg = module.exports; cfg.basePath = '/new'`와
   `module['exports'].basePath = '/new'`가 `/old`를 냈다. 이제 내보낸 객체(`module.exports`·`module['exports']`·`exports`와

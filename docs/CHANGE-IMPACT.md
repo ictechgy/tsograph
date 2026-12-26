@@ -36,14 +36,16 @@ skip-worktree)은 작업 트리에 없어도 삭제로 보지 않고 인덱스�
 캡처를 실체화한 임시 디렉터리의 조상에 있는 `node_modules`(예: `$TMPDIR/node_modules/@types`)는 분석 대상과 무관하므로
 거부하지 않고 없는 것으로 본다.
 
-git은 프로젝트 밖(그리고 현재 디렉터리 밖 — 현재 디렉터리가 실행 중인 Node를 담고 있는 `/` 같은 경우는 예외)의 절대 PATH
-항목에서만 고른다. 호출마다 상속된 `GIT_*`를 지우고 `GIT_ALLOW_PROTOCOL=""`·`GIT_CONFIG_NOSYSTEM=1`·
+git은 프로젝트 밖(그리고 현재 디렉터리 밖 — 현재 디렉터리가 파일 시스템 루트 `/`·`C:\`일 때만 예외다. 그 밖의 현재
+디렉터리는 실행 중인 Node를 담고 있어도 그 아래의 git을 고르지 않는다)의 절대 PATH 항목에서만 고른다. 호출마다 상속된 `GIT_*`를 지우고 `GIT_ALLOW_PROTOCOL=""`·`GIT_CONFIG_NOSYSTEM=1`·
 `GIT_CEILING_DIRECTORIES`·`-c protocol.allow=never`·`-c core.hooksPath=/dev/null`·`-c core.fsmonitor=false`를 주며,
 `rev-parse --show-toplevel`이 `--project`와 같은 디렉터리인지 확인한다(하위 디렉터리의 빈 `.git`으로 부모 저장소를 쓰지 않는다).
 blob은 `ls-tree`·`ls-files`가 돌려준 id만 stdin으로 넘기는 `git cat-file --batch` 한 번으로 읽고, before·after가 공유하는 id는
 다시 읽지 않는다. git 호출 하나는 60초, 캡처 하나는 120초 안에 끝나야 하며 넘으면 SIGKILL로 끊고 종료 코드 2다.
+캡처 상한은 git 호출뿐 아니라 작업 트리 파일을 읽고 해시하는 동안과 캡처를 돌려주기 직전에도 확인한다.
 이전 시점의 외부 의존성은 설치하지 않으므로 각 snapshot의 `limitations`를 읽어야 한다. 선언 없는 설정/API/DB 계약 변경은
 `unmappedFiles`에 남을 수 있고 그 런타임 영향은 알 수 없다. 작업 트리는 두 번 읽어 내용이 같을 때만 분석하지만
+(`contentDigest`는 실은 파일의 경로·바이트와, 바이트를 싣지 않은 큰 파일의 경로·Git blob id를 함께 해시한다)
 파일 시스템의 원자적 snapshot은 아니다. 분석 뒤 새 편집은 새로 분석해야 한다.
 
 기존 `impact <id> --project ...`와 `--graph-file`은 한쪽 그래프 탐색 형식 그대로다. 새 보고서를 기존 Isthmus

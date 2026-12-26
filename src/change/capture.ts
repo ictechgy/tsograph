@@ -55,30 +55,34 @@ function isInsideRoot(path: string, root: string): boolean {
  * 호출자가 넘긴 루트 표기를 믿지 않고 여기서 정규화한다.
  *
  * 현재 디렉터리 아래 어디에 있든(`./tools/bin/git`) 고르지 않는다. 현재 디렉터리는 흔히 분석 대상 저장소나 그 상위
- * 작업 공간이기 때문이다. 다만 현재 디렉터리가 실행 중인 Node 자체를 담고 있으면(`/`, 홈 디렉터리) 그곳은 이 도구만큼
- * 신뢰된 위치라 이 검사를 하지 않는다. 그러지 않으면 컨테이너의 기본 작업 디렉터리 `/`에서 모든 git이 거부된다.
+ * 작업 공간이기 때문이다. 예외는 현재 디렉터리가 파일 시스템 루트(`/`, `C:\`)일 때 하나뿐이다: 모든 경로가 그 아래라
+ * 검사하면 컨테이너의 기본 작업 디렉터리 `/`에서 모든 git이 거부된다. 예전에는 현재 디렉터리가 실행 중인 Node를 담고
+ * 있기만 하면(홈 디렉터리, Node를 vendoring한 작업 공간) 이 검사를 통째로 건너뛰어, 그 작업 공간에 심은 git을 골랐다
+ * (재검토 M3). 저장소 루트 안의 git은 어느 경우에도 고르지 않는다.
  */
 function gitExecutable(root: string): string {
   let canonicalRoot: string;
   let workingDirectory: string;
-  let trustsWorkingDirectory: boolean;
   try {
     canonicalRoot = realpathSync.native(root);
     workingDirectory = realpathSync.native(process.cwd());
-    trustsWorkingDirectory = isInsideRoot(realpathSync.native(process.execPath), workingDirectory);
   } catch { throw new CaptureError('trusted Git executable unavailable'); }
+  const workingDirectoryIsFilesystemRoot = dirname(workingDirectory) === workingDirectory;
   for (const directory of (process.env.PATH ?? '').split(delimiter)) {
     if (!isAbsolute(directory)) continue;
     const candidate = join(directory, process.platform === 'win32' ? 'git.exe' : 'git');
     try {
       const actual = realpathSync.native(candidate);
       if (!statSync(actual).isFile() || isInsideRoot(actual, canonicalRoot)) continue;
-      if (!trustsWorkingDirectory && isInsideRoot(actual, workingDirectory)) continue;
+      if (!workingDirectoryIsFilesystemRoot && isInsideRoot(actual, workingDirectory)) continue;
       return actual;
     } catch { /* 존재하지 않는 PATH 항목은 건너뛴다. */ }
   }
   throw new CaptureError('trusted Git executable unavailable');
 }
+
+/** 캡처 시간 상한을 넘겼을 때의 문구다. */
+const TIME_BUDGET_EXCEEDED = 'Git capture exceeded its time budget';
 
 /** 한 캡처 동안 쓰는 git 실행기다. `input`은 도구가 만든 object id 목록만 받는다. */
 type GitRunner = (args: readonly string[], options?: { readonly maxBuffer?: number; readonly input?: Buffer }) => Buffer;
@@ -107,7 +111,7 @@ function gitRunner(root: string, deadline: number): GitRunner {
     '-c', 'core.hooksPath=/dev/null', '-c', 'protocol.allow=never'];
   return (args, options = {}) => {
     const remaining = deadline - Date.now();
-    if (remaining <= 0) throw new CaptureError('Git capture exceeded its time budget');
+    if (remaining <= 0) throw new CaptureError(TIME_BUDGET_EXCEEDED);
     try {
       return execFileSync(executable, [...isolation, ...args], {
         cwd: root, env, windowsHide: true,
@@ -117,7 +121,7 @@ function gitRunner(root: string, deadline: number): GitRunner {
       });
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
-      if (code === 'ETIMEDOUT') throw new CaptureError('Git capture exceeded its time budget');
+      if (code === 'ETIMEDOUT') throw new CaptureError(TIME_BUDGET_EXCEEDED);
       if (code === 'ENOBUFS') throw new CaptureError('capture byte budget exceeded');
       throw new CaptureError('Git capture failed (requires Git 2.45+, local objects and a repository root)');
     }
@@ -130,10 +134,23 @@ function safePath(path: string): boolean {
     && path.split('/').every((part) => part !== '' && part !== '.' && part !== '..' && part.toLowerCase() !== '.git' && !/[. ]$/u.test(part) && !/^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/iu.test(part));
 }
 
-/** 파일 경로와 실제 바이트를 함께 해시한다. topology hash와 달리 함수 본문 변경도 구별한다. */
-export function contentDigest(files: ReadonlyMap<string, Buffer>): string {
+/**
+ * 파일 경로와 실제 바이트를 함께 해시한다. topology hash와 달리 함수 본문 변경도 구별한다.
+ *
+ * 바이트를 싣지 않은 큰 파일(`unread`)은 경로와 Git blob id를 더한다. 예전에는 실은 파일만 해시해서, 5 MiB 자산만 바뀐
+ * 두 캡처의 digest가 같았고 작업 트리를 두 번 읽어 비교하는 안정성 검사도 그 변경을 보지 못했다(재검토 M4). 큰 파일이
+ * 없는 캡처의 digest는 그대로다.
+ *
+ * @param files 경로 → 바이트
+ * @param unread 바이트를 싣지 않은 파일의 경로 → Git blob id
+ * @returns `sha256:<hex>`
+ */
+export function contentDigest(files: ReadonlyMap<string, Buffer>, unread: ReadonlyMap<string, string> = new Map()): string {
   const hash = createHash('sha256');
-  for (const [path, bytes] of [...files].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)) hash.update(JSON.stringify([path, bytes.length])).update(bytes);
+  const byPath = <T>([a]: readonly [string, T], [b]: readonly [string, T]): number => a < b ? -1 : a > b ? 1 : 0;
+  for (const [path, bytes] of [...files].sort(byPath)) hash.update(JSON.stringify([path, bytes.length])).update(bytes);
+  // 실은 파일 행은 원소가 둘, 싣지 않은 파일 행은 셋이라 서로 같은 바이트열이 되지 않는다.
+  for (const [path, blob] of [...unread].sort(byPath)) hash.update(JSON.stringify([path, 'blob', blob]));
   return `sha256:${hash.digest('hex')}`;
 }
 
@@ -157,8 +174,9 @@ type WorkingFile =
  * @param root 저장소 루트
  * @param path 저장소 기준 경로
  * @param hashAlgorithm 큰 파일의 blob id를 계산할 알고리즘(저장소 object format)
+ * @param checkDeadline 캡처 시간 상한을 넘겼으면 던지는 확인
  */
-function readWorkingFile(root: string, path: string, hashAlgorithm: () => string): WorkingFile {
+function readWorkingFile(root: string, path: string, hashAlgorithm: () => string, checkDeadline: () => void): WorkingFile {
   let cursor = root;
   let expected;
   try {
@@ -182,7 +200,7 @@ function readWorkingFile(root: string, path: string, hashAlgorithm: () => string
   try {
     const opened = fstatSync(descriptor, { bigint: true });
     if (!opened.isFile() || opened.dev !== expected.dev || opened.ino !== expected.ino) return { kind: 'special' };
-    if (opened.size > BigInt(CAPTURE_LIMITS.fileBytes)) return { kind: 'oversized', blob: hashOpenFile(descriptor, Number(opened.size), hashAlgorithm()) };
+    if (opened.size > BigInt(CAPTURE_LIMITS.fileBytes)) return { kind: 'oversized', blob: hashOpenFile(descriptor, Number(opened.size), hashAlgorithm(), checkDeadline) };
     const bytes = readOpenFile(descriptor);
     return bytes.length > CAPTURE_LIMITS.fileBytes ? { kind: 'oversized', blob: '' } : { kind: 'bytes', bytes };
   } finally { closeSync(descriptor); }
@@ -207,14 +225,16 @@ function readOpenFile(descriptor: number): Buffer {
  *
  * 커밋 쪽 캡처는 같은 파일을 tree의 blob id로만 알기 때문에, 작업 트리 쪽도 같은 식별자로 맞춰야 비교할 수 있다.
  * clean 필터나 줄바꿈 변환이 걸린 파일은 id가 달라 "변경"으로 보일 수 있다(문서의 줄바꿈 규칙과 같다).
+ * 파일 크기에는 상한이 없으므로 조각마다 캡처 시간 상한을 확인한다.
  */
-function hashOpenFile(descriptor: number, size: number, algorithm: string): string {
+function hashOpenFile(descriptor: number, size: number, algorithm: string, checkDeadline: () => void): string {
   const hash = createHash(algorithm).update(`blob ${size}\0`);
   const chunk = Buffer.alloc(64 * 1024);
   let total = 0;
   for (let count = readSync(descriptor, chunk, 0, chunk.length, null); count > 0; count = readSync(descriptor, chunk, 0, chunk.length, null)) {
     total += count;
     hash.update(chunk.subarray(0, count));
+    checkDeadline();
   }
   if (total !== size) throw new CaptureError('working tree changed during capture; retry on stable input');
   return hash.digest('hex');
@@ -307,13 +327,18 @@ function listingRows(listing: Buffer): string[] {
 /**
  * Git 커밋 또는 현재 작업 트리(추적·비무시 미추적 파일)를 메모리에 고정한다.
  *
+ * 시간 상한은 git 호출뿐 아니라 작업 트리 파일을 읽고 해시하는 반복과 결과를 돌려주기 직전에도 확인한다. 예전에는 git
+ * 호출에만 남은 시간을 적용해, 목록을 받은 뒤 파일 읽기가 상한을 넘겨도 캡처가 성공했다(재검토 M5).
+ *
  * @param root 저장소 루트
  * @param revision 커밋 표현. 생략하면 작업 트리다.
  * @param options blob 캐시와 시간 상한
  */
 export function capture(root: string, revision?: string, options: CaptureOptions = {}): Capture {
   if (!existsSync(join(root, '.git'))) throw new CaptureError('--project must be a Git repository root');
-  const git = gitRunner(root, Date.now() + (options.deadlineMilliseconds ?? CAPTURE_TIME_LIMITS.captureMilliseconds));
+  const deadline = Date.now() + (options.deadlineMilliseconds ?? CAPTURE_TIME_LIMITS.captureMilliseconds);
+  const checkDeadline = (): void => { if (Date.now() >= deadline) throw new CaptureError(TIME_BUDGET_EXCEEDED); };
+  const git = gitRunner(root, deadline);
   requireRepositoryRoot(git, root);
   const commit = revision === undefined ? undefined : git(['rev-parse', '--verify', '--end-of-options', `${revision}^{commit}`]).toString('ascii').trim();
   if (commit !== undefined && !objectId.test(commit)) throw new CaptureError('invalid Git commit');
@@ -333,7 +358,8 @@ export function capture(root: string, revision?: string, options: CaptureOptions
       else fromGit.push(entry);
       continue;
     }
-    const read = readWorkingFile(root, entry.path, hashAlgorithm);
+    checkDeadline();
+    const read = readWorkingFile(root, entry.path, hashAlgorithm, checkDeadline);
     if (read.kind === 'special') state.omitted++;
     else if (read.kind === 'oversized') omitOversized(state, entry.path, read.blob);
     else if (read.kind === 'bytes') addFile(state, entry.path, read.bytes);
@@ -346,7 +372,9 @@ export function capture(root: string, revision?: string, options: CaptureOptions
     else addFile(state, entry.path, bytes);
   }
   const files = new Map([...state.files].sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0));
-  return { files, unread: state.unread, digest: contentDigest(files), kind: commit === undefined ? 'working-tree' : 'git', ...(commit === undefined ? {} : { revision: commit }), omitted: state.omitted };
+  const digest = contentDigest(files, state.unread);
+  checkDeadline();
+  return { files, unread: state.unread, digest, kind: commit === undefined ? 'working-tree' : 'git', ...(commit === undefined ? {} : { revision: commit }), omitted: state.omitted };
 }
 
 /**

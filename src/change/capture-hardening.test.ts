@@ -13,7 +13,7 @@ import { test } from 'node:test';
 
 import { createNodeFileSystem } from '../cli/file-system.ts';
 import { runCli } from '../cli/run-cli.ts';
-import { CAPTURE_LIMITS, CaptureError, capture } from './capture.ts';
+import { CAPTURE_LIMITS, CaptureError, capture, contentDigest } from './capture.ts';
 import { captureGitSkip, gitFixture } from './git-fixture.test.ts';
 import { analyzeChange, changedFiles } from './impact.ts';
 
@@ -288,4 +288,99 @@ test('임시 디렉터리 상위의 node_modules/@types가 있어도 분석을 �
     if (original === undefined) delete process.env.TMPDIR; else process.env.TMPDIR = original;
     repo.close();
   }
+});
+
+test('현재 디렉터리가 Node 실행 파일을 담고 있어도 그 아래의 git은 고르지 않는다 (재검토 M3)', { skip: posixOnly }, async () => {
+  const repo = gitFixture();
+  const originalDirectory = process.cwd();
+  const originalExecPath = process.execPath;
+  try {
+    await withOutside((outside) => {
+      writeFileSync(join(repo.root, 'main.ts'), 'export const main = 1;\n');
+      const log = join(outside, 'log');
+      const workspace = join(outside, 'workspace');
+      const nested = join(workspace, 'tools', 'bin');
+      plantRecordingGit(nested, log);
+      // Node를 vendoring한 작업 공간이다. 예전에는 이때 현재 디렉터리 검사를 통째로 건너뛰어 심은 git을 골랐다.
+      writeFileSync(join(workspace, 'node'), '');
+      process.execPath = join(workspace, 'node');
+      process.chdir(workspace);
+      assert.throws(() => withPath([nested], () => capture(repo.root)),
+        (error: unknown) => error instanceof CaptureError && /trusted Git executable unavailable/u.test(error.message));
+      assert.equal(existsSync(log), false);
+      // 파일 시스템 루트에서는 모든 경로가 현재 디렉터리 아래라 이 검사를 하지 않는다(저장소 안의 git은 여전히 고르지 않는다).
+      process.chdir('/');
+      assert.ok(withPath([nested], () => capture(repo.root)).files.has('main.ts'));
+      assert.equal(existsSync(log), true);
+      mkdirSync(join(repo.root, 'bin'));
+      writeFileSync(join(repo.root, 'bin', 'git'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+      assert.throws(() => withPath([join(repo.root, 'bin')], () => capture(repo.root)),
+        (error: unknown) => error instanceof CaptureError && /trusted Git executable unavailable/u.test(error.message));
+    });
+  } finally {
+    process.execPath = originalExecPath;
+    process.chdir(originalDirectory);
+    repo.close();
+  }
+});
+
+test('바이트를 싣지 않은 큰 파일만 바뀌어도 digest가 달라진다 (재검토 M4)', { skip: captureGitSkip }, async () => {
+  const repo = gitFixture();
+  try {
+    const big = Buffer.alloc(CAPTURE_LIMITS.fileBytes + 1024 * 1024, 0x61);
+    const base = commitFiles(repo, { 'main.ts': 'export const main = 1;\n', 'data.bin': big });
+    const edited = Buffer.from(big);
+    edited[edited.length - 1] = 0x62;
+    const head = commitFiles(repo, { 'data.bin': edited }, 'asset');
+    const before = capture(repo.root, base);
+    const after = capture(repo.root, head);
+    assert.deepEqual([...before.files.keys()], ['main.ts']);
+    assert.deepEqual(changedFiles(before, after), [{ path: 'data.bin', status: 'modified', content: 'omitted' }]);
+    // 예전에는 실은 파일(main.ts)만 해시해 두 digest가 같았다.
+    assert.notEqual(before.digest, after.digest);
+    assert.equal(capture(repo.root, head).digest, after.digest);
+    // 작업 트리도 같다: 커밋과 같은 내용이면 같은 digest, 자산에 바이트를 더하면 다른 digest다.
+    assert.equal(capture(repo.root).digest, after.digest);
+    writeFileSync(join(repo.root, 'data.bin'), Buffer.concat([edited, Buffer.from('x')]));
+    const grown = capture(repo.root);
+    assert.notEqual(grown.digest, after.digest);
+    assert.equal(capture(repo.root).digest, grown.digest);
+    // 큰 파일이 없는 캡처의 digest는 실은 파일만으로 정한다(예전 값과 같다).
+    assert.equal(contentDigest(before.files), contentDigest(before.files, new Map()));
+    assert.notEqual(contentDigest(before.files), before.digest);
+    const report = await analyzeChange({ ...common, project: repo.root, base });
+    assert.notEqual(report.before.input.contentDigest, report.after.input.contentDigest);
+  } finally { repo.close(); }
+});
+
+test('목록을 받은 뒤 파일을 읽다가 시간 상한을 넘기면 캡처를 돌려주지 않는다 (재검토 M5)', { skip: posixOnly }, async (t) => {
+  const repo = gitFixture();
+  try {
+    await withOutside((outside) => {
+      const files: Record<string, string> = {};
+      for (let index = 0; index < 20; index++) files[`src/file${index}.ts`] = `export const value${index} = ${index};\n`;
+      const commit = commitFiles(repo, files);
+      const log = join(outside, 'log');
+      plantRecordingGit(join(outside, 'bin'), log);
+      const realNow = Date.now.bind(Date);
+      // 심은 git이 그 명령을 기록한 뒤부터 시계를 121초 앞당긴다(명령을 띄우기 전의 남은 시간 계산은 그대로다).
+      const jumpAfter = (command: string): void => {
+        rmSync(log, { force: true });
+        t.mock.method(Date, 'now', () => realNow() + (existsSync(log) && readFileSync(log, 'utf8').includes(`ARGS ${command}`) ? 121_000 : 0));
+      };
+      const exceeded = (error: unknown): boolean => error instanceof CaptureError && /time budget/u.test(error.message);
+      try {
+        // 작업 트리: ls-files 뒤에는 git 호출이 없다. 예전에는 파일 읽기가 상한을 넘겨도 20개 파일을 돌려줬다.
+        jumpAfter('--no-lazy-fetch -c core.fsmonitor=false -c core.untrackedCache=false -c core.hooksPath=/dev/null -c protocol.allow=never ls-files');
+        assert.throws(() => withPath([join(outside, 'bin')], () => capture(repo.root)), exceeded);
+        t.mock.restoreAll();
+        // 커밋: 마지막 git 호출(cat-file) 뒤, 돌려주기 직전에도 확인한다.
+        jumpAfter('--no-lazy-fetch -c core.fsmonitor=false -c core.untrackedCache=false -c core.hooksPath=/dev/null -c protocol.allow=never cat-file');
+        assert.throws(() => withPath([join(outside, 'bin')], () => capture(repo.root, commit)), exceeded);
+      } finally { t.mock.restoreAll(); }
+      // 시계가 그대로면 같은 캡처가 성공한다(대조군).
+      assert.equal(withPath([join(outside, 'bin')], () => capture(repo.root)).files.size, 20);
+      assert.equal(withPath([join(outside, 'bin')], () => capture(repo.root, commit)).files.size, 20);
+    });
+  } finally { repo.close(); }
 });
