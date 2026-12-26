@@ -461,7 +461,8 @@ find-my-way 8.2.2·9.9.0, @koa/router 15.7.0·13.1.1, NestJS 12.1.2)에서 읽�
   핸들러(`missing-route-usrs:`), 확인하지 않은 주 버전(`route-framework-version-unknown:`), 모델링하지 않는 서버
   프레임워크·symlink·크기 초과·구문 오류 파일(`route-coverage:`). `next`를 부르는 미들웨어와 잘 알려진 패키지(cors·helmet·
   본문 파서·Hono 내장·Fastify 공식 플러그인 대부분)는 요청을 넘긴다고 본다. `next`를 받지 않는 `use()` 함수는 끝이 열린
-  `ANY` 라우트다(끝의 404 처리기는 제외).
+  `ANY` 라우트다. 404 처리기는 예외다. 응답 매개변수의 상태가 모든 종료 경로에서 404인 함수는 라우트가 아니고, 404를 쓰지만
+  모든 경로가 그런지 증명하지 못한 함수는 끝이 열린 선언 대신 그 접두사의 `route-coverage:`로 알린다.
 
 **오라클.** `experiments/node-routes-oracle/run-oracle.mjs <스크래치>`가 fixture마다 스크래치 사본에 npm 레지스트리로 설치하고
 실제 프레임워크로 불러와(Hono `app.request`, Express·Koa·NestJS는 127.0.0.1 임시 포트, Fastify `inject`) 요청이 닿는 핸들러와

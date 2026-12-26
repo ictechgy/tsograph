@@ -20,7 +20,6 @@ import type { HttpMethod, RouteDeclMethod } from '../../exchange/bridge-facts.ts
 import { compileExpress4Path } from './express4-path.ts';
 import { eventsByInstance, type FlatProvided, type FlatRoute, type FrameworkRoutes, isConditionalMount, type OrderCounter, partitionEvents, takeOrder, walkMounted } from './flat-route.ts';
 import { instanceGroupName } from './group-name.ts';
-import { respondsOnlyNotFound } from './handler-ref.ts';
 import { classifyPackageMiddleware } from './middleware-packages.ts';
 import type { NodeFactBudget } from './node-facts.ts';
 import type { NodeProject } from './node-project.ts';
@@ -28,6 +27,7 @@ import { type CompiledPath, isRootVariant, joinVariants, type PathVariant, prefi
 import { compilePte8Path } from './pte8-path.ts';
 import type { FrameworkAdapter, InstanceSpec, InterpreterContext } from './router-interpreter.ts';
 import type { EventSite, Frame, MountEvent, PathArgument, ProvidedEvent, RouteEvent, RouterEvent, RouterInstance, RouterTarget, SettingEvent } from './router-model.ts';
+import { classifyFallback, type FallbackVerdict } from './response-status.ts';
 import { calleeFromPackage, mayCarryRoutes, packageBindingOf, unwrap } from './symbols.ts';
 
 /** Express가 method 멤버로 만드는 동사(`methods` 패키지·Node `http.METHODS`)다. */
@@ -264,8 +264,14 @@ function recordUseFunction(target: RouterTarget, prefix: PathArgument | undefine
     if (!isErrorHandler(fn, site.frame, context)) context.emit({ kind: 'middleware', target, site });
     return;
   }
-  if (setsNotFound(fn, site.frame, context)) return;
+  const verdict = fallbackVerdict(fn, site.frame, context);
+  if (verdict === 'not-found') return;
   const path: PathArgument = prefix ?? { value: { kind: 'literal', text: '/' }, node: call };
+  if (verdict === 'unclear') {
+    // 항상 404일 수도 있는 함수를 끝이 열린 ANY로 내면 없는 경로의 호출이 모두 일치한다. 그 접두사 아래를 미확정으로 알린다.
+    context.emit({ kind: 'provided', target, prefix: path, methods: undefined, prefixKind: 'route-coverage', description: UNCLEAR_FALLBACK, site });
+    return;
+  }
   context.emit({ kind: 'route', target, methods: ['ANY'], unsupportedMethods: [], paths: [path], handler, narrowed: false, methodDynamic: false, site, registrationNode: call, openEnded: true });
 }
 
@@ -317,18 +323,21 @@ function isErrorHandler(fn: ts.Expression, frame: Frame, context: InterpreterCon
 }
 
 /**
- * 함수가 "찾지 못함" 처리기인지 본다(모든 응답이 404). 끝에 붙인 그런 처리기는 선언 없는 경로를 받는 라우트가 아니라서 decl로
- * 내지 않는다(문서화한 결정). 정상 응답도 하는 함수는 처리기가 아니다.
+ * `use()` 함수의 응답을 판정한다. 모든 응답이 404인 "찾지 못함" 처리기는 선언 없는 경로를 받는 라우트가 아니라서 decl로 내지
+ * 않는다(문서화한 결정). 404를 쓰지만 모든 경로가 그런지 증명하지 못하면 호출자가 `route-coverage:`로 알린다.
  *
  * @param fn 함수 식
  * @param frame 프레임
  * @param context 문맥
- * @returns 404 처리기면 true
+ * @returns 판정(함수를 찾지 못하면 정상 응답으로 본다)
  */
-function setsNotFound(fn: ts.Expression, frame: Frame, context: InterpreterContext): boolean {
+function fallbackVerdict(fn: ts.Expression, frame: Frame, context: InterpreterContext): FallbackVerdict {
   const found = context.resolveFunction(fn, frame);
-  return found !== undefined && respondsOnlyNotFound(found.node);
+  return found === undefined ? 'responds' : classifyFallback(found.node, 1);
 }
+
+/** 404만 응답하는지 증명하지 못한 `use()` 함수의 한계 설명이다. */
+const UNCLEAR_FALLBACK = 'a use() function that writes a 404 status on some paths; tsograph could not prove whether every response is a 404';
 
 /**
  * `app.set('strict routing', true)`·`app.enable(...)`·`app.disable(...)`를 기록한다.

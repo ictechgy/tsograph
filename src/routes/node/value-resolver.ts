@@ -211,7 +211,7 @@ export function referencedExpression(environment: ValueEnvironment, node: ts.Exp
 function memberValue(environment: ValueEnvironment, node: ts.PropertyAccessExpression | ts.ElementAccessExpression, frame: Frame): { expression: ts.Expression; frame: Frame } | undefined {
   const symbol = symbolAt(environment.checker, ts.isPropertyAccessExpression(node) ? node.name : node.argumentExpression);
   const declaration = symbol === undefined ? undefined : resolveAlias(environment.checker, symbol).valueDeclaration;
-  return declaration === undefined ? undefined : declarationValue(environment, declaration, frame);
+  return declaration === undefined ? undefined : declarationValue(environment, declaration, frame, node);
 }
 
 /**
@@ -233,7 +233,7 @@ function identifierValue(environment: ValueEnvironment, identifier: ts.Identifie
   }
   const declaration = resolveAlias(environment.checker, symbol).valueDeclaration;
   if (declaration === undefined) return undefined;
-  return declarationValue(environment, declaration, frame);
+  return declarationValue(environment, declaration, frame, identifier);
 }
 
 /**
@@ -245,16 +245,17 @@ function identifierValue(environment: ValueEnvironment, identifier: ts.Identifie
  * @param environment 환경
  * @param declaration 선언
  * @param frame 프레임
+ * @param read 값을 읽는 자리. 한 번만 대입한 변수는 그 대입이 읽기보다 먼저 실행될 때만 읽는다. 자리를 모르면 undefined.
  * @returns 값 식과 평가 프레임, 없으면 undefined
  */
-export function declarationValue(environment: ValueEnvironment, declaration: ts.Declaration, frame: Frame): { expression: ts.Expression; frame: Frame } | undefined {
+export function declarationValue(environment: ValueEnvironment, declaration: ts.Declaration, frame: Frame, read: ts.Node | undefined): { expression: ts.Expression; frame: Frame } | undefined {
   const evaluation = frameForDeclaration(environment, declaration, frame);
   if (evaluation === undefined) return undefined;
   if (ts.isVariableDeclaration(declaration)) {
     if (!ts.isIdentifier(declaration.name)) return undefined;
     const symbol = symbolAt(environment.checker, declaration.name);
     if (declaration.initializer === undefined) {
-      const assigned = symbol === undefined ? undefined : environment.writes.soleAssignment(symbol);
+      const assigned = symbol === undefined ? undefined : environment.writes.soleAssignment(symbol, read);
       return assigned === undefined ? undefined : { expression: assigned, frame: evaluation };
     }
     if (symbol !== undefined && environment.writes.isReassigned(symbol)) return undefined;
@@ -311,13 +312,13 @@ function mayHaveChanged(environment: ValueEnvironment, node: ts.Expression, name
   if (ts.isIdentifier(node)) {
     const symbol = valueSymbolAt(checker, node);
     if (symbol === undefined) return false;
-    return writes.isMutated(symbol, name) || (writes.isReassigned(symbol) && writes.soleAssignment(symbol) === undefined);
+    return writes.isMutated(symbol, name) || (writes.isReassigned(symbol) && writes.soleAssignment(symbol, node) === undefined);
   }
   if (!ts.isPropertyAccessExpression(node) && !ts.isElementAccessExpression(node)) return false;
   const access = rootAccess(node);
   const symbol = access.root === undefined ? undefined : symbolAt(checker, access.root);
   if (symbol === undefined) return false;
-  if (writes.isDeeplyMutated(symbol) || (writes.isReassigned(symbol) && writes.soleAssignment(symbol) === undefined)) return true;
+  if (writes.isDeeplyMutated(symbol) || (writes.isReassigned(symbol) && writes.soleAssignment(symbol, node) === undefined)) return true;
   return access.name === undefined ? writes.isMutated(symbol) : writes.isMutated(symbol, access.name);
 }
 

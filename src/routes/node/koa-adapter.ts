@@ -20,7 +20,6 @@ import ts from 'typescript';
 import type { HttpMethod, RouteDeclMethod } from '../../exchange/bridge-facts.ts';
 import { type CopyCutoff, eventsByInstance, type FlatProvided, type FlatRoute, type FrameworkRoutes, isConditionalMount, type OrderCounter, partitionEvents, takeOrder, walkMounted } from './flat-route.ts';
 import { instanceGroupName } from './group-name.ts';
-import { respondsOnlyNotFound } from './handler-ref.ts';
 import { classifyPackageMiddleware } from './middleware-packages.ts';
 import type { NodeFactBudget } from './node-facts.ts';
 import type { NodeProject } from './node-project.ts';
@@ -29,6 +28,7 @@ import { compilePte6Path } from './pte6-path.ts';
 import { compilePte8Path } from './pte8-path.ts';
 import type { FrameworkAdapter, InstanceSpec, InterpreterContext } from './router-interpreter.ts';
 import type { EventSite, Frame, MountEvent, PathArgument, PathValue, ProvidedEvent, RouteEvent, RouterEvent, RouterInstance, RouterTarget, SettingEvent } from './router-model.ts';
+import { classifyFallback, type FallbackVerdict } from './response-status.ts';
 import { calleeFromPackage, mayCarryRoutes, packageBindingOf, unwrap } from './symbols.ts';
 
 /** 라우터 패키지다. */
@@ -202,11 +202,17 @@ function recordUseFunction(target: RouterTarget, prefix: PathArgument | undefine
     context.emit({ kind: 'provided', target, prefix: coveragePrefix, methods: undefined, prefixKind: 'route-coverage', description: 'a value passed to use() that tsograph could not resolve (a router or middleware)', site });
     return;
   }
-  if (handler.usr === undefined || handler.mayCallNext || setsNotFound(fn, site.frame, context)) {
+  const verdict = handler.usr === undefined || handler.mayCallNext ? undefined : fallbackVerdict(fn, site.frame, context);
+  if (verdict === undefined || verdict === 'not-found') {
     context.emit({ kind: 'middleware', target, site });
     return;
   }
   const path: PathArgument = prefix ?? { value: { kind: 'literal', text: '/' }, node: call };
+  if (verdict === 'unclear') {
+    // 항상 404일 수도 있는 함수를 끝이 열린 ANY로 내면 없는 경로의 호출이 모두 일치한다. 그 접두사 아래를 미확정으로 알린다.
+    context.emit({ kind: 'provided', target, prefix: path, methods: undefined, prefixKind: 'route-coverage', description: UNCLEAR_FALLBACK, site });
+    return;
+  }
   context.emit({ kind: 'route', target, methods: ['ANY'], unsupportedMethods: [], paths: [path], handler, narrowed: false, methodDynamic: false, site, registrationNode: call, openEnded: true });
 }
 
@@ -252,18 +258,21 @@ function packageMiddlewareBinding(fn: ts.Expression, context: InterpreterContext
 }
 
 /**
- * 함수가 "찾지 못함" 처리기인지 본다(모든 응답이 404). 끝에 붙인 그런 처리기는 선언 없는 경로를 받는 라우트가 아니라서 decl로
- * 내지 않는다(문서화한 결정). 정상 응답도 하는 함수는 처리기가 아니다.
+ * `use()` 함수의 응답을 판정한다. 모든 응답이 404인 "찾지 못함" 처리기는 선언 없는 경로를 받는 라우트가 아니라서 decl로 내지
+ * 않는다(문서화한 결정). 404를 쓰지만 모든 경로가 그런지 증명하지 못하면 호출자가 `route-coverage:`로 알린다.
  *
  * @param fn 함수 식
  * @param frame 프레임
  * @param context 문맥
- * @returns 404 처리기면 true
+ * @returns 판정(함수를 찾지 못하면 정상 응답으로 본다)
  */
-function setsNotFound(fn: ts.Expression, frame: Frame, context: InterpreterContext): boolean {
+function fallbackVerdict(fn: ts.Expression, frame: Frame, context: InterpreterContext): FallbackVerdict {
   const found = context.resolveFunction(fn, frame);
-  return found !== undefined && respondsOnlyNotFound(found.node);
+  return found === undefined ? 'responds' : classifyFallback(found.node, 0);
 }
+
+/** 404만 응답하는지 증명하지 못한 `use()` 함수의 한계 설명이다. */
+const UNCLEAR_FALLBACK = 'a use() function that writes a 404 status on some paths; tsograph could not prove whether every response is a 404';
 
 /**
  * 타입 주석이 @koa/router `Router`인 매개변수면 붙는 위치를 모르는 라우터로 본다.

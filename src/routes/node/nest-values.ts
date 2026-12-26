@@ -54,7 +54,7 @@ export function stableValue(scan: NestScan, identifier: ts.Identifier): { readon
   const declaration = symbol?.valueDeclaration;
   if (symbol === undefined || declaration === undefined || !ts.isVariableDeclaration(declaration) || !ts.isIdentifier(declaration.name)) return undefined;
   if (declaration.initializer === undefined) {
-    const assigned = scan.writes.soleAssignment(symbol);
+    const assigned = scan.writes.soleAssignment(symbol, identifier);
     return assigned === undefined ? undefined : { expression: assigned, symbol };
   }
   return scan.writes.isReassigned(symbol) ? undefined : { expression: declaration.initializer, symbol };

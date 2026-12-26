@@ -603,7 +603,9 @@ synthetic fixtures under `fixtures/node/`.
   unverified major versions (`route-framework-version-unknown:`), and unmodeled server frameworks, symlinks,
   oversized or unparsable files (`route-coverage:`). Middleware that calls `next` and well-known packages
   (cors, helmet, body parsers, Hono built-ins, most official Fastify plugins) are assumed to pass requests
-  on; a `use()` function that takes no `next` is an open-ended `ANY` route, except a trailing 404 handler.
+  on; a `use()` function that takes no `next` is an open-ended `ANY` route, except a 404 handler: a function whose
+  response parameter carries status 404 on every exit path is not a route, and one that writes 404 on some paths
+  tsograph cannot prove is reported as `route-coverage:` for its prefix instead of a catch-all declaration.
 
 **Oracle.** `experiments/node-routes-oracle/run-oracle.mjs <scratch>` installs each fixture into a scratch
 copy from the npm registry, loads it with the real framework (Hono `app.request`, Express/Koa/NestJS on an

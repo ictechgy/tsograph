@@ -14,6 +14,8 @@ interface Indexed {
   readonly index: WriteIndex;
   /** 파일 최상위(또는 함수 안)에서 이름으로 찾은 첫 선언의 심볼 */
   symbol(name: string): ts.Symbol;
+  /** `read(name)` 호출의 인자 자리에 쓴 그 이름의 식별자(값을 읽는 자리) */
+  readSite(name: string): ts.Identifier;
 }
 
 /**
@@ -54,7 +56,19 @@ function indexed(files: Record<string, string>): Indexed {
     assert.ok(found !== undefined, `선언 ${name}을 찾지 못했다`);
     return found;
   };
-  return { index, symbol };
+  const readSite = (name: string): ts.Identifier => {
+    let found: ts.Identifier | undefined;
+    const visit = (node: ts.Node): void => {
+      if (found !== undefined) return;
+      const argument = ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === 'read' ? node.arguments[0] : undefined;
+      if (argument !== undefined && ts.isIdentifier(argument) && argument.text === name) found = argument;
+      else ts.forEachChild(node, visit);
+    };
+    for (const source of sources) visit(source);
+    assert.ok(found !== undefined, `read(${name})를 찾지 못했다`);
+    return found;
+  };
+  return { index, symbol, readSite };
 }
 
 test('재대입: 단순·복합 대입, 증감, 구조 분해 대입, 반복문 대상, 재선언을 모두 쓰기로 본다', () => {
@@ -94,8 +108,65 @@ test('초기값 없는 변수의 같은 블록 유일 대입만 초기값처럼 
       'let nested; function later() { nested = 1; }',
     ].join('\n'),
   });
-  assert.equal(index.soleAssignment(symbol('sole'))?.getText(), '1');
-  for (const name of ['guarded', 'twice', 'initialized', 'nested']) assert.equal(index.soleAssignment(symbol(name)), undefined, name);
+  assert.equal(index.soleAssignment(symbol('sole'), undefined)?.getText(), '1');
+  for (const name of ['guarded', 'twice', 'initialized', 'nested']) assert.equal(index.soleAssignment(symbol(name), undefined), undefined, name);
+});
+
+test('유일 대입은 읽는 자리보다 먼저 실행될 때만 읽는다', () => {
+  // PR #64 재검토 H2: `let suffix; app.get('/api/' + suffix, h); suffix = 'v2'`의 읽기 시점 값은 undefined인데 'v2'로 읽었다.
+  const { index, symbol, readSite } = indexed({
+    'a.ts': [
+      'declare function read(value: unknown): void;',
+      'let early; read(early); early = 1;',
+      'let after; after = 1; read(after);',
+      // 대입 뒤에서 정의한 함수 식은 대입보다 먼저 불릴 수 없다.
+      'let arrow; arrow = 1; const later = () => read(arrow);',
+      // 대입보다 앞에서 정의한 함수는 대입 전에 불릴 수 있다.
+      'let before; const sooner = () => read(before); sooner(); before = 1;',
+      // 끌어올려지는 함수 선언은 대입 앞에서 그 이름을 쓰면 먼저 불릴 수 있다.
+      'let hoisted; hoistedReader(); hoisted = 1; function hoistedReader() { read(hoisted); }',
+      'let quiet; quiet = 1; function quietReader() { read(quiet); }',
+      'let deep; deep = 1; const outer = () => () => read(deep);',
+      'export let shared; shared = 1;',
+      'function scope() { let local; local = 1; return () => read(local); }',
+    ].join('\n'),
+    'b.ts': "import { shared } from './a.ts';\ndeclare function read(value: unknown): void;\nread(shared);\n",
+  });
+  const assigned = (name: string): string | undefined => index.soleAssignment(symbol(name), readSite(name))?.getText();
+  for (const name of ['after', 'arrow', 'quiet', 'deep', 'local']) assert.equal(assigned(name), '1', name);
+  for (const name of ['early', 'before', 'hoisted']) assert.equal(assigned(name), undefined, name);
+  // 다른 모듈에서 읽는 내보낸 값은 그 모듈의 최상위 문장이 끝난 뒤다.
+  assert.equal(index.soleAssignment(symbol('shared'), readSite('shared'))?.getText(), '1');
+});
+
+test('반복문이 다시 선언한 var와 컨테이너를 구조 분해한 매개변수의 쓰기를 원본에 잇는다', () => {
+  // PR #64 재검토 H2: `var p = '/old'; for (var p of ['/new']) {}`와 `update({ options: opts })`의 `options.prefix = …`.
+  const { index, symbol } = indexed({
+    'a.ts': [
+      "var p = '/old'; for (var p of ['/new']) {}",
+      "var k = 'a'; for (var k in {}) {}",
+      "var pair = 'a'; for (var [pair] of [['b']]) {}",
+      'const untouched = 1; for (const each of [1]) { untouched; }',
+      "const opts = { prefix: '/old', other: 1 };",
+      "function update({ options }: { options: { prefix: string } }) { options.prefix = '/new'; }",
+      'update({ options: opts });',
+      "const listed = { name: 'a' };",
+      "function first([item]: { name: string }[]) { item.name = 'b'; }",
+      'first([listed]);',
+      "const direct = { name: 'a', inner: { x: 1 } };",
+      'function part({ inner }: { inner: { x: number } }) { inner.x = 2; }',
+      'part(direct);',
+    ].join('\n'),
+  });
+  for (const name of ['p', 'k', 'pair']) assert.equal(index.isReassigned(symbol(name)), true, name);
+  assert.equal(index.writes(symbol('p'))?.plain, false);
+  assert.equal(index.isReassigned(symbol('untouched')), false);
+  assert.equal(index.isMutated(symbol('opts'), 'prefix'), true);
+  assert.equal(index.isMutated(symbol('opts'), 'other'), false);
+  assert.equal(index.isMutated(symbol('listed'), 'name'), true);
+  // 객체 자신을 구조 분해하면 원소는 그 객체의 일부다: 안쪽 변형이고 자기 속성 쓰기는 아니다.
+  assert.equal(index.isMutated(symbol('direct')), false);
+  assert.equal(index.isDeeplyMutated(symbol('direct')), true);
 });
 
 test('변형: 속성 쓰기·delete·Object.assign·배열 메서드를 이름 단위로 기록한다', () => {

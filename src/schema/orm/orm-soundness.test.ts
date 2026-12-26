@@ -84,6 +84,22 @@ test('다시 대입한 let과 속성을 바꾼 객체의 초기값으로 이름�
   assert.deepEqual(knex, ['table dyn']);
 });
 
+test('컨테이너에 담아 넘긴 객체를 구조 분해한 매개변수로 바꾸면 초기값으로 이름을 확정하지 않는다', () => {
+  // 실행하면 `new_t`다. 예전에는 `{ options: opts }`를 구조 분해한 매개변수의 속성 쓰기를 `opts`에 잇지 못해 `old_t`를 냈다(재검토 H2).
+  const mutated = names({
+    'src/a.ts': [
+      "import { pgTable, text } from 'drizzle-orm/pg-core';",
+      "const opts = { name: 'old_t' };",
+      "function update({ options }: { options: { name: string } }) { options.name = 'new_t'; }",
+      'update({ options: opts });',
+      'export const t = pgTable(opts.name, { id: text() });',
+      '',
+    ].join('\n'),
+  });
+  assert.deepEqual(mutated.filter((line) => !line.endsWith(' dyn')), []);
+  assert.equal(mutated.length > 0, true);
+});
+
 test('+=로 이어 붙이거나 다시 대입한 SQL 변수는 인자 전체를 dynamic으로 낸다', () => {
   // 예전에는 `pool.query(q)`가 초기값만 읽어 `extra_t` 조인 없이 `base_t`만 확정했다. 리터럴 자체의 관계는 그대로 남는다.
   const result = extractProject({

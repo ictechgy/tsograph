@@ -1,0 +1,458 @@
+/**
+ * `use()`에 넘긴 함수가 "찾지 못함" 처리기인지 판정한다.
+ *
+ * 끝에 붙인 404 처리기(`app.use((req, res) => res.status(404).send(…))`)는 선언 없는 경로를 받는 라우트가 아니다. 이것을
+ * 끝이 열린 ANY 라우트로 내면 없는 경로를 부르는 클라이언트 호출이 모두 일치해 오류가 사라진다. 반대로 정상 응답도 하는 함수를
+ * 빼면 그 경로의 선언과 한계가 함께 사라진다. 그래서 본문에 숫자 404가 있는지나 갈래가 있는지를 보지 않고,
+ * **응답 매개변수에 쓴 상태**를 **종료 경로마다** 따라간다.
+ *
+ * - 상태 쓰기는 응답 매개변수에서 시작한 수신자에만 있다: `res.status(n)`·`res.sendStatus(n)`·`res.writeHead(n)`·
+ *   `res.statusCode = n`·`res.redirect(…)`, Koa의 `ctx.status = n`·`ctx.response.status = n`·`ctx.throw(n)`·`ctx.redirect(…)`.
+ *   이름만 `status`인 다른 객체(`row.status = 404`)는 응답 상태가 아니다.
+ * - `.send(cond ? 'a' : 'b')`처럼 본문 값을 고르는 갈래는 상태를 바꾸지 않는다. 갈래 안에 상태 쓰기가 있을 때만 경로가 갈린다.
+ *
+ * 판정은 셋이다. 모든 종료 경로의 상태가 404면 `not-found`, 404를 쓰지 않거나 다른 상태로 끝나는 경로가 분명히 있으면
+ * `responds`, 404를 쓰지만 모든 경로가 그런지 증명하지 못하면 `unclear`다(호출자가 `route-coverage:`로 알린다).
+ */
+
+import ts from 'typescript';
+
+import { unwrap } from './symbols.ts';
+
+/** `use()` 함수의 응답 판정이다. */
+export type FallbackVerdict = 'not-found' | 'responds' | 'unclear';
+
+/** 아직 상태를 쓰지 않았다(프레임워크 기본 상태로 응답한다). */
+const UNSET = 1;
+/** 마지막으로 쓴 상태가 404다. */
+const NOT_FOUND = 2;
+/** 마지막으로 쓴 상태가 404가 아니거나 값을 모른다. */
+const OTHER = 4;
+
+/** 인자로 상태를 정하는 멤버다. */
+const STATUS_CALLS: ReadonlySet<string> = new Set(['status', 'sendStatus', 'writeHead', 'throw']);
+/** 대입으로 상태를 정하는 속성이다. */
+const STATUS_PROPERTIES: ReadonlySet<string> = new Set(['status', 'statusCode']);
+
+/**
+ * 함수가 응답 매개변수에 쓰는 상태로 "찾지 못함" 처리기인지 판정한다.
+ *
+ * @param fn 함수
+ * @param responseIndex 응답 객체가 오는 매개변수 위치(Express `res`는 1, Koa `ctx`는 0)
+ * @returns 판정
+ */
+export function classifyFallback(fn: ts.SignatureDeclaration, responseIndex: number): FallbackVerdict {
+  const body = (fn as { body?: ts.Node }).body;
+  if (body === undefined) return 'responds';
+  const parameters = fn.parameters.filter((parameter) => !(ts.isIdentifier(parameter.name) && parameter.name.text === 'this'));
+  const parameter = parameters[responseIndex];
+  const response = parameter?.dotDotDotToken === undefined ? parameter?.name : undefined;
+  // 응답 객체를 이름으로 받지 않으면(구조 분해·나머지 매개변수·매개변수 없음) 상태 쓰기를 따라갈 수 없다. 404 쓰기 모양이
+  // 있으면 미확정이다.
+  if (response === undefined || !ts.isIdentifier(response)) return mentionsNotFoundWrite(body) ? 'unclear' : 'responds';
+  return new StatusFlow(response.text).verdict(body);
+}
+
+/**
+ * 수신자와 상관없이 404 상태 쓰기 모양이 본문에 있는지 본다(응답 매개변수를 모를 때만 쓴다).
+ *
+ * @param body 함수 본문
+ * @returns 있으면 true
+ */
+function mentionsNotFoundWrite(body: ts.Node): boolean {
+  let found = false;
+  const visit = (node: ts.Node): void => {
+    if (found) return;
+    const written = statusArgument(node);
+    if (written !== undefined && (valueBits(written.value) & NOT_FOUND) !== 0) found = true;
+    else ts.forEachChild(node, visit);
+  };
+  visit(body);
+  return found;
+}
+
+/**
+ * 노드가 상태 쓰기 모양이면 수신자와 상태 값이다(수신자가 응답 객체인지는 호출자가 본다).
+ *
+ * @param node 노드
+ * @returns 수신자와 값(값이 undefined면 404가 아닌 상태), 상태 쓰기가 아니면 undefined
+ */
+function statusArgument(node: ts.Node): { receiver: ts.Expression; value: ts.Expression | undefined } | undefined {
+  if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)) {
+    const name = node.expression.name.text;
+    if (STATUS_CALLS.has(name)) return { receiver: node.expression.expression, value: node.arguments[0] };
+    if (name === 'redirect') return { receiver: node.expression.expression, value: undefined };
+  }
+  if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken && ts.isPropertyAccessExpression(node.left)
+    && STATUS_PROPERTIES.has(node.left.name.text)) {
+    return { receiver: node.left.expression, value: node.right };
+  }
+  return undefined;
+}
+
+/**
+ * 상태 값 식이 가질 수 있는 상태다. 리터럴 `404`만 404이고, 식 안에 `404`가 있으면(`found ? 200 : 404`) 둘 다 가능하다.
+ *
+ * @param value 상태 값
+ * @returns 상태 비트
+ */
+function valueBits(value: ts.Expression | undefined): number {
+  if (value === undefined) return OTHER;
+  const node = unwrap(value);
+  if (ts.isNumericLiteral(node)) return node.text === '404' ? NOT_FOUND : OTHER;
+  let mentions = false;
+  const visit = (child: ts.Node): void => {
+    if (ts.isNumericLiteral(child) && child.text === '404') mentions = true;
+    else if (!mentions) ts.forEachChild(child, visit);
+  };
+  visit(node);
+  return mentions ? NOT_FOUND | OTHER : OTHER;
+}
+
+/** break·continue가 모이는 곳이다(반복문·switch 하나). */
+interface JumpTarget {
+  breaks: number;
+  continues: number;
+  readonly loop: boolean;
+}
+
+/**
+ * 함수 하나의 상태 흐름이다. 상태는 "지금까지 마지막으로 쓴 상태"의 가능한 집합(비트)이고, 0은 닿지 않는 자리다.
+ * 문장을 구조대로 따라가며 return과 본문 끝의 상태를 `exits`에 모은다.
+ */
+class StatusFlow {
+  /** 응답하는 함수들의 종료 지점에서 가능한 상태의 합집합 */
+  private exits = 0;
+  /** 지금 따라가는 함수 자신의 return 지점 상태 */
+  private returns = 0;
+  /** 응답 객체를 직접 쓰는 함수가 둘 이상 겹쳤는지(바깥 함수의 종료가 응답인지 알 수 없다) */
+  private layered = false;
+  /** 404일 수 있는 쓰기가 하나라도 있었는지 */
+  private notFoundWritten = false;
+  /** 값을 확정하지 못한 404 쓰기(`cond ? 404 : 200`)가 있었는지 */
+  private mixedValue = false;
+  /** 응답 객체가 다른 곳으로 넘어갔는지(넘겨받은 쪽이 상태를 바꿀 수 있다) */
+  private escaped = false;
+  /** 증명에 넣지 못한 구조(finally의 상태 쓰기)가 있었는지 */
+  private unmodeled = false;
+  /** 분석 중인 함수가 응답 객체를 직접 썼는지(함수마다) */
+  private touched = false;
+  private readonly jumps: JumpTarget[] = [];
+  /** 판정하는 함수의 본문(안쪽 함수가 들어올 때 바깥에서 쓸 수 있는 상태를 구한다) */
+  private root: ts.Node | undefined;
+  private readonly response: string;
+
+  constructor(response: string) {
+    this.response = response;
+  }
+
+  /**
+   * 함수 전체를 따라가 판정한다.
+   *
+   * @param body 본문
+   * @returns 판정
+   */
+  verdict(body: ts.Node): FallbackVerdict {
+    this.root = body;
+    this.runFunction(body, UNSET);
+    if (!this.notFoundWritten) return 'responds';
+    if (this.escaped || this.unmodeled || this.exits === 0) return 'unclear';
+    if (this.exits === NOT_FOUND) return 'not-found';
+    // 404가 아닌 종료가 분명히 있으면 정상 응답도 하는 처리기다. 값이 갈리는 쓰기(`cond ? 404 : 200`)나, 응답을 안쪽 함수에
+    // 맡긴 바깥 함수의 종료처럼 실제 응답인지 모르는 종료가 섞이면 증명하지 못한다.
+    return this.mixedValue || this.layered ? 'unclear' : 'responds';
+  }
+
+  /**
+   * 함수 본문 하나를 따라가 종료 상태를 모은다. 응답 객체를 직접 쓰지 않은 함수의 종료는 응답이 아니므로 세지 않는다
+   * (`(req, res) => { find().then(() => res.status(404).end()); }`의 바깥 함수).
+   *
+   * @param body 본문
+   * @param entry 들어올 때의 상태
+   */
+  private runFunction(body: ts.Node, entry: number): void {
+    const outer = { touched: this.touched, returns: this.returns, jumps: this.jumps.splice(0) };
+    this.touched = false;
+    this.returns = 0;
+    const end = ts.isBlock(body) ? this.statements(body.statements, entry) : this.expression(body, entry);
+    if (this.touched) {
+      if (this.exits !== 0) this.layered = true;
+      this.exits |= this.returns | end;
+    }
+    this.touched = outer.touched;
+    this.returns = outer.returns;
+    this.jumps.push(...outer.jumps);
+  }
+
+  /**
+   * 문장 목록을 차례로 따라간다.
+   *
+   * @param statements 문장 목록
+   * @param state 들어올 때의 상태
+   * @returns 끝의 상태(0이면 끝에 닿지 않는다)
+   */
+  private statements(statements: readonly ts.Statement[], state: number): number {
+    let current = state;
+    for (const statement of statements) {
+      if (current === 0) break;
+      current = this.statement(statement, current);
+    }
+    return current;
+  }
+
+  /**
+   * 문장 하나를 따라간다.
+   *
+   * @param node 문장
+   * @param state 들어올 때의 상태
+   * @returns 문장 뒤의 상태
+   */
+  private statement(node: ts.Statement, state: number): number {
+    if (ts.isBlock(node)) return this.statements(node.statements, state);
+    if (ts.isIfStatement(node)) {
+      const tested = this.expression(node.expression, state);
+      return this.statement(node.thenStatement, tested) | (node.elseStatement === undefined ? tested : this.statement(node.elseStatement, tested));
+    }
+    if (ts.isReturnStatement(node)) {
+      this.returns |= node.expression === undefined ? state : this.expression(node.expression, state);
+      return 0;
+    }
+    if (ts.isThrowStatement(node)) {
+      this.expression(node.expression, state);
+      return 0;
+    }
+    if (ts.isBreakStatement(node) || ts.isContinueStatement(node)) return this.jump(node, state);
+    if (ts.isSwitchStatement(node)) return this.switchStatement(node, state);
+    if (ts.isIterationStatement(node, false)) return this.loop(node, state);
+    if (ts.isTryStatement(node)) return this.tryStatement(node, state);
+    if (ts.isLabeledStatement(node)) return this.statement(node.statement, state);
+    return this.expression(node, state);
+  }
+
+  /**
+   * break·continue를 가장 가까운 대상에 모은다. 레이블로 건너뛰는 흐름은 따라가지 않고 증명에서 뺀다.
+   *
+   * @param node 문장
+   * @param state 상태
+   * @returns 0(뒤 문장에 닿지 않는다)
+   */
+  private jump(node: ts.BreakStatement | ts.ContinueStatement, state: number): number {
+    if (node.label !== undefined) {
+      this.unmodeled = true;
+      return 0;
+    }
+    const target = ts.isBreakStatement(node) ? this.jumps.at(-1) : this.jumps.findLast((candidate) => candidate.loop);
+    if (target !== undefined && ts.isBreakStatement(node)) target.breaks |= state;
+    else if (target !== undefined) target.continues |= state;
+    return 0;
+  }
+
+  /**
+   * switch를 따라간다. 어느 절로든 들어갈 수 있고 절 끝은 다음 절로 흘러간다.
+   *
+   * @param node switch 문
+   * @param state 들어올 때의 상태
+   * @returns 문장 뒤의 상태
+   */
+  private switchStatement(node: ts.SwitchStatement, state: number): number {
+    const tested = this.expression(node.expression, state);
+    const target: JumpTarget = { breaks: 0, continues: 0, loop: false };
+    this.jumps.push(target);
+    let fallthrough = 0;
+    let hasDefault = false;
+    for (const clause of node.caseBlock.clauses) {
+      if (ts.isDefaultClause(clause)) hasDefault = true;
+      else this.expression(clause.expression, tested);
+      fallthrough = this.statements(clause.statements, tested | fallthrough);
+    }
+    this.jumps.pop();
+    return fallthrough | target.breaks | (hasDefault ? 0 : tested);
+  }
+
+  /**
+   * 반복문을 따라간다. 본문은 0번 이상 돌 수 있으므로 상태가 더 늘지 않을 때까지 되풀이한다(비트 셋이라 곧 멈춘다).
+   *
+   * @param node 반복문
+   * @param state 들어올 때의 상태
+   * @returns 문장 뒤의 상태
+   */
+  private loop(node: ts.IterationStatement, state: number): number {
+    const target: JumpTarget = { breaks: 0, continues: 0, loop: true };
+    this.jumps.push(target);
+    let entry = state;
+    for (;;) {
+      let head = entry;
+      ts.forEachChild(node, (child) => {
+        if (child !== node.statement) head = this.expression(child, head);
+      });
+      const after = this.statement(node.statement, head) | target.continues | head;
+      if ((after | entry) === entry) break;
+      entry |= after;
+    }
+    this.jumps.pop();
+    return entry | target.breaks;
+  }
+
+  /**
+   * try를 따라간다. catch는 try 안 어느 지점에서든 들어올 수 있다. finally가 상태를 쓰면 증명에 넣지 않는다.
+   *
+   * @param node try 문
+   * @param state 들어올 때의 상태
+   * @returns 문장 뒤의 상태
+   */
+  private tryStatement(node: ts.TryStatement, state: number): number {
+    const tried = this.statements(node.tryBlock.statements, state);
+    const caught = node.catchClause === undefined ? 0
+      : this.statements(node.catchClause.block.statements, state | tried | this.writtenBits(node.tryBlock));
+    const after = tried | caught;
+    if (node.finallyBlock === undefined) return after;
+    if (this.writtenBits(node.finallyBlock) !== 0) this.unmodeled = true;
+    // 앞이 모두 return·throw로 끝나도 finally는 돈다(응답 객체를 넘기는지 보려고 따라간다). 그때는 뒤 문장에 닿지 않는다.
+    const finished = this.statements(node.finallyBlock.statements, after === 0 ? state : after);
+    return after === 0 ? 0 : finished;
+  }
+
+  /**
+   * 노드 안(안쪽 함수 제외)의 응답 상태 쓰기가 만들 수 있는 상태를 모은다.
+   *
+   * @param node 노드
+   * @returns 상태 비트
+   */
+  private writtenBits(node: ts.Node): number {
+    let bits = 0;
+    const visit = (child: ts.Node): void => {
+      if (ts.isFunctionLike(child)) return;
+      const written = statusArgument(child);
+      if (written !== undefined && this.isResponse(written.receiver)) bits |= valueBits(written.value);
+      ts.forEachChild(child, visit);
+    };
+    visit(node);
+    return bits;
+  }
+
+  /**
+   * 식(또는 문장으로 분류하지 않은 노드)을 평가 순서대로 따라간다.
+   *
+   * @param node 노드
+   * @param state 들어올 때의 상태
+   * @returns 평가 뒤의 상태
+   */
+  private expression(node: ts.Node, state: number): number {
+    if (ts.isFunctionLike(node)) return this.nestedFunction(node, state);
+    if (ts.isConditionalExpression(node)) {
+      const tested = this.expression(node.condition, state);
+      return this.expression(node.whenTrue, tested) | this.expression(node.whenFalse, tested);
+    }
+    if (ts.isBinaryExpression(node) && isShortCircuit(node.operatorToken.kind)) {
+      const left = this.expression(node.left, state);
+      return left | this.expression(node.right, left);
+    }
+    const written = statusArgument(node);
+    if (written !== undefined && this.isResponse(written.receiver)) return this.write(node, written.value, state);
+    if (ts.isIdentifier(node) && node.text === this.response && !isPropertyNamePosition(node)) return this.use(node, state);
+    let current = state;
+    ts.forEachChild(node, (child) => { current = this.expression(child, current); });
+    return current;
+  }
+
+  /**
+   * 응답 상태 쓰기를 반영한다. 수신자와 인자를 먼저 평가한 뒤 상태가 쓴 값으로 바뀐다.
+   *
+   * @param node 쓰기 노드
+   * @param value 상태 값
+   * @param state 들어올 때의 상태
+   * @returns 쓴 뒤의 상태
+   */
+  private write(node: ts.Node, value: ts.Expression | undefined, state: number): number {
+    let current = state;
+    ts.forEachChild(node, (child) => { current = this.expression(child, current); });
+    if (current === 0) return 0;
+    const bits = valueBits(value);
+    if ((bits & NOT_FOUND) !== 0) this.notFoundWritten = true;
+    if (bits === (NOT_FOUND | OTHER)) this.mixedValue = true;
+    return bits;
+  }
+
+  /**
+   * 응답 객체 식별자 하나를 본다. 속성 접근·호출의 수신자가 아니면 다른 곳으로 넘어간 것이다.
+   *
+   * @param node 식별자
+   * @param state 상태
+   * @returns 상태(그대로)
+   */
+  private use(node: ts.Identifier, state: number): number {
+    this.touched = true;
+    const parent = node.parent;
+    const isReceiver = parent !== undefined && (ts.isPropertyAccessExpression(parent) || ts.isElementAccessExpression(parent)) && parent.expression === node;
+    if (!isReceiver) this.escaped = true;
+    return state;
+  }
+
+  /**
+   * 안쪽 함수를 따라간다. 언제 불릴지 모르므로 들어올 때의 상태는 지금 상태와 바깥에서 쓸 수 있는 상태의 합집합이다.
+   * 같은 이름의 매개변수로 응답 객체를 가리면 그 함수는 응답과 무관하다.
+   *
+   * @param node 함수
+   * @param state 지금 상태
+   * @returns 지금 상태(안쪽 함수 정의는 바깥 흐름을 바꾸지 않는다)
+   */
+  private nestedFunction(node: ts.SignatureDeclaration, state: number): number {
+    const body = (node as { body?: ts.Node }).body;
+    if (body === undefined || node.parameters.some((parameter) => bindsName(parameter.name, this.response))) return state;
+    this.runFunction(body, state | this.writtenBits(this.root ?? body));
+    return state;
+  }
+
+  /**
+   * 수신자가 응답 객체에서 시작하는지 본다(`res`, `res.type('txt')`, `ctx.response`).
+   *
+   * @param receiver 수신자 식
+   * @returns 그렇다면 true
+   */
+  private isResponse(receiver: ts.Expression): boolean {
+    let node: ts.Expression = unwrap(receiver);
+    for (;;) {
+      if (ts.isIdentifier(node)) return node.text === this.response;
+      if (ts.isPropertyAccessExpression(node) || ts.isCallExpression(node)) node = unwrap(node.expression);
+      else return false;
+    }
+  }
+}
+
+/**
+ * 식별자가 값 참조가 아니라 속성 이름 자리에 있는지 본다(`box.res`, `{ res: 1 }`, `{ res: local }` 구조 분해의 키).
+ *
+ * @param node 식별자
+ * @returns 속성 이름 자리면 true
+ */
+function isPropertyNamePosition(node: ts.Identifier): boolean {
+  const parent = node.parent;
+  if (parent === undefined) return false;
+  if (ts.isPropertyAccessExpression(parent) || ts.isPropertyAssignment(parent) || ts.isMethodDeclaration(parent) || ts.isPropertyDeclaration(parent)) {
+    return parent.name === node;
+  }
+  return ts.isBindingElement(parent) && parent.propertyName === node;
+}
+
+/**
+ * 바인딩 이름이 주어진 이름을 선언하는지 본다(구조 분해 포함).
+ *
+ * @param name 바인딩 이름
+ * @param text 찾는 이름
+ * @returns 선언하면 true
+ */
+function bindsName(name: ts.BindingName, text: string): boolean {
+  if (ts.isIdentifier(name)) return name.text === text;
+  return name.elements.some((element) => !ts.isOmittedExpression(element) && bindsName(element.name, text));
+}
+
+/**
+ * 오른쪽을 경우에 따라서만 평가하는 연산자(`&&`·`||`·`??`와 그 대입형)인지 본다.
+ *
+ * @param kind 연산자
+ * @returns 그렇다면 true
+ */
+function isShortCircuit(kind: ts.SyntaxKind): boolean {
+  return kind === ts.SyntaxKind.AmpersandAmpersandToken || kind === ts.SyntaxKind.BarBarToken || kind === ts.SyntaxKind.QuestionQuestionToken
+    || kind === ts.SyntaxKind.AmpersandAmpersandEqualsToken || kind === ts.SyntaxKind.BarBarEqualsToken || kind === ts.SyntaxKind.QuestionQuestionEqualsToken;
+}

@@ -5,6 +5,7 @@
 ## [Unreleased]
 
 4개 모델 병렬 감사(2026-12-26, `8b762d5` 기준)에서 확인된 결함을 고쳤다. 항목 끝의 괄호는 감사 보고서의 발견 번호다.
+그 수정본(`f967195`)의 재검토(Astra R1, 2026-12-26)에서 확인된 결함도 고쳤고, 그 항목은 괄호에 "재검토 H1"처럼 적었다.
 
 ### Security
 
@@ -27,6 +28,27 @@
 
 ### Fixed
 
+- routes(Express·Koa): `use()` 함수의 404 판정이 응답이 아닌 값의 `.status = 404`를 응답으로 읽고, 늘 404로 끝나는 함수를
+  라우트로 내던 문제를 고쳤다(재검토 H1). `app.use((req, res) => { res.status(404); res.send(x ? 'a' : 'b'); })`가 `ANY /`와
+  `ANY /{**}`로 나왔고, `app.use((req, res) => { const row = {}; row.status = 404; res.json(row); })`는 사실이 없었다. 이제 응답
+  매개변수(Express 둘째, Koa 첫째)에 쓴 상태만 보고 종료 경로마다 따진다: 모든 경로가 404면 라우트가 아니고, 404가 아닌 경로가
+  증명되면 open-ended 라우트이며, 정하지 못하면(`res.status(x ? 404 : 200)`, 응답을 다른 함수에 넘김, 라벨 붙은 점프, 상태를 쓰는
+  `finally`) 사실 없이 그 접두사 범위의 `route-coverage:`로 알린다.
+- routes: 읽는 자리보다 늦게 실행되는 유일 대입, 반복문이 다시 선언한 `var`, 컨테이너에 담아 넘긴 객체를 구조 분해한 매개변수의
+  쓰기를 놓치던 문제를 고쳤다(재검토 H2). `let suffix; app.get('/api/' + suffix, h); suffix = 'v2';`는 `/api/v2`가 아니라
+  `/api/undefined`이고, `var p = '/old'; for (var p of ['/new']) {} app.get(p, h);`는 `/new`이며,
+  `function update({ options }) { options.prefix = '/new'; } update({ options: opts });`는 `opts`를 바꾼다. 이제 유일 대입은 읽는
+  자리보다 먼저 실행될 때만 값으로 읽고(나중에 불리는 함수 안의 읽기는 그 함수가 대입 뒤에 정의될 때), 나머지는 dynamic이다.
+  Fastify `app.register(routes, opts)`의 접두사와 Drizzle `pgTable(opts.name, …)`의 이름도 같은 쓰기 색인을 쓴다.
+- routes: 구조 분해 대입·별칭 속성 쓰기로 바뀐 라우터와 다시 대입한 핸들러를 초기값으로 확정하던 문제를 고쳤다(재검토 H3).
+  `let r = a; [r] = [b]; r.get('/ping', h);`는 coverage를 `/a/ping`으로 좁혔고, `const alias = box; alias.r = b; box.r.get(…)`은
+  `a`에 등록했으며, `let f = (q, s) => s.end(); f = (q, s, next) => next(); app.use('/api', f);`는 첫 함수로 판단했다. 이제 따라가지
+  않는 쓰기를 거친 라우터 참조는 범위 없는 `route-coverage:` limitation으로 알리고, 다시 대입한 핸들러 이름은 함수로 풀지 않는다.
+- routes(Fastify): 최상위 `await` 뒤에 쓴 skip-override를 그보다 앞선 등록에 소급해 접두사 없는 경로로 확정하던 문제를 고쳤다
+  (재검토 H4). `app.register(routes, { prefix: '/v1' }); await app.ready(); fp(routes);`는 `ready()`에서 플러그인이 캡슐화된 채
+  실행돼 `/v1/x`인데 `/x`를 냈다(`routes[Symbol.for('skip-override')] = true`도 같다). 이제 `await` 뒤의 쓰기는 같은 파일의 모듈
+  최상위 등록보다 앞에 있거나, 등록이 다른 파일에 있고 쓰기가 플러그인을 선언한 파일에 있을 때만 참을 쓴 근거다. 그 밖에는 접두사를
+  모르는 값(dynamic + `route-coverage:`)으로 낸다. `await` 없이 등록 뒤에 쓴 `fp(routes)`는 그대로 `/x`다.
 - graph·reach·impact: 구조 분해한 지역 변수를 다시 대입해도 원래 객체 멤버로 `direct` 간선을 내던 문제를 고쳤다(Astra H13).
   `let { go } = handlers; go = replacement; go();`는 `handlers.go` 직접 호출이 아니다. 쓰기가 있는 구조 분해 바인딩은 `indirect`
   미해석으로 세고, 값 흐름 모드(`bound`)가 실제 후보를 잇는다. 다시 대입하지 않은 바인딩은 그대로 `direct`다.

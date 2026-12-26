@@ -41,9 +41,13 @@ export interface WriteIndex {
   isReassigned(symbol: ts.Symbol): boolean;
   /**
    * 초기값 없이 선언한 변수에 같은 블록의 문장 수준 대입이 정확히 하나일 때 그 우변이다(`let app; app = create();`).
-   * 그 대입은 조건 없이 한 번 실행되므로 초기값처럼 읽을 수 있다.
+   * 그 대입은 조건 없이 한 번 실행되므로 초기값처럼 읽을 수 있다. 다만 읽는 자리가 대입보다 먼저 실행될 수 있으면
+   * (`let s; use(s); s = 'v2'`) 그때의 값은 `undefined`이므로 우변을 돌려주지 않는다.
+   *
+   * @param symbol 변수
+   * @param read 값을 읽는 자리. 다른 모듈에서 읽는 내보낸 값처럼 자리를 모르면 undefined(순서를 따지지 않는다).
    */
-  soleAssignment(symbol: ts.Symbol): ts.Expression | undefined;
+  soleAssignment(symbol: ts.Symbol, read: ts.Node | undefined): ts.Expression | undefined;
   /**
    * 심볼이 가리키는 객체의 자기 속성이 바뀔 수 있는지 본다.
    *
@@ -117,7 +121,7 @@ export function createWriteIndex(checker: ts.TypeChecker, sourceFiles: () => Ite
   return {
     writes,
     isReassigned: (symbol) => writes(symbol) !== undefined || isRedeclared(checker, symbol),
-    soleAssignment: (symbol) => soleAssignmentOf(checker, symbol, writes(symbol)),
+    soleAssignment: (symbol, read) => soleAssignmentOf(checker, symbol, writes(symbol), read),
     isMutated: (symbol, property) => {
       const found = mutation(symbol);
       if (found === undefined) return false;
@@ -224,16 +228,76 @@ function isRedeclared(checker: ts.TypeChecker, symbol: ts.Symbol): boolean {
  * @param checker TypeChecker
  * @param symbol 심볼
  * @param writes 쓰기 기록
+ * @param read 값을 읽는 자리(모르면 undefined)
  * @returns 우변 또는 undefined
  */
-function soleAssignmentOf(checker: ts.TypeChecker, symbol: ts.Symbol, writes: SymbolWrites | undefined): ts.Expression | undefined {
+function soleAssignmentOf(checker: ts.TypeChecker, symbol: ts.Symbol, writes: SymbolWrites | undefined, read: ts.Node | undefined): ts.Expression | undefined {
   if (writes === undefined || writes.count !== 1 || !writes.plain || writes.assignments.length !== 1) return undefined;
   const declaration = symbolKey(checker, symbol);
   if (declaration === undefined || !ts.isVariableDeclaration(declaration) || declaration.initializer !== undefined) return undefined;
   const statement = declaration.parent.parent;
   const assignment = writes.assignments[0]!;
   if (!ts.isVariableStatement(statement) || !ts.isExpressionStatement(assignment.parent)) return undefined;
-  return assignment.parent.parent === statement.parent ? assignment.right : undefined;
+  if (assignment.parent.parent !== statement.parent) return undefined;
+  return read === undefined || runsBefore(assignment, read) ? assignment.right : undefined;
+}
+
+/**
+ * 문장 수준 대입이 읽는 자리보다 먼저 실행된다고 볼 수 있는지 본다.
+ *
+ * - 다른 파일에서 읽으면 그 모듈의 최상위 문장이 끝난 뒤라고 본다.
+ * - 같은 함수(또는 모듈 최상위) 안이면 대입이 읽기보다 앞에 있어야 한다.
+ * - 읽기가 안쪽 함수에 있으면 그 함수가 대입보다 뒤에서 정의돼야 하고, 끌어올려지는 함수 선언이면 대입 앞에서 그 이름을
+ *   쓰는 곳이 없어야 한다(`f(); s = 'v2'; function f() { use(s); }`).
+ *
+ * @param assignment 대입 식
+ * @param read 읽는 자리
+ * @returns 먼저 실행되면 true
+ */
+function runsBefore(assignment: ts.BinaryExpression, read: ts.Node): boolean {
+  if (read.getSourceFile() !== assignment.getSourceFile()) return true;
+  if (read.pos < assignment.end) return false;
+  const home = functionContainer(assignment);
+  let outermost: ts.Node | undefined;
+  for (let container = functionContainer(read); container !== home; container = functionContainer(container)) {
+    if (ts.isSourceFile(container)) return false;
+    outermost = container;
+  }
+  if (outermost === undefined) return true;
+  if (outermost.pos < assignment.end) return false;
+  if (!ts.isFunctionDeclaration(outermost)) return true;
+  return outermost.name !== undefined && !mentionsBefore(home, outermost.name.text, assignment.end);
+}
+
+/**
+ * 노드를 감싼 가장 가까운 함수(없으면 소스 파일)다.
+ *
+ * @param node 노드
+ * @returns 함수 또는 소스 파일
+ */
+function functionContainer(node: ts.Node): ts.Node {
+  let current = node.parent;
+  while (current !== undefined && !ts.isFunctionLike(current) && !ts.isSourceFile(current)) current = current.parent;
+  return current ?? node.getSourceFile();
+}
+
+/**
+ * 범위 안에서 주어진 위치보다 앞에 그 이름의 식별자가 있는지 본다.
+ *
+ * @param scope 살필 범위
+ * @param name 이름
+ * @param end 이 위치 앞만 본다
+ * @returns 있으면 true
+ */
+function mentionsBefore(scope: ts.Node, name: string, end: number): boolean {
+  let found = false;
+  const visit = (node: ts.Node): void => {
+    if (found || node.pos >= end) return;
+    if (ts.isIdentifier(node) && node.text === name) found = true;
+    else ts.forEachChild(node, visit);
+  };
+  ts.forEachChild(scope, visit);
+  return found;
 }
 
 /** 소스를 걸으며 쓰기·변형·별칭을 모으는 수집기다. */
@@ -274,8 +338,10 @@ class WriteCollector {
       this.target(node.left, node.operatorToken.kind === ts.SyntaxKind.EqualsToken ? node : undefined);
     } else if ((ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node)) && isUpdateOperator(node.operator)) {
       this.target(node.operand, undefined);
-    } else if ((ts.isForInStatement(node) || ts.isForOfStatement(node)) && !ts.isVariableDeclarationList(node.initializer)) {
-      this.target(node.initializer, undefined);
+    } else if (ts.isForInStatement(node) || ts.isForOfStatement(node)) {
+      // `for (var p of …)`는 바깥의 `var p`를 다시 선언해 돌 때마다 쓴다. 선언 목록의 이름도 쓰기 대상이다.
+      if (ts.isVariableDeclarationList(node.initializer)) for (const declaration of node.initializer.declarations) this.declared(declaration.name);
+      else this.target(node.initializer, undefined);
     } else if (ts.isDeleteExpression(node)) {
       this.mutateAccess(node.expression);
     } else if (ts.isVariableDeclaration(node) && node.initializer !== undefined) {
@@ -327,6 +393,20 @@ class WriteCollector {
         this.target(ts.isSpreadElement(element) ? element.expression : defaultedTarget(element), undefined);
       }
     }
+  }
+
+  /**
+   * 반복문이 선언한 이름(구조 분해 포함)을 쓰기로 센다.
+   *
+   * @param name 선언 이름
+   */
+  private declared(name: ts.BindingName): void {
+    if (ts.isIdentifier(name)) {
+      const key = this.keyAt(name);
+      if (key !== undefined) this.write(key, undefined);
+      return;
+    }
+    for (const element of name.elements) if (!ts.isOmittedExpression(element)) this.declared(element.name);
   }
 
   /**
@@ -512,7 +592,9 @@ class WriteCollector {
   }
 
   /**
-   * 선언 이름(식별자·구조 분해 패턴)을 원본에 별칭으로 묶는다. 패턴의 원소는 원본의 일부다.
+   * 선언 이름(식별자·구조 분해 패턴)을 원본에 별칭으로 묶는다. 패턴의 원소는 원본의 일부다. 다만 원본을 **담은** 값
+   * (`{ options: opts }`, `[opts]`)을 구조 분해하면 원소가 원본 자신일 수 있으므로 같은 객체로 묶는다 — 그래야
+   * `function update({ options }) { options.prefix = …; }`에 `update({ options: opts })`로 넘긴 `opts`의 자기 속성 쓰기가 전파된다.
    *
    * @param name 선언 이름
    * @param sources 원본 목록
@@ -524,7 +606,7 @@ class WriteCollector {
       if (key !== undefined) this.alias(key, sources);
       return;
     }
-    const parts = sources.map((source) => ({ key: source.key, kind: 'part' as const }));
+    const parts = sources.map((source): AliasSource => ({ key: source.key, kind: source.kind === 'inside' ? 'same' : 'part' }));
     for (const element of name.elements) {
       if (!ts.isOmittedExpression(element)) this.bind(element.name, parts);
     }

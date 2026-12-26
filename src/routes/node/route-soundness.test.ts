@@ -331,6 +331,118 @@ test('use() 함수는 모든 응답이 404일 때만 "찾지 못함" 처리기�
   assert.ok(factLines(koa).some((line) => line.startsWith('ANY root /legacy')), factLines(koa).join('\n'));
 });
 
+test('use() 함수의 404 판정은 응답 매개변수의 상태를 종료 경로마다 본다', async () => {
+  // PR #64 재검토 H1: 본문 값을 고르는 `?:` 때문에 항상 404인 처리기가 ANY `/`·`/{**}` 선언이 되어, 없는 경로를 부르는
+  // 호출이 모두 일치했다. 반대로 `row.status = 404`(200으로 JSON을 보낸다)는 선언도 한계도 없이 빠졌다.
+  const express = await scanNodeProject(expressApp([
+    "app.get('/ok', (req, res) => res.end());",
+    "app.use('/report', (req, res) => { const row = {}; row.status = 404; res.json(row); });",
+    "app.use('/maybe', (req, res) => { res.status(req.query.found ? 200 : 404).end(); });",
+    "app.use((req, res) => res.status(404).send(req.query.debug ? 'detail' : 'Not found'));",
+  ]));
+  assert.deepEqual(factLines(express), ['ANY root /report optional #1 ci prefix', 'ANY root /report/{**} - #1 ci', 'GET root /ok optional #0 ci']);
+  // 404만 응답하는지 증명하지 못한 함수는 끝이 열린 선언이 아니라 그 접두사의 한계다.
+  const unclear = limitationsWith(express, 'route-coverage: 1 registration(s) of a use() function that writes a 404 status on some paths');
+  assert.deepEqual(unclear.map((entry) => entry.scope?.['templatePrefixes']), [['/maybe']]);
+
+  const koa = await scanNodeProject({
+    'package.json': packageJson({ koa: '2.15.3', '@koa/router': '13.1.0' }),
+    'tsconfig.json': ambientTypesFreeConfig,
+    'src/app.js': [
+      "const Koa = require('koa');",
+      "const Router = require('@koa/router');",
+      'const app = new Koa();',
+      'const router = new Router();',
+      "router.use('/report', (ctx) => { const row = {}; row.status = 404; ctx.body = row; });",
+      "router.use('/maybe', (ctx) => { ctx.status = ctx.query.found ? 200 : 404; });",
+      "router.use('/gone', (ctx) => { ctx.status = 404; ctx.body = ctx.query.debug ? 'detail' : 'Not found'; });",
+      'app.use(router.routes());',
+      'module.exports = app;',
+    ].join('\n'),
+  });
+  assert.deepEqual(factLines(koa).map((line) => line.split(' ').slice(0, 3).join(' ')), ['ANY root /report', 'ANY root /report/{**}']);
+  assert.equal(limitationsWith(koa, 'route-coverage: 1 registration(s) of a use() function that writes a 404 status on some paths').length, 1);
+});
+
+/** 따라가지 못하는 쓰기를 거친 라우터 참조 한계의 앞부분이다. */
+const UNFOLLOWED_WRITE = 'route-coverage: 1 router reference(s) go through a variable or property written in a way tsograph does not follow';
+
+test('읽기보다 늦은 유일 대입과 반복문이 다시 선언한 var는 경로로 확정하지 않는다', async () => {
+  // PR #64 재검토 H2: 실제 경로는 `/api/undefined`·`/new`인데 `/api/v2`·`/old`를 정적 사실로 냈다.
+  const late = await scanNodeProject(expressApp([
+    'const h = (req, res) => res.end();',
+    "let suffix; app.get('/api/' + suffix, h); suffix = 'v2';",
+    "var p = '/old'; for (var p of ['/new']) {} app.get(p, h);",
+    // 읽기보다 앞선 유일 대입은 그대로 읽는다.
+    "let early; early = 'v1'; app.get('/api/' + early, h);",
+  ]));
+  assert.deepEqual(factLines(late), [
+    'GET root /api/v1 optional #2 ci',
+    'GET root /api/{dynamic} - dynamic{"templatePrefixes":["/api"]} #0 ci',
+    'GET root {dynamic} - dynamic{"templatePrefixes":["/"]} #1 ci',
+  ]);
+});
+
+test('컨테이너에 담아 넘긴 객체를 구조 분해한 매개변수로 바꾸면 Fastify 옵션의 prefix를 확정하지 않는다', async () => {
+  // PR #64 재검토 H2: `update({ options: opts })`가 `options.prefix = '/new'`로 바꾸는데 `/old/x`를 냈다(실제는 `/new/x`).
+  const document = await scanNodeProject({
+    'package.json': packageJson({ fastify: '5.2.1' }),
+    'tsconfig.json': ambientTypesFreeConfig,
+    'src/app.js': [
+      "const fastify = require('fastify');",
+      'const app = fastify();',
+      "async function routes(instance) { instance.get('/x', async () => 1); }",
+      "const opts = { prefix: '/old' };",
+      "function update({ options }) { options.prefix = '/new'; }",
+      'update({ options: opts });',
+      'app.register(routes, opts);',
+      'module.exports = app;',
+    ].join('\n'),
+  });
+  assert.equal(factLines(document).some((line) => line.includes('/old')), false, factLines(document).join('\n'));
+  assert.equal(document.facts.every((fact) => fact.dynamic === true || fact.pathAnchor === 'base'), true);
+});
+
+test('구조 분해 대입·별칭 속성 쓰기를 거친 라우터는 아는 후보로 범위를 좁히지 않고 범위 없는 한계로 알린다', async () => {
+  // PR #64 재검토 H3: `[r] = [b]` 뒤의 등록은 실제로 `/b/ping`인데 한계 범위가 `/a/ping`뿐이라 isthmus가 `/b/ping` 호출을 오류로 냈다.
+  const routers = ['const h = (req, res) => res.end();', 'const a = express.Router();', 'const b = express.Router();', "app.use('/a', a);", "app.use('/b', b);"];
+  const destructured = await scanNodeProject(expressApp([...routers, "let r = a; [r] = [b]; r.get('/ping', h);"]));
+  assert.deepEqual(factLines(destructured), []);
+  const unscoped = limitationsWith(destructured, UNFOLLOWED_WRITE);
+  assert.equal(unscoped.length, 1);
+  assert.equal(unscoped[0]!.scope, undefined);
+
+  // 초기값이 없어 후보가 하나도 없을 때도 등록을 조용히 버리지 않는다.
+  const bare = await scanNodeProject(expressApp([...routers, "let r; [r] = [b]; r.get('/ping', h);"]));
+  assert.deepEqual(factLines(bare), []);
+  assert.equal(limitationsWith(bare, UNFOLLOWED_WRITE).length, 1);
+
+  // 별칭으로 바꾼 속성은 선언의 초기값(`a`)으로 되돌려 읽지 않는다. 예전에는 `/a/ping`을 정적 사실로 냈다.
+  const aliased = await scanNodeProject(expressApp([...routers, 'const box = { r: a }; const alias = box; alias.r = b;', "box.r.get('/ping', h);"]));
+  assert.deepEqual(factLines(aliased), []);
+  assert.equal(limitationsWith(aliased, UNFOLLOWED_WRITE).length, 1);
+
+  // 단순 재대입은 후보를 모두 알므로 지금처럼 후보 경로를 범위로 낸다.
+  const plain = await scanNodeProject(expressApp([...routers, "let r = a; r = b; r.get('/ping', h);"]));
+  assert.deepEqual(conditionalTemplates(plain), ['/a/ping', '/b/ping']);
+  assert.equal(limitationsWith(plain, UNFOLLOWED_WRITE).length, 0);
+});
+
+test('다시 대입한 핸들러 이름은 초기값의 함수로 판단하지 않는다', async () => {
+  // PR #64 재검토 H3: `f = (q, s, next) => next()`로 바꾼 뒤에도 처음의 종료 처리기로 보아 `/api`를 끝이 열린 ANY 선언으로 냈다.
+  const document = await scanNodeProject(expressApp([
+    'let f = (q, s) => s.end(); f = (q, s, next) => next();',
+    "app.use('/api', f);",
+    'const holder = { h: (q, s) => s.end() }; holder.h = (q, s, next) => next();',
+    "app.use('/held', holder.h);",
+    // 읽기 전에 한 번만 대입한 이름은 그 함수다.
+    "let once; once = (q, s) => s.end(); app.use('/once', once);",
+  ]));
+  assert.deepEqual(factLines(document), ['ANY root /once optional #0 ci prefix', 'ANY root /once/{**} - #0 ci']);
+  // 두 등록(`/api`·`/held`)은 선언이 아니라 풀지 못한 값의 한계다(같은 문장은 한 줄로 합친다).
+  assert.equal(limitationsWith(document, 'route-coverage: 1 registration(s) of a value passed to use() that tsograph could not resolve').length, 1);
+});
+
 test('라우트 없이 mount와 미들웨어만 곱으로 느는 DAG는 방문 상한에서 멈추고 그 원인을 알린다', async () => {
   // Astra M10: r0에 미들웨어 하나만 두고 단계마다 앞 라우터를 두 경로에 붙이면 방문이 2^N이 된다. 펼친 라우트 수는 0이라
   // 예전 상한에 걸리지 않았다(깊이 12에서 미들웨어 4,096회, 깊이가 늘면 끝나지 않는다).

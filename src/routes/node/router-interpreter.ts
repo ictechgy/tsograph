@@ -127,6 +127,8 @@ export interface InterpretationResult {
   readonly unboundRouterArguments: number;
   /** 인자를 라우터로 풀지 못한 (타입 주석 없는) 매개변수에 경로와 핸들러를 등록하는 모양의 호출 자리 수 */
   readonly unresolvedParameterRoutes: number;
+  /** 따라가지 못하는 쓰기를 거친 라우터 참조 수 */
+  readonly unfollowedWriteRouters: number;
 }
 
 /** 문장을 걸은 뒤 제어가 어디로 가는지다. */
@@ -187,6 +189,8 @@ class RouterInterpreter implements InterpreterContext {
   private readonly unboundRouterArguments = new Set<ts.Node>();
   /** 인자를 라우터로 풀지 못한 매개변수에 대한 라우트 등록 모양의 호출 자리 */
   private readonly unresolvedParameterRoutes = new Set<ts.Node>();
+  /** 따라가지 못하는 쓰기(구조 분해·반복문 대상·복합 대입·별칭을 통한 속성 쓰기)를 거친 라우터 참조 자리(선언 또는 등록 호출) */
+  private readonly unfollowedWriteRouters = new Set<ts.Node>();
   /** 파일별 식별자 글자 → 나온 횟수(참조 없는 함수 선언을 가리는 데 쓴다) */
   private readonly identifierCounts = new Map<ts.SourceFile, Map<string, number>>();
 
@@ -219,7 +223,7 @@ class RouterInterpreter implements InterpreterContext {
    * @returns 결과
    */
   result(): InterpretationResult {
-    return { instances: [...this.instances.values()], events: this.events, truncatedCalls: this.truncatedCalls, unfollowedRouterCalls: this.unfollowedRouterCalls.size, unboundRouterArguments: this.unboundRouterArguments.size, unresolvedParameterRoutes: this.unresolvedParameterRoutes.size };
+    return { instances: [...this.instances.values()], events: this.events, truncatedCalls: this.truncatedCalls, unfollowedRouterCalls: this.unfollowedRouterCalls.size, unboundRouterArguments: this.unboundRouterArguments.size, unresolvedParameterRoutes: this.unresolvedParameterRoutes.size, unfollowedWriteRouters: this.unfollowedWriteRouters.size };
   }
 
   /**
@@ -328,7 +332,7 @@ class RouterInterpreter implements InterpreterContext {
 
   /** @inheritdoc */
   resolveHandler(expression: ts.Expression, frame: Frame, nextParameterIndex: number, call: ts.Node): HandlerInfo {
-    return resolveHandler(this.project, expression, frame, nextParameterIndex, call);
+    return resolveHandler({ checker: this.checker, pathOf: (sourceFile) => this.project.pathOf(sourceFile), writes: this.writes }, expression, frame, nextParameterIndex, call);
   }
 
   /** @inheritdoc */
@@ -374,7 +378,7 @@ class RouterInterpreter implements InterpreterContext {
     const symbol = ts.isIdentifier(node) ? valueSymbolAt(this.checker, node) : symbolAt(this.checker, node.name);
     if (symbol === undefined) return undefined;
     // 다시 대입되는 함수 이름(`register = other`)·매개변수는 호출 시점에 어느 함수인지 모른다.
-    if (this.writes.isReassigned(symbol) && this.writes.soleAssignment(symbol) === undefined) return undefined;
+    if (this.writes.isReassigned(symbol) && this.writes.soleAssignment(symbol, node) === undefined) return undefined;
     const binding = findBinding(frame, symbol);
     if (binding?.expression !== undefined) return this.functionOf(unwrap(binding.expression), binding.frame, depth + 1);
     const declaration = resolveAlias(this.checker, symbol).valueDeclaration;
@@ -383,7 +387,7 @@ class RouterInterpreter implements InterpreterContext {
       const definition = frameForDeclaration(this, declaration, frame) ?? this.moduleFrame(declaration.getSourceFile());
       return { node: declaration, frame: definition };
     }
-    const value = declarationValue(this, declaration, frame);
+    const value = declarationValue(this, declaration, frame, node);
     return value === undefined ? undefined : this.functionOf(unwrap(value.expression), value.frame, depth + 1);
   }
 
@@ -460,7 +464,7 @@ class RouterInterpreter implements InterpreterContext {
    */
   private identifierTargets(node: ts.Identifier, frame: Frame): readonly RouterTarget[] {
     const symbol = valueSymbolAt(this.checker, node);
-    return symbol === undefined ? [] : this.symbolTargets(symbol, frame);
+    return symbol === undefined ? [] : this.symbolTargets(symbol, frame, node);
   }
 
   /**
@@ -468,14 +472,15 @@ class RouterInterpreter implements InterpreterContext {
    *
    * @param symbol 심볼
    * @param frame 프레임
+   * @param read 값을 읽는 자리(한 번만 대입한 변수의 실행 순서를 본다)
    * @returns 대상 목록
    */
-  private symbolTargets(symbol: ts.Symbol, frame: Frame): readonly RouterTarget[] {
+  private symbolTargets(symbol: ts.Symbol, frame: Frame, read: ts.Node): readonly RouterTarget[] {
     const binding = findBinding(frame, symbol);
     const resolved = resolveAlias(this.checker, symbol);
     const declaration = resolved.valueDeclaration ?? resolved.declarations?.[0];
-    if (this.writes.isReassigned(symbol) && this.writes.soleAssignment(symbol) === undefined) return this.reassignedTargets(symbol, binding, declaration, frame);
-    if (binding === undefined) return declaration === undefined ? [] : this.declaredTargets(declaration, frame);
+    if (this.writes.isReassigned(symbol) && this.writes.soleAssignment(symbol, read) === undefined) return this.reassignedTargets(symbol, binding, declaration, frame);
+    if (binding === undefined) return declaration === undefined ? [] : this.declaredTargets(declaration, frame, read);
     const bound = this.bindingTargets(binding);
     // 인자를 라우터로 풀지 못했어도(`helper(routers[0])`) 타입 주석이 라우터인 매개변수면 붙는 위치를 모르는 라우터로 본다 — 그 위의
     // 등록을 조용히 버리지 않고 base 앵커 사실로 남긴다.
@@ -488,12 +493,13 @@ class RouterInterpreter implements InterpreterContext {
    *
    * @param declaration 선언
    * @param frame 프레임
+   * @param read 값을 읽는 자리
    * @returns 대상 목록
    */
-  private declaredTargets(declaration: ts.Declaration, frame: Frame): readonly RouterTarget[] {
+  private declaredTargets(declaration: ts.Declaration, frame: Frame, read: ts.Node): readonly RouterTarget[] {
     if (ts.isSourceFile(declaration)) return this.moduleDefaultTargets(declaration);
     if (ts.isParameter(declaration)) return this.opaqueTargets(declaration);
-    const value = declarationValue(this, declaration, frame);
+    const value = declarationValue(this, declaration, frame, read);
     return value === undefined ? [] : this.resolveTargets(value.expression, value.frame);
   }
 
@@ -515,10 +521,14 @@ class RouterInterpreter implements InterpreterContext {
       const evaluation = frameForDeclaration(this, declaration, frame);
       if (evaluation !== undefined) candidates.push(...this.resolveTargets(declaration.initializer, evaluation));
     }
-    for (const assignment of this.writes.writes(symbol)?.assignments ?? []) {
+    const writes = this.writes.writes(symbol);
+    for (const assignment of writes?.assignments ?? []) {
       const evaluation = frameForDeclaration(this, assignment, frame);
       if (evaluation !== undefined) candidates.push(...this.resolveTargets(assignment.right, evaluation));
     }
+    // 구조 분해 대입(`[r] = [b]`)·반복문 대상·복합 대입은 우변을 따라가지 않는다. 후보 목록이 실제 값을 모두 담지 못하므로,
+    // 아는 후보의 경로만 범위로 삼으면 나머지 라우터의 실제 경로가 오류로 남는다. 범위 없는 한계로 알린다.
+    if (writes?.plain === false && candidates.length > 0 && declaration !== undefined) this.unfollowedWriteRouters.add(declaration);
     return conditionalTargets([...new Set(candidates)]);
   }
 
@@ -611,9 +621,11 @@ class RouterInterpreter implements InterpreterContext {
     }
     const lookup = lookupProperty(this, node.expression, name, frame);
     if (lookup.kind === 'found') return this.resolveTargets(lookup.expression, lookup.frame);
+    // 객체까지는 찾았지만 그 속성이 바뀔 수 있으면(`alias.r = b`) 선언의 초기값으로 되돌려 읽지 않는다.
+    if (lookup.kind === 'unknown' && lookup.settled === true) return [];
     const symbol = symbolAt(this.checker, ts.isPropertyAccessExpression(node) ? node.name : node.argumentExpression);
     const declaration = symbol === undefined ? undefined : resolveAlias(this.checker, symbol).valueDeclaration;
-    const value = declaration === undefined ? undefined : declarationValue(this, declaration, frame);
+    const value = declaration === undefined ? undefined : declarationValue(this, declaration, frame, node);
     return value === undefined ? [] : this.resolveTargets(value.expression, value.frame);
   }
 
@@ -729,7 +741,7 @@ class RouterInterpreter implements InterpreterContext {
     const declaration = exported === undefined ? undefined : resolveAlias(this.checker, exported).valueDeclaration;
     if (declaration === undefined) return undefined;
     if (ts.isFunctionDeclaration(declaration) || ts.isClassDeclaration(declaration)) return undefined;
-    return declarationValue(this, declaration, frame);
+    return declarationValue(this, declaration, frame, undefined);
   }
 
   // --- 인스턴스·사건 ---
@@ -1055,6 +1067,7 @@ class RouterInterpreter implements InterpreterContext {
     const member = memberNameOf(call.expression);
     if (member !== undefined && this.memberNames.has(member)) {
       const receivers = this.resolveTargets(receiverOf(call.expression)!, frame);
+      if (receivers.length === 0 && looksLikeRouteRegistration(call) && this.hasUnfollowedWrite(receiverOf(call.expression)!, frame)) this.unfollowedWriteRouters.add(call);
       if (receivers.length > 0) {
         for (const receiver of receivers) this.adapterOf(receiver).record(receiver, member, call, this.site(call, frame, conditional || receiver.conditional === true), this);
         return;
@@ -1076,6 +1089,27 @@ class RouterInterpreter implements InterpreterContext {
     // (같은 이름의 프로젝트 메서드로 풀리면 센다).
     const routerApi = fn === undefined && member !== undefined && this.memberNames.has(member);
     if (!routerApi && (fn !== undefined || !this.isExternalCallee(call.expression)) && this.passesRouter(call, frame)) this.unfollowedRouterCalls.add(call);
+  }
+
+  /**
+   * 수신자의 값이 따라가지 못하는 쓰기로 정해질 수 있는지 본다: 구조 분해·반복문 대상·복합 대입으로 쓰는 변수
+   * (`let r; [r] = [b]`), 또는 바뀔 수 있는 객체 속성(`alias.r = b` 뒤의 `box.r`).
+   *
+   * @param receiver 수신자 식
+   * @param frame 프레임
+   * @returns 그렇다면 true
+   */
+  private hasUnfollowedWrite(receiver: ts.Expression, frame: Frame): boolean {
+    const node = unwrap(receiver);
+    if (ts.isIdentifier(node)) {
+      const symbol = valueSymbolAt(this.checker, node);
+      return symbol !== undefined && this.writes.writes(symbol)?.plain === false;
+    }
+    if (!ts.isPropertyAccessExpression(node) && !ts.isElementAccessExpression(node)) return false;
+    const name = memberNameOf(node);
+    if (name === undefined) return false;
+    const lookup = lookupProperty(this, node.expression, name, frame);
+    return lookup.kind === 'unknown' && lookup.settled === true;
   }
 
   /**
@@ -1101,7 +1135,7 @@ class RouterInterpreter implements InterpreterContext {
    */
   private shorthandCarriesRouter(property: ts.ShorthandPropertyAssignment, frame: Frame): boolean {
     const value = this.checker.getShorthandAssignmentValueSymbol(property);
-    return value !== undefined && this.symbolTargets(value, frame).length > 0;
+    return value !== undefined && this.symbolTargets(value, frame, property.name).length > 0;
   }
 
   /**
