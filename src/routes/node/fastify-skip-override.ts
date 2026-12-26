@@ -850,8 +850,8 @@ function classifyUse(census: SkipCensus, context: InterpreterContext, use: ts.Ex
 }
 
 /**
- * 호출 인자로 넘긴 바인딩을 분류한다. `fastify-plugin` 한 인자 호출은 건너뜀, 첫 인자로 넘기고 옵션이 캡슐화를 증명하는
- * ({@link fastifyPluginEffect}가 `'encapsulate'`) 호출은 거짓을 씀(둘 다 모듈 최상위·조건 없음일 때, 그 밖의 `fastify-plugin` 호출은 모름),
+ * 호출 인자로 넘긴 바인딩을 분류한다. 첫 인자로 넘긴 `fastify-plugin` 호출은 그 호출이 쓰는 값({@link fastifyPluginEffect})대로 참을 씀·
+ * 거짓을 씀·모름이다(모듈 최상위·조건 없음일 때만, 그 밖의 `fastify-plugin` 호출은 모름),
  * `console.*`은 바꾸지 않음, 호출 대상이 정적으로 하나로 정해지는 프로젝트 함수면 받는 매개변수의 사용을 따라간다({@link projectFunction}).
  * 그 밖(패키지·전역 함수, 메서드, 다시 대입할 수 있는 바인딩, 모르는 호출)은 모름이다 — `fastify-plugin`처럼 받은 함수에 심볼을 쓰는
  * 패키지가 있을 수 있다.
@@ -866,8 +866,8 @@ function classifyArgument(census: SkipCensus, context: InterpreterContext, call:
   const checker = context.checker;
   if (calleeFromPackage(checker, call.expression, ['fastify-plugin'], ['default', '*', 'fastifyPlugin']) !== undefined) {
     if (call.arguments[0] !== argument || !runsOnceAtTopLevel(call)) return 'unknown';
-    if (call.arguments.length === 1) return 'yes';
-    return fastifyPluginEffect(context, call, census.pluginEncapsulate) === 'encapsulate' ? 'off' : 'unknown';
+    const effect = fastifyPluginEffect(context, call, census.pluginEncapsulate);
+    return effect === 'skip' ? 'yes' : effect === 'encapsulate' ? 'off' : 'unknown';
   }
   if (isConsoleCall(context, call)) return 'no';
   const parameter = parameterReceiving(census, context, call, argument);

@@ -27,6 +27,13 @@
 
 ### Fixed
 
+- `routes --role server`가 Fastify에서 `const wrapped = fp(routes); fp(routes, { encapsulate: true })`나
+  `plugin[Symbol.for('skip-override')] = false`처럼 감싼 뒤 같은 함수에 다시 쓰는 코드를 접두사 없는 정적 경로로 확정하던
+  문제를 고쳤다. 감싼 자리만 보지 않고 그 함수의 모든 쓰기를 함께 보아, 마지막 쓰기를 정하지 못하면 접두사를 모르는 dynamic으로 낸다.
+- Fastify에서 풀지 못한 플러그인 값·모르는 패키지 플러그인의 `route-coverage:`·`framework-provided-routes:` 범위를
+  `register()`의 `prefix` 아래로 좁히지 않는다. `fastify-plugin`으로 감싼 플러그인은 접두사 밖에 라우트를 등록할 수 있다.
+- Fastify 라우트 옵션이 전개·계산된 키로 `prefixTrailingSlash`를 가릴 때 기본값(`both`)으로 `prefix`와 `prefix/`를
+  모두 확정하던 문제를 고쳤다. 이제 접두사까지만 아는 dynamic으로 낸다.
 - routes(Express·Koa·Hono): 조건부 mount 아래의 라우트를 무조건 등록된 정적 사실로 내던 문제를 고쳤다(Astra H04, Fable H2,
   Opus H2). `if (flag) app.use('/maybe', r)`의 `/maybe/ping`이 root 사실이었다(프로덕션에 없는 디버그 라우터가 선언으로 나갔다).
   mount의 조건을 순서 판정에만 쓰고 자식으로 내려보내지 않았기 때문이다. 이제 조건부 mount 아래는 그 경로에서 조건부

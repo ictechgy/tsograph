@@ -33,9 +33,10 @@ test('패키지 플러그인을 분류하고 접두사 스코프를 단다', asy
   });
   assert.deepEqual(factLines(document), ['GET root /Mixed optional ci']);
   const provided = limitationsWith(document, 'framework-provided-routes:').map((entry) => entry.scope);
-  assert.deepEqual(provided, [{ templatePrefixes: ['/metrics'] }, { templatePrefixes: ['/'], methods: ['OPTIONS'] }, { templatePrefixes: ['/public'], methods: ['GET', 'HEAD'] }]);
+  // 모르는 패키지(`fastify-metrics`)와 풀지 못한 `import()` 플러그인은 `fastify-plugin`으로 감싸 캡슐화를 끌 수 있어 `{ prefix }` 아래로 좁히지 않는다.
+  assert.deepEqual(provided, [{ templatePrefixes: ['/'] }, { templatePrefixes: ['/'], methods: ['OPTIONS'] }, { templatePrefixes: ['/public'], methods: ['GET', 'HEAD'] }]);
   const coverage = limitationsWith(document, 'route-coverage: 1 registration(s) of').map((entry) => entry.scope);
-  assert.deepEqual(coverage, [{ templatePrefixes: ['/lazy'] }, { templatePrefixes: ['/'] }]);
+  assert.deepEqual(coverage, [{ templatePrefixes: ['/'] }, { templatePrefixes: ['/'] }]);
 });
 
 test('route() 옵션·prefixTrailingSlash·동적 method·접두사 규칙을 다룬다', async () => {
@@ -842,14 +843,16 @@ test('fastify-plugin 4.3.0 이상의 encapsulate: true는 접두사를 붙이고
     'GET root /version strict',
     ...Array.from({ length: 5 }, () => unproven),
   ]);
-  // fastify-plugin 4.2.1은 encapsulate를 읽지 않고 늘 참을 쓴다(실제 fastify 4.29.1: `/inline`·`/written`, 접두사 없음).
+  // fastify-plugin 4.2.1은 encapsulate를 읽지 않고 늘 참을 쓴다(실제 fastify 4.29.1: `/bound`·`/both`·`/inline`·`/written`, 접두사 없음).
   assert.deepEqual(factLines(await scanNodeProject(encapsulateApp('4.2.1'))), [
+    'GET root /both strict',
+    'GET root /bound strict',
     'GET root /false strict',
     'GET root /inline strict',
     'GET root /one strict',
     'GET root /version strict',
     'GET root /written strict',
-    ...Array.from({ length: 5 }, () => unproven),
+    ...Array.from({ length: 3 }, () => unproven),
   ]);
   // 배포본을 정하지 못하면(선언 없음, `^4.0.0`) encapsulate: true가 무엇을 쓰는지 모른다.
   for (const range of [undefined, '^4.0.0']) {
@@ -906,4 +909,56 @@ test('workspace 패키지가 루트와 다른 fastify-plugin을 고정하면 enc
   for (const extra of [{ 'package-lock.json': npm }, { 'pnpm-lock.yaml': pnpm }, {}]) {
     assert.deepEqual(factLines(await scanNodeProject(project(extra))), ['GET root {dynamic} - dynamic{"templatePrefixes":["/"]}']);
   }
+});
+
+/**
+ * `fastify-plugin`을 쓰는 CommonJS 앱 한 파일을 만든다(감사에서 재현한 모양을 줄인 것).
+ *
+ * @param body `app`을 만든 뒤에 오는 줄
+ * @returns 파일
+ */
+function pluginApp(body: readonly string[]): Record<string, string> {
+  return {
+    'package.json': packageJson({ fastify: '5.2.0', 'fastify-plugin': '5.0.0' }),
+    'src/app.js': ["const Fastify = require('fastify');", "const fp = require('fastify-plugin');", 'const app = Fastify();', ...body, 'module.exports = app;'].join('\n'),
+  };
+}
+
+test('감싼 뒤에 같은 함수에 거짓을 쓰는 fastify-plugin 호출·직접 대입이 있으면 접두사 없는 경로로 확정하지 않는다', async () => {
+  const unproven = 'GET root {dynamic} - dynamic{"templatePrefixes":["/"]}';
+  // 실제 fastify 5: 마지막 쓰기가 거짓이라 `/v1/x`다. 예전에는 감싼 자리만 보고 `/x`를 정적 사실로 냈다.
+  const rewrapped = pluginApp(["async function routes(a) { a.get('/x', async () => 'x'); }", 'const wrapped = fp(routes);', 'fp(routes, { encapsulate: true });', "app.register(wrapped, { prefix: '/v1' });"]);
+  assert.deepEqual(factLines(await scanNodeProject(rewrapped)), [unproven]);
+  const overwritten = pluginApp(["const plugin = fp(async function routes(a) { a.get('/x', async () => 'x'); });", "plugin[Symbol.for('skip-override')] = false;", "app.register(plugin, { prefix: '/v1' });"]);
+  assert.deepEqual(factLines(await scanNodeProject(overwritten)), [unproven]);
+  // 등록이 먼저 실행되고 그 뒤에 감싸는 순서도 쓰기 순서를 따지지 않고 모르는 값으로 둔다(등록 시점에는 캡슐화되어 `/v1/x`).
+  const late = pluginApp(["async function routes(a) { a.get('/x', async () => 'x'); }", "app.register(routes, { prefix: '/v1' });", 'if (process.env.SHARED) fp(routes);']);
+  assert.deepEqual(factLines(await scanNodeProject(late)), [unproven]);
+  // 쓰기가 하나뿐이면 그대로 확정한다.
+  const plain = pluginApp(["async function routes(a) { a.get('/x', async () => 'x'); }", "app.register(fp(routes), { prefix: '/v1' });"]);
+  assert.deepEqual(factLines(await scanNodeProject(plain)), ['GET root /x strict']);
+});
+
+test('풀지 못한 플러그인의 route-coverage 범위를 등록 접두사 아래로 좁히지 않는다', async () => {
+  // `fp(routes)` 쪽이면 캡슐화가 꺼져 `/x`가 루트에 등록된다. 접두사 `/tenant` 아래만 가리키면 `/x`를 "없는 경로"로 읽게 된다.
+  const document = await scanNodeProject(pluginApp(["async function routes(a) { a.get('/x', async () => 'x'); }", 'const plugin = process.env.SHARED ? fp(routes) : routes;', "app.register(plugin, { prefix: '/tenant' });"]));
+  assert.deepEqual(factLines(document).filter((line) => line.includes(' /x ')), []);
+  const coverage = limitationsWith(document, 'route-coverage: 1 registration(s) of').map((entry) => entry.scope);
+  assert.deepEqual(coverage, [{ templatePrefixes: ['/'] }]);
+});
+
+test('전개로 가려진 prefixTrailingSlash는 기본값으로 읽지 않고 경로를 모르는 값으로 낸다', async () => {
+  // 실제 fastify: `{ ...o }`는 `/p/`만 등록한다. 예전에는 옵션이 없다고 보아 `/p`와 `/p/`를 모두 정적 사실로 냈다.
+  const document = await scanNodeProject({
+    'package.json': packageJson({ fastify: '5.2.0' }),
+    'src/app.js': [
+      "const Fastify = require('fastify');",
+      'const app = Fastify();',
+      "const o = { prefixTrailingSlash: 'slash' };",
+      "app.register(async (i) => { i.get('/', { ...o }, async () => 'p'); }, { prefix: '/p' });",
+      "app.register(async (i) => { i.get('/', { prefixTrailingSlash: 'slash' }, async () => 'q'); }, { prefix: '/q' });",
+      'module.exports = app;',
+    ].join('\n'),
+  });
+  assert.deepEqual(factLines(document), ['GET root /p{dynamic} - dynamic{"templatePrefixes":["/"]} narrowed', 'GET root /q/ strict']);
 });
