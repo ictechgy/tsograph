@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
+import { isSafeIdentifier } from '../../exchange/bridge-facts.ts';
 import { extractProject } from '../testing.test.ts';
 import { ormLines, usrLines } from './testing.test.ts';
 
@@ -256,4 +257,19 @@ test('import x = require()만 쓰는 프로젝트도 ORM 단계를 연다', () =
   assert.deepEqual(ormLines(files), expected);
   // 무관한 지원 패키지 import를 더해도 결과가 같다.
   assert.deepEqual(ormLines({ ...files, 'src/other.ts': "import { Pool } from 'pg';\nexport const pool = new Pool();\n" }), expected);
+});
+
+test('문자열 모델 이름의 제어 문자는 선언 심볼에서 이스케이프해 교환 계약이 받는 usr를 만든다', () => {
+  // 예전에는 `define('Us\ner', …)`의 줄바꿈이 `#model:` usr에 그대로 들어가 소비자가 문서 전체를 거부했다.
+  const result = extractProject({
+    'src/a.ts': [
+      "import { Sequelize, DataTypes } from 'sequelize';",
+      "const sequelize = new Sequelize('sqlite::memory:');",
+      "export const User = sequelize.define('Us\\ner', { plain: DataTypes.STRING }, { tableName: 'users', timestamps: false });",
+      '',
+    ].join('\n'),
+  });
+  const usrs = usrLines(result).map((line) => line.slice(line.indexOf('@') + 1));
+  assert.deepEqual(usrs, ['src/a.ts#model:Us\\u000aer', 'src/a.ts#model:Us\\u000aer.id', 'src/a.ts#model:Us\\u000aer.plain']);
+  for (const usr of usrs) assert.equal(isSafeIdentifier(usr), true, usr);
 });

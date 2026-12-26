@@ -10,6 +10,7 @@ import {
   MAX_SAVED_GRAPH_NODES,
   SavedGraphError,
   parseSavedGraphSnapshot,
+  savedGraphWriteProblem,
 } from './saved-graph.ts';
 
 const graph: CallGraph = {
@@ -162,4 +163,45 @@ test('선택적인 indirectSites 통계는 닫힌 양수 map이며 raw indirect 
     invalid.statistics.calls.indirectSites = sites;
     expectCode(JSON.stringify(invalid), 'invalid-statistics');
   }
+});
+
+test('쓰기 전 검사는 읽기 쪽이 거부할 스냅샷을 이름 없이 알리고, 읽히는 스냅샷은 통과시킨다', () => {
+  assert.equal(savedGraphWriteProblem(graph), undefined);
+  // 경로가 `#`로 시작하거나 `#`를 담아도 경계는 `location.path`로 정하므로 통과하고, 실제로 다시 읽힌다.
+  const hashed: CallGraph = {
+    ...graph, edges: [],
+    nodes: [
+      { id: '#entry.ts#<module>', kind: 'module', location: { path: '#entry.ts', line: 1, column: 1 } },
+      { id: 'a#b.ts#run', kind: 'function', location: { path: 'a#b.ts', line: 1, column: 1 } },
+    ],
+  };
+  assert.equal(savedGraphWriteProblem(hashed), undefined);
+  const reread = parse(structuredClone(createGraphSnapshot(hashed, {
+    toolVersion: '1.2.3', generatedAt: new Date('2026-10-09T00:00:00.000Z'), project: '/work/project', revision: undefined,
+  })) as unknown as Record<string, unknown>);
+  assert.deepEqual(reread.graph.nodes.map((node) => node.id), ['#entry.ts#<module>', 'a#b.ts#run']);
+
+  const withNode = (id: string, path: string): CallGraph => ({
+    ...graph, edges: [], nodes: [{ id, kind: 'function', location: { path, line: 1, column: 1 } }],
+  });
+  const long = `src/a.ts#${'x'.repeat(8_192)}`;
+  for (const refused of [withNode(long, 'src/a.ts'), withNode('src/a\\b.ts#run', 'src/a\\b.ts'), withNode('src/a.ts#', 'src/a.ts')]) {
+    const problem = savedGraphWriteProblem(refused);
+    assert.match(problem ?? '', /^a symbol id cannot be stored in a saved graph/u);
+    assert.ok(!problem!.includes('xxxx') && !problem!.includes('src/a'), '문구에 이름과 경로를 담지 않는다');
+  }
+  // 경로 뒤에 선언 경로가 없는 id는 읽기 쪽도 거부한다.
+  const emptyDeclaration = snapshot();
+  (emptyDeclaration.nodes as { id: string }[])[0]!.id = 'src/a.ts#';
+  expectCode(JSON.stringify(emptyDeclaration), 'invalid-node');
+
+  assert.match(savedGraphWriteProblem({ ...graph, limitations: ['x'.repeat(16_385)] }) ?? '', /limitation lines/u);
+  assert.match(savedGraphWriteProblem({ ...graph, limitationsByMode: { ...graph.limitationsByMode, bound: ['dup: a', 'dup: a'] } }) ?? '', /limitation lines/u);
+  const tooMany = { ...graph, nodes: { length: MAX_SAVED_GRAPH_NODES + 1 } as unknown as CallGraph['nodes'] };
+  assert.match(savedGraphWriteProblem(tooMany) ?? '', /more than 500000 nodes/u);
+  const tooManyEdges = { ...graph, edges: { length: MAX_SAVED_GRAPH_EDGES + 1 } as unknown as CallGraph['edges'] };
+  assert.match(savedGraphWriteProblem(tooManyEdges) ?? '', /2000000 edges/u);
+  // 읽기 오류가 아닌 예외는 삼키지 않는다.
+  const broken = { ...graph, nodes: { length: 1, [Symbol.iterator]() { throw new TypeError('broken'); } } as unknown as CallGraph['nodes'] };
+  assert.throws(() => savedGraphWriteProblem(broken), TypeError);
 });

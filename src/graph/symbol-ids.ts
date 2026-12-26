@@ -6,6 +6,9 @@
  * `src/lib/repo.ts#Repo.save`, `src/app/api/items/[id]/route.ts#GET`). 어떤 선언에도 속하지 않는
  * 코드(모듈 최상위 문장, 계산된 이름 멤버 안)는 모듈 스코프 `<경로>#<module>`에 속한다.
  *
+ * 문자열 리터럴 이름에 든 제어 문자·줄 구분자·짝 없는 서로게이트는 `\uxxxx`로, 역슬래시는 `\\`로 쓴다
+ * (`symbolSegment`). 교환 계약이 식별자에 이 글자를 금지해, 그대로 내면 소비자가 문서를 통째로 거부하기 때문이다.
+ *
  * 호출 인자로 바로 넘긴 인라인 함수는 자기 id를 갖는다: 콜백 식이 속한 스코프 id 뒤에 `.<호출 대상>(<리터럴>)`
  * 조각을 붙인다(`src/app.ts#<module>.app.get("/x")`, `src/lib/jobs.ts#listJobs.items.map()`, 겹치면 `~2`…).
  * 규칙은 `src/schema/inline-callback.ts`와 `enclosing-symbol.ts`에 있다.
@@ -16,7 +19,7 @@
 
 import ts from 'typescript';
 
-import { enclosingSymbol, MODULE_SCOPE_NAME } from '../schema/enclosing-symbol.ts';
+import { enclosingSymbol, MODULE_SCOPE_NAME, symbolSegment } from '../schema/enclosing-symbol.ts';
 
 export { MODULE_SCOPE_NAME };
 
@@ -57,7 +60,8 @@ export function scopeIdOf(node: ts.Node, path: string): string {
  * @returns 심볼 id
  */
 export function exportBindingId(path: string, exportName: string, node: ts.Node): string {
-  if (node.kind !== ts.SyntaxKind.DefaultKeyword) return `${path}#${exportName}`;
+  // 문자열 export 이름(`export { a as 'x\ny' }`)도 선언 이름과 같은 규칙으로 제어 문자를 바꿔 쓴다.
+  if (node.kind !== ts.SyntaxKind.DefaultKeyword) return `${path}#${symbolSegment(exportName)}`;
   const owner = node.parent;
   const named = (ts.isFunctionDeclaration(owner) || ts.isClassDeclaration(owner)) ? owner.name?.text : undefined;
   return `${path}#${named ?? 'default'}`;

@@ -27,6 +27,21 @@
 
 ### Fixed
 
+- graph·reach·impact: 구조 분해한 지역 변수를 다시 대입해도 원래 객체 멤버로 `direct` 간선을 내던 문제를 고쳤다(Astra H13).
+  `let { go } = handlers; go = replacement; go();`는 `handlers.go` 직접 호출이 아니다. 쓰기가 있는 구조 분해 바인딩은 `indirect`
+  미해석으로 세고, 값 흐름 모드(`bound`)가 실제 후보를 잇는다. 다시 대입하지 않은 바인딩은 그대로 `direct`다.
+- graph·reach·impact: 한글 같은 비ASCII 이름의 JSX 컴포넌트(`<화면 />`)에 `jsx` 간선이 없던 문제를 고쳤다(Astra M14). 컴포넌트
+  후보를 "ASCII 대문자·`_`·`$`로 시작"으로 고르던 것을 TypeScript의 내장 태그 규칙(ASCII 소문자로 시작하거나 `-`를 담으면 내장)의
+  반대로 바꿨다. `<div>`·`<my-element>`는 여전히 간선이 없다.
+- graph·routes·schema: 문자열 리터럴 멤버 이름의 제어 문자가 심볼 id에 그대로 들어가 isthmus가 문서 전체를 거부하던 문제를
+  고쳤다(Astra M13). `class Api { 'a\nb'() {} }`의 `qualifiedName`·`usr`·그래프 노드 id는 이제 `…#Api.a\u000ab`다. 교환 계약이
+  식별자에 금지하는 글자(제어 문자, U+2028, U+2029, 짝 없는 서로게이트)는 `\uxxxx`로, 역슬래시는 `\\`로 쓴다. 문자열 리터럴 내보내기
+  이름과 ORM 선언 심볼(`sequelize.define('…')`의 모델 이름이 드는 `#model:` usr)도 같다. 바뀌는 동작: 이름에 역슬래시가 든 멤버의 id는 역슬래시가 둘이 된다. 그런 글자가 없는 이름의 id는 그대로다.
+- graph: 종료 코드 0으로 저장한 그래프를 `reach`·`impact --graph-file`이 거부하던 문제를 고쳤다(Astra M12). 읽기 쪽이 id의 첫
+  `#`를 파일 경계로 보아 `#entry.ts`처럼 경로에 `#`가 든 파일 하나 때문에 스냅샷 전체가 "invalid or unsorted graph node"였다.
+  이제 경계는 검증한 `location.path` 바로 뒤의 `#`다. 또 쓰는 쪽이 읽기 쪽 검사(id 8,192자, 경로 문자, 노드·간선·limitation
+  수와 길이)를 그대로 돌려, 다시 읽지 못할 스냅샷은 쓰지 않고 이름 없는 문구와 종료 코드 2로 끝낸다. 바뀌는 동작: 8,192자를 넘는
+  심볼 id가 있는 프로젝트의 `graph`는 읽지 못할 파일을 내는 대신 실패한다.
 - `schema`: the ORM value evaluator no longer picks one branch when values differ. Strings are
   compared by text, objects and functions by literal, tables, entities and models by declaration,
   so `db(a ? 'x_archive' : 'x_live')`, a function with two different `return` strings, and

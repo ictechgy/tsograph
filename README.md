@@ -1018,6 +1018,11 @@ node/edge integrity and graph hash; truncated or modified records fail rather th
 The small-input path holds the bounded input and reconstructed graph in memory. The large path holds one bounded
 record and the validated graph, then traversal builds its own indexes; streaming is not a total-memory guarantee.
 No traversal result is returned before complete EOF, counts and graphRevision validation. Recapture after code changes.
+`graph` runs the reader's own node, id and limitation checks before it writes, so a snapshot it writes with exit `0` is
+one `--graph-file` accepts (within the size limits above). A node id is at most 8,192 characters, and its file boundary is
+the `#` right after the node's `location.path`, so a path that itself contains `#` (`#entry.ts`) round-trips. A graph
+with a longer id, or with a source path holding a backslash or a control character, is not written: `graph` exits `2`
+with a message that does not quote the name.
 
 - `graph` writes a `tsograph-graph` v1 snapshot (tsograph's own format, not an isthmus input):
   `nodes` (`id`, `kind`, `location`, optional `entries`, optional `unresolvedCalls`), `edges`
@@ -1069,7 +1074,7 @@ generated clients are never nodes; calls into them are counted as external.
 | `new` | `new C()` → the constructor with a body, else the class node |
 | `callback` | a function value passed as an argument (`items.map(format)`, `withAuth(handler)`) |
 | `reference` | any other function value reference (`export default handler`, `{ onClick: h }`, `action={fn}`) |
-| `jsx` | a JSX component (`<JobList />`) |
+| `jsx` | a JSX component (`<JobList />`, `<화면 />`): every tag that is not intrinsic by TypeScript's rule (an ASCII lowercase first letter, or a `-` in the name) |
 | `alias` | export node → the declaration it resolves to |
 | `initializer` | constructor/class → instance field initializers, derived class without a constructor → base construction, module scope → top-level variable initializers and static fields |
 | `contains` | the node that lexically holds an inline callback → the callback node (`<path>#<module>` → `<path>#<module>.app.get("/users")`). The caller of a callback (`app.get`, `items.map`) is usually external, so this edge keeps reach from the holder and impact from code inside the callback connected. It does not prove the callback runs; before inline callbacks had nodes their code was attributed to the holder, so reach sets are unchanged |
@@ -1639,6 +1644,12 @@ facts, and `symbol.usr` on relation-use facts, so isthmus can chain them by exac
 - Code outside every named declaration (top-level statements, members with computed names, and
   callbacks inside them) belongs to the module scope `<path>#<module>`.
 - An inline callback has its own id: see [inline callback ids](#inline-callback-ids).
+- A member named by a string literal keeps its text, except that the characters the exchange contract forbids in an
+  identifier are written as escapes: a control character, U+2028, U+2029, or a lone surrogate becomes `\uxxxx`
+  (four lowercase hex digits), and a backslash becomes `\\`, so `'a\nb'() {}` in `Api` is `#Api.a\u000ab` and two
+  different names never share an id. Export names that are string literals and ORM declaration symbols (`#model:` ids built from a
+  string model name) follow the same rule. Ids of names
+  without these characters are unchanged.
 - An anonymous default export is `<path>#default` (also for `export default <expr>`).
 - An export that is not itself a named declaration (`export { a as GET }`, `export { GET } from
   './impl'`, `export const { GET } = handlers`, `export let x;`) gets an export node

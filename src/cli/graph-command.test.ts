@@ -629,3 +629,80 @@ test('bounded semantic graph reports its proof-budget partial status in every ou
     assert.ok((streaming ? chunks.join('') : result.standardOutput).includes('analysis-partial: bounded-function-bindings;'));
   }
 });
+
+/**
+ * 합성 프로젝트를 임시 디렉터리에 쓴다.
+ *
+ * @param files 프로젝트 기준 경로와 내용
+ * @returns 실제 경로로 푼 프로젝트 루트
+ */
+function writeSyntheticProject(files: Readonly<Record<string, string>>): string {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'tsograph-roundtrip-')));
+  writeFileSync(join(root, 'package.json'), '{"type":"module"}');
+  writeFileSync(join(root, 'tsconfig.json'), '{"compilerOptions":{"target":"ES2022"},"include":["*.ts"]}');
+  for (const [path, text] of Object.entries(files)) writeFileSync(join(root, path), text);
+  return root;
+}
+
+test('저장에 성공한 그래프는 경로에 #가 있어도 JSON과 NDJSON 모두 다시 읽힌다', async () => {
+  // 예전에는 id의 첫 `#`를 파일 경계로 보아, `#entry.ts`가 하나만 있어도 다른 루트 질의까지 파일 전체를 거부했다.
+  const root = writeSyntheticProject({
+    'index.ts': "import { enter } from './#entry.ts';\nexport function start() { return enter(); }\n",
+    '#entry.ts': 'export function enter() { return leaf(); }\nfunction leaf() { return 1; }\n',
+    'a#b.ts': 'export function mid() { return 1; }\n',
+  });
+  try {
+    for (const format of ['json', 'ndjson']) {
+      const saved = await runGraphCommand(['--project', root, '--format', format], environment());
+      assert.equal(saved.exitCode, 0, saved.standardError);
+      const graphFile = join(root, `graph.${format}`);
+      writeFileSync(graphFile, saved.standardOutput);
+      const savedEnvironment = environment({ buildGraph: async () => { throw new Error('must not build'); } });
+      const reach = await runReachCommand(['--graph-file', graphFile, 'index.ts#start'], savedEnvironment);
+      assert.equal(reach.exitCode, 0, reach.standardError);
+      assert.deepEqual(JSON.parse(reach.standardOutput).reached.map((row: { symbol: { usr: string } }) => row.symbol.usr),
+        ['#entry.ts#enter', '#entry.ts#leaf']);
+      // `#`로 시작하는 경로의 심볼도 루트로 쓸 수 있고, 가운데 `#`가 든 경로도 그대로 읽힌다.
+      const impact = await runImpactCommand(['--graph-file', graphFile, '#entry.ts#leaf'], savedEnvironment);
+      assert.equal(impact.exitCode, 0, impact.standardError);
+      assert.deepEqual(JSON.parse(impact.standardOutput).reached.map((row: { symbol: { usr: string } }) => row.symbol.usr),
+        ['#entry.ts#enter', 'index.ts#start']);
+      const middle = await runReachCommand(['--graph-file', graphFile, 'a#b.ts#mid'], savedEnvironment);
+      assert.equal(middle.exitCode, 0, middle.standardError);
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('다시 읽지 못할 만큼 긴 심볼 id는 저장 단계에서 이름 없이 거부하고, 한도 안의 id는 왕복한다', async () => {
+  // 예전에는 8,192자를 넘는 id도 종료 코드 0으로 저장한 뒤, 같은 CLI가 그 파일을 유효하지 않은 노드라며 거부했다.
+  const longName = `f${'a'.repeat(8_199)}`;
+  const fits = `g${'b'.repeat(8_192 - 'index.ts#'.length - 1)}`;
+  const tooLong = writeSyntheticProject({ 'index.ts': `export function ${longName}() { return 1; }\n` });
+  const withinLimit = writeSyntheticProject({ 'index.ts': `export function ${fits}() { return 1; }\n` });
+  try {
+    for (const format of ['json', 'ndjson']) {
+      const refused = await runGraphCommand(['--project', tooLong, '--format', format], environment());
+      assert.equal(refused.exitCode, 2);
+      assert.equal(refused.standardOutput, '');
+      assert.match(refused.standardError, /longer than 8192 characters/u);
+      assert.ok(!refused.standardError.includes('aaaa'), '오류 문구에 소스의 이름을 담지 않는다');
+      const streamed: string[] = [];
+      const refusedStream = await runGraphCommand(['--project', tooLong, '--format', format],
+        environment({ graphOutput: async (chunk) => { streamed.push(chunk); } }));
+      assert.equal(refusedStream.exitCode, 2);
+      assert.deepEqual(streamed, [], '거부한 그래프는 한 조각도 쓰지 않는다');
+
+      const saved = await runGraphCommand(['--project', withinLimit, '--format', format], environment());
+      assert.equal(saved.exitCode, 0, saved.standardError);
+      const graphFile = join(withinLimit, `graph.${format}`);
+      writeFileSync(graphFile, saved.standardOutput);
+      const reach = await runReachCommand(['--graph-file', graphFile, `index.ts#${fits}`], environment());
+      assert.equal(reach.exitCode, 0, reach.standardError);
+    }
+  } finally {
+    rmSync(tooLong, { recursive: true, force: true });
+    rmSync(withinLimit, { recursive: true, force: true });
+  }
+});

@@ -811,6 +811,10 @@ host에서는 무제한 읽기로 대체하지 않고 실패한다. 캡처된 pr
 보관하고, 큰 경로는 bounded record 한 개와 검증된 그래프를 보관한다. 순회 색인은 별도이므로 streaming을
 전체 메모리 보장으로 보지 않는다. 실제 EOF·개수·graphRevision 검증 전에는 순회 결과를 반환하지 않는다.
 코드 변경 뒤에는 다시 캡처한다.
+`graph`는 쓰기 전에 읽기 쪽의 노드·id·limitation 검사를 그대로 돌린다. 그래서 종료 코드 `0`으로 쓴 스냅샷은 (위 크기 상한 안에서)
+`--graph-file`이 받는다. 노드 id는 8,192자 이하이고, 파일 경계는 노드의 `location.path` 바로 뒤의 `#`다. 경로에 `#`가 든
+파일(`#entry.ts`)도 왕복한다. id가 더 길거나 소스 경로에 역슬래시·제어 문자가 든 그래프는 쓰지 않고, 그 이름을 담지 않은 문구와
+종료 코드 `2`로 끝낸다.
 
 - `graph`는 `tsograph-graph` v1 스냅샷(tsograph 자체 형식, isthmus 입력 아님)을 낸다: `nodes`(`id`·`kind`·
   `location`·선택 `entries`·선택 `unresolvedCalls`), `edges`(`from`·`to`·`kinds`·`evidence`), `statistics`,
@@ -856,7 +860,7 @@ host에서는 무제한 읽기로 대체하지 않고 실패한다. 캡처된 pr
 | `new` | `new C()` → 본문 있는 생성자, 없으면 클래스 노드 |
 | `callback` | 함수 값을 인자로 넘김(`items.map(format)`, `withAuth(handler)`) |
 | `reference` | 그 밖의 함수 값 참조(`export default handler`, `{ onClick: h }`, `action={fn}`) |
-| `jsx` | JSX 컴포넌트(`<JobList />`) |
+| `jsx` | JSX 컴포넌트(`<JobList />`, `<화면 />`): TypeScript 규칙으로 내장 태그(ASCII 소문자로 시작하거나 이름에 `-`가 있음)가 아닌 모든 태그 |
 | `alias` | export 노드 → 해석한 선언 |
 | `initializer` | 생성자·클래스 → 인스턴스 필드 초기값, 생성자 없는 파생 클래스 → 기반 생성, 모듈 스코프 → 최상위 변수 초기값·static 필드 |
 | `contains` | 인라인 콜백을 어휘적으로 담은 노드 → 콜백 노드(`<경로>#<module>` → `<경로>#<module>.app.get("/users")`). 콜백을 부르는 쪽(`app.get`, `items.map`)은 대개 외부라, 이 간선이 담은 노드에서의 도달과 콜백 안에서의 역방향 영향을 잇는다. 콜백이 실제로 실행되는지는 증명하지 않는다. 인라인 콜백에 노드가 없던 때는 그 코드가 담은 노드에 귀속했으므로 도달 집합은 같다 |
@@ -1327,6 +1331,10 @@ tsograph reach --project fixtures/graph/di-dispatch 'src/app/api/items/route.ts#
   `src/auth.ts#handlers.GET`, `src/app/api/items/[id]/route.ts#GET`, `pages/api/hello.ts#handler`.
 - 이름 있는 선언 밖의 코드(최상위 문장, 계산된 이름 멤버와 그 안의 콜백)는 모듈 스코프 `<경로>#<module>`에 속한다.
 - 인라인 콜백은 자기 id를 갖는다: [인라인 콜백 id](#인라인-콜백-id).
+- 문자열 리터럴로 이름 붙인 멤버는 그 글자를 그대로 쓴다. 다만 교환 계약이 식별자에 금지하는 글자는 이스케이프로 쓴다. 제어 문자·U+2028·
+  U+2029·짝 없는 서로게이트는 `\uxxxx`(소문자 16진수 네 자리)로, 역슬래시는 `\\`로 쓴다. 그래서 `Api` 안의 `'a\nb'() {}`는
+  `#Api.a\u000ab`이고, 서로 다른 이름이 같은 id가 되지 않는다. 문자열 리터럴 내보내기 이름과 ORM 선언 심볼(문자열 모델 이름으로 만든 `#model:` id)도 같다. 이런 글자가 없는 이름의 id는
+  그대로다.
 - 이름 없는 기본 내보내기는 `<경로>#default`다(`export default <식>` 포함).
 - 그 자체가 이름 있는 선언이 아닌 내보내기(`export { a as GET }`, `export { GET } from './impl'`,
   `export const { GET } = handlers`, `export let x;`)는 `<경로>#<내보낸 이름>` export 노드가 되고, 해석한

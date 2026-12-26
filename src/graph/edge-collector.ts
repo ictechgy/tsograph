@@ -235,7 +235,7 @@ function isDecoratorCall(call: ts.CallExpression): boolean {
 }
 
 /**
- * JSX 태그가 컴포넌트(대문자 식별자·속성 접근)면 `jsx` 간선을 잇는다. 소문자 내장 태그는 건너뛴다.
+ * JSX 태그가 컴포넌트(내장 태그가 아닌 식별자·속성 접근)면 `jsx` 간선을 잇는다. 내장 태그는 건너뛴다.
  *
  * @param context 수집 문맥
  * @param path 프로젝트 기준 경로
@@ -243,8 +243,21 @@ function isDecoratorCall(call: ts.CallExpression): boolean {
  */
 function visitJsxTag(context: EdgeContext, path: string, element: ts.JsxOpeningElement | ts.JsxSelfClosingElement): void {
   const tag = element.tagName;
-  const isComponent = ts.isPropertyAccessExpression(tag) || (ts.isIdentifier(tag) && /^[A-Z_$]/u.test(tag.text));
+  const isComponent = ts.isPropertyAccessExpression(tag) || (ts.isIdentifier(tag) && !isIntrinsicTagName(tag.text));
   if (isComponent) recordCall(context, path, element, context.resolver.resolveCallee(tag as ts.Expression), 'jsx');
+}
+
+/**
+ * JSX 태그 이름이 내장 요소인지 TypeScript와 같은 규칙으로 본다(`isIntrinsicJsxName`): ASCII 소문자로 시작하거나 `-`가
+ * 들어 있으면 내장 요소다. 그 밖의 이름(`<화면 />`, `<Ünit />`, `<_Private />`)은 JSX 변환이 값으로 넘기는 컴포넌트
+ * 참조다. ASCII 대문자만 컴포넌트로 보면 한글·비ASCII 이름 컴포넌트의 간선이 한계 없이 빠진다.
+ *
+ * @param name 태그 이름
+ * @returns 내장 요소면 true
+ */
+function isIntrinsicTagName(name: string): boolean {
+  const first = name.charCodeAt(0);
+  return (first >= 0x61 && first <= 0x7a) || name.includes('-');
 }
 
 /**

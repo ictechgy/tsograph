@@ -11,7 +11,7 @@
 
 import ts from 'typescript';
 
-import { enclosingSymbol } from '../enclosing-symbol.ts';
+import { enclosingSymbol, symbolSegment } from '../enclosing-symbol.ts';
 import { dynamicChannel, type RelationFactSink } from '../relation-facts.ts';
 import type { SourceModule } from '../source-module.ts';
 import { sqlRelations } from '../sql-relations.ts';
@@ -128,7 +128,8 @@ export class OrmFactEmitter {
     if (module === undefined) return;
     if (table.dynamic && member !== undefined) return;
     if (table.dynamic) this.counts.dynamicRelations++;
-    const symbol = member === undefined ? site.symbol : `${site.symbol}.${member[0]}`;
+    // 모델 이름·속성 키는 문자열 리터럴에서 오므로 제어 문자를 담을 수 있다. 그래프 id와 같은 규칙으로 바꿔 쓴다.
+    const symbol = symbolSegment(member === undefined ? site.symbol : `${site.symbol}.${member[0]}`);
     this.sink.add({
       channel: table.channel, method: member?.[1], dynamic: table.dynamic, path: module.path, text: module.text,
       offset: at.getStart(module.sourceFile), symbol, usr: `${module.path}#model:${symbol}`,

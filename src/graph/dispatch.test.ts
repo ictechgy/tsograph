@@ -455,6 +455,53 @@ test('callable value flow: reassigned declarations and callback members union ev
   ]);
 });
 
+test('callable value flow: a reassigned destructured binding is not a direct call to the original member', async () => {
+  // 실행하면 `run`은 `replacement`를 부른다. 예전에는 구조 분해 원본 속성만 보고 `run → handlers.go`를 direct로 확정했다.
+  const graph = await graphOf({
+    'src/main.ts': [
+      'const handlers = { go() { return "go"; }, stay() { return "stay"; } };',
+      'let { go } = handlers;',
+      'function replacement() { return "replacement"; }',
+      'go = replacement;',
+      'export function run() { return go(); }',
+      'const { stay } = handlers;',
+      'export function keep() { return stay(); }',
+    ].join('\n'),
+  });
+  const targets = (from: string, evidence: 'direct' | 'bound'): string[] => graph.edges
+    .filter((edge) => edge.from === from && edge.evidence === evidence && edge.kinds.includes('call')).map((edge) => edge.to);
+  assert.deepEqual(targets('src/main.ts#run', 'direct'), []);
+  assert.deepEqual(targets('src/main.ts#run', 'bound'), ['src/main.ts#handlers.go', 'src/main.ts#replacement']);
+  // 다시 대입하지 않는 구조 분해 바인딩은 그대로 직접 간선이다.
+  assert.deepEqual(targets('src/main.ts#keep', 'direct'), ['src/main.ts#handlers.stay']);
+  assert.equal(graph.statistics.calls.unresolved.indirect, 1);
+});
+
+test('jsx edges: non-ASCII component tags are component references, intrinsic tags are not', async () => {
+  // TypeScript의 JSX 변환은 `<화면 />`을 `createElement(화면, null)`로 낸다. 예전에는 ASCII 대문자로 시작하는 태그만 컴포넌트로
+  // 보아 `Page → 화면` 간선이 한계 없이 빠졌다.
+  const graph = await graphOf({
+    'tsconfig.json': '{ "compilerOptions": { "strict": true, "module": "esnext", "moduleResolution": "bundler", "target": "es2022", "jsx": "preserve" } }',
+    'src/index.tsx': [
+      'function 화면() { return null; }',
+      'function Ünit() { return null; }',
+      'function _Private() { return null; }',
+      'function lower() { return null; }',
+      'export function Page() { return <화면 />; }',
+      'export function Other() { return <Ünit></Ünit>; }',
+      'export function Hidden() { return <_Private />; }',
+      'export function Html() { return <div><lower /><my-element /></div>; }',
+    ].join('\n'),
+  });
+  const jsx = graph.edges.filter((edge) => edge.kinds.includes('jsx')).map((edge) => `${edge.from} -> ${edge.to}`);
+  assert.deepEqual(jsx, [
+    'src/index.tsx#Hidden -> src/index.tsx#_Private',
+    'src/index.tsx#Other -> src/index.tsx#Ünit',
+    'src/index.tsx#Page -> src/index.tsx#화면',
+  ]);
+  assert.deepEqual(graph.edges.filter((edge) => edge.from === 'src/index.tsx#Html'), []);
+});
+
 test('callable value flow: unknown destructuring, loop, and reflective writes fail closed in every mode', async () => {
   const graph = await graphOf({
     'src/main.ts': [

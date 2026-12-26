@@ -104,6 +104,42 @@ export type SavedGraphErrorCode =
   | 'invalid-limitations' | 'revision-mismatch' | 'stream-too-large' | 'stream-line-too-large'
   | 'stream-retained-limit' | 'stream-chunk-too-large' | 'invalid-utf8';
 
+/** 쓰기 전 검사가 보는 스냅샷 부분이다. */
+export type SavedGraphWriteInput = Pick<CallGraph, 'nodes' | 'edges' | 'limitations'>
+  & { readonly limitationsByMode?: Readonly<Record<DispatchMode, readonly string[]>> };
+
+/**
+ * 쓰려는 스냅샷을 `--graph-file`이 다시 읽을 수 있는지 읽기 쪽 검사 그대로 확인한다.
+ *
+ * 예전에는 쓰는 쪽에 id 길이·문자 검사가 없어, 종료 코드 0으로 저장한 그래프를 같은 CLI가 통째로 거부했다.
+ * 읽기 검사를 여기서 다시 써서 한도와 규칙이 두 벌로 갈라지지 않게 한다. 정렬·중복·끝점은 그래프를 만들 때 이미 맞춘다.
+ *
+ * @param document 쓰려는 스냅샷
+ * @returns 다시 읽을 수 없는 까닭과 해결 방향, 문제가 없으면 undefined
+ */
+export function savedGraphWriteProblem(document: SavedGraphWriteInput): string | undefined {
+  if (document.nodes.length > MAX_SAVED_GRAPH_NODES || document.edges.length > MAX_SAVED_GRAPH_EDGES) {
+    return `the graph has more than ${MAX_SAVED_GRAPH_NODES} nodes or ${MAX_SAVED_GRAPH_EDGES} edges, which a saved graph cannot hold; analyze a narrower project root.`;
+  }
+  try {
+    for (const node of document.nodes) validateNode(node);
+    validateLimitations(document.limitations);
+    if (document.limitationsByMode !== undefined) validateLimitationsByMode(document.limitationsByMode);
+  } catch (error) {
+    if (error instanceof SavedGraphError) return writeProblemMessage(error.code);
+    throw error;
+  }
+  return undefined;
+}
+
+/** 쓰기 전 검사에서 난 읽기 오류를 이름·경로 없는 해결 문구로 바꾼다. */
+function writeProblemMessage(code: SavedGraphErrorCode): string {
+  if (code === 'invalid-limitations') {
+    return `the graph has more than ${MAX_SAVED_GRAPH_LIMITATIONS} limitation lines or one longer than ${MAX_LIMITATION_LENGTH} characters, which a saved graph cannot hold; analyze a narrower project root.`;
+  }
+  return `a symbol id cannot be stored in a saved graph: it is longer than ${MAX_ID_LENGTH} characters, or its file path holds a backslash or a control character; shorten or rename that declaration or file, or leave the file out of the project.`;
+}
+
 /** 큰 NDJSON을 한 행씩 검증하며 원본 전체 bytes/text/중복 raw 배열을 보관하지 않는다. */
 export async function parseSavedGraphChunks(
   chunks: AsyncIterable<Uint8Array>,
@@ -418,7 +454,10 @@ function validateNode(value: unknown): GraphNode {
     throw new SavedGraphError('invalid-node');
   }
   const location = validateLocation(value.location);
-  if (!(value.id as string).startsWith(`${location.path}#`)) throw new SavedGraphError('invalid-node');
+  // 파일 경계는 id의 첫 `#`가 아니라 검증한 경로 바로 뒤의 `#`다. 경로 자체가 `#`를 담을 수 있다(`#entry.ts`).
+  if (!value.id.startsWith(`${location.path}#`) || value.id.length === location.path.length + 1) {
+    throw new SavedGraphError('invalid-node');
+  }
   const entries = value.entries === undefined ? undefined
     : validateEnumArray(value.entries, ENTRY_KINDS, 'invalid-node');
   if (entries?.length === 0) throw new SavedGraphError('invalid-node');
@@ -630,10 +669,14 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-/** graph node id의 기본 안전성과 길이를 확인한다. */
+/**
+ * graph node id의 기본 안전성과 길이를 확인한다. 경로가 `#`로 시작하거나 `#`를 담을 수 있어 첫 `#`를 파일 경계로 보지
+ * 않는다. 경로와 선언 경로가 모두 비지 않게 하는 `#`가 하나 있는지만 보고, 실제 경계는 노드의 `location.path`로 확인한다.
+ */
 function validGraphId(value: unknown): value is string {
-  return typeof value === 'string' && value.length <= MAX_ID_LENGTH && isSafeIdentifier(value)
-    && value.indexOf('#') > 0 && value.indexOf('#') < value.length - 1;
+  if (typeof value !== 'string' || value.length > MAX_ID_LENGTH || !isSafeIdentifier(value)) return false;
+  const boundary = value.indexOf('#', 1);
+  return boundary > 0 && boundary < value.length - 1;
 }
 
 /** 프로젝트 상대 POSIX 경로인지 확인한다. */
