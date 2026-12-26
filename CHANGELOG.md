@@ -45,40 +45,29 @@
 - CLI: `tsograph --help`와 `tsograph schema --help`가 Prisma와 SQL만 적던 것을 고쳐, Drizzle·TypeORM·Sequelize 6·knex·원시 SQL
   드라이버·Cloudflare D1 지원과 `docs/PERSISTENCE.md`를 알린다(Astra L01). `AGENTS.md`의 구현 목록에 `navigation`과
   `change-impact`를 더했다(Fable L5).
-- `schema`: the ORM value evaluator no longer picks one branch when values differ. Strings are
-  compared by text, objects and functions by literal, tables, entities and models by declaration,
-  so `db(a ? 'x_archive' : 'x_live')`, a function with two different `return` strings, and
-  `const T = a ? { t: 'v1_t' } : { t: 'v2_t' }` are dynamic instead of the first branch.
-  `process.env.TABLE ?? 'defaults'` is dynamic (an unknown left side is not the same as `null`);
-  a client fallback such as `globalThis.pool ?? new Pool()` is still read.
-- `schema`: a reassigned `let`/`var` (`let t = 'one'; t = 'two'`, `sql += ' JOIN audit'`) and a
-  property of an object changed after its declaration (`names.c = 'renamed'`,
-  `Object.assign(opts, …)`, a write through an alias) are no longer read from the initial value.
-  The ORM evaluator shares the write index used by the server route resolver.
-- `schema`: TypeORM and Sequelize option lookups distinguish absent, read, and unreadable.
-  `@Column(opts)` and `@JoinColumn(opts)` follow the options variable, `@JoinTable` reads the
-  plural `joinColumns`/`inverseJoinColumns`, and an unreadable name (`{ name: process.env.COL }`,
-  `{ tableName: process.env.T }`, `{ schema: env }`, an unreadable embedded `prefix`, a changed
-  options object) is not replaced by the default name: the table is dynamic, the column is
-  omitted, and `orm-naming-unverified:` reports it. DataSource options whose `namingStrategy` or
-  `entityPrefix` may be set by an unread spread or a later property write no longer assume the
-  default strategy.
-- `schema`: a TypeORM embedded class that embeds itself with `prefix: false` no longer overflows
-  the call stack; the recursion is cut on the classes being expanded, and long acyclic chains
-  without a prefix are still expanded.
-- `schema`: a project that reaches an ORM package only through `import x = require('pkg')` or a
-  re-export now opens the ORM phase instead of producing no facts and no limitation.
-- `schema`: Drizzle `pgTableCreator` computes the rename only for an expression body or a block
-  that is a single `return`; a body with an earlier conditional `return` is dynamic. The
-  `schema` option of `drizzle()` is read in override order, so a later spread wins.
-- `schema`: `prisma.config` is unwrapped only through `defineConfig` imported from
-  `prisma/config` (or `@prisma/config`). A project function such as `adjust({ schema })`, a config
-  object changed after its declaration, a second `module.exports =`, and `module.exports.schema =`
-  count under `unresolved-prisma-config:` instead of selecting the literal schema.
-- `schema`: the Prisma datasource provider and the `typedSql` preview feature are judged per
-  schema root. A `mongodb` schema in one package no longer removes the facts of a SQL schema in
-  another package, and one schema enabling `typedSql` no longer reads another schema's `sql/`
-  folder.
+- schema: ORM 값 평가기가 서로 다른 값의 합류에서 한쪽 가지를 고르던 문제를 고쳤다(Astra H10, Opus H6). 문자열은 글자로, 객체와
+  함수는 리터럴로, 테이블·엔터티·모델은 선언으로 비교한다. `db(a ? 'x_archive' : 'x_live')`, `return` 문자열이 둘인 함수,
+  `const T = a ? { t: 'v1_t' } : { t: 'v2_t' }`는 첫 가지가 아니라 dynamic이다. `process.env.TABLE ?? 'defaults'`도 dynamic이다
+  (모르는 왼쪽은 `null`과 같지 않다). `globalThis.pool ?? new Pool()` 같은 클라이언트 대체는 그대로 읽는다.
+- schema: 다시 대입한 `let`/`var`(`let t = 'one'; t = 'two'`, `sql += ' JOIN audit'`)와 선언 뒤에 바뀐 객체 속성
+  (`names.c = 'renamed'`, `Object.assign(opts, …)`, 별칭을 통한 쓰기)을 초기값으로 읽던 문제를 고쳤다(Opus M1, Fable M6). ORM
+  평가기가 서버 라우트 해석기의 쓰기 색인을 같이 쓴다.
+- schema: TypeORM·Sequelize 옵션 조회가 없음·읽음·읽지 못함을 구분한다(Opus H7, Astra M07). `@Column(opts)`·`@JoinColumn(opts)`는
+  옵션 변수를 따라가고, `@JoinTable`은 복수형 `joinColumns`/`inverseJoinColumns`를 읽는다. 읽지 못한 이름
+  (`{ name: process.env.COL }`, `{ tableName: process.env.T }`, `{ schema: env }`, 읽지 못한 embedded `prefix`, 바뀐 옵션 객체)을
+  기본 이름으로 바꾸지 않는다. 테이블은 dynamic, 컬럼은 생략이고 `orm-naming-unverified:`가 알린다. `namingStrategy`·
+  `entityPrefix`가 읽지 못한 전개나 나중 속성 쓰기로 정해질 수 있는 DataSource 옵션은 기본 전략을 가정하지 않는다.
+- schema: `prefix: false`로 자기 자신을 embed하는 TypeORM 클래스에서 호출 스택이 넘치던 문제를 고쳤다(Astra M09). 펼치는 중인
+  클래스에서 재귀를 끊는다. prefix 없는 긴 비순환 사슬은 그대로 펼친다.
+- schema: ORM 패키지를 `import x = require('pkg')`나 재내보내기로만 쓰는 프로젝트에서 사실도 한계도 없이 ORM 단계를 건너뛰던
+  문제를 고쳤다(Astra M08).
+- schema: Drizzle `pgTableCreator`의 이름 변환을 식 본문이나 `return` 하나뿐인 블록에서만 계산한다(Astra M05, Opus L2). 앞선
+  조건부 `return`이 있는 본문은 dynamic이다. `drizzle()`의 `schema` 옵션은 덮어쓰는 순서로 읽어 뒤의 전개가 이긴다(Astra M06).
+- schema: `prisma.config`는 `prisma/config`(또는 `@prisma/config`)에서 가져온 `defineConfig`로만 벗긴다(Astra H11).
+  `adjust({ schema })` 같은 프로젝트 함수, 선언 뒤에 바뀐 설정 객체, 두 번째 `module.exports =`, `module.exports.schema =`는
+  리터럴 스키마를 고르지 않고 `unresolved-prisma-config:`로 센다.
+- schema: Prisma datasource provider와 `typedSql` preview 기능을 스키마 루트별로 판정한다(Astra H12). 한 패키지의 `mongodb`
+  스키마가 다른 패키지 SQL 스키마의 사실을 지우지 않고, 한 스키마의 `typedSql`이 다른 스키마의 `sql/` 폴더를 읽게 하지 않는다.
 - `routes --role client`가 `axios.defaults.baseURL = …`·`axios.interceptors.request.use(…)` 같은 전역 변경을 놓쳐 거짓 root
   경로를 내던 문제를 고쳤다. `node_modules/axios`가 설치돼 있으면 변경을 전혀 기록하지 못했고, 설치돼 있지 않으면 다른 파일의
   변경이 전해지지 않았다. 이제 패키지 이름으로 맞춰 모든 파일의 axios 호출과 `axios.create()` 인스턴스에 전한다.
