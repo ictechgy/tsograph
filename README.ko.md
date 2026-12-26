@@ -362,13 +362,14 @@ Next.js route 파일은 TypeScript 파서로 읽기만 하고, Node 백엔드는
 
 `next.config.*`는 정적으로 읽는다: `export default`·`module.exports`·`export =`를 `const` 바인딩,
 `satisfies`/`as`, 따라갈 수 있는 전개까지 따라간다. 재할당·속성 변경·`Object.assign` 대상이 된 이름은
-따라가지 않는다.
+따라가지 않고, 내보낸 뒤에 쓴 키(`module.exports.basePath = …`, `exports.basePath = …`)는 모르는 값이다.
 
 | 상황 | 결과 |
 |---|---|
 | 설정이 함수·비객체를 내보내거나, 내보내기가 없거나, 구문 오류이거나, 구문 중첩이 400단을 넘음(또는 파싱이 호출 스택을 넘김) | `pathAnchor: "base"` + `unresolved-route-prefix:` |
 | `basePath`가 문자열 리터럴이 아니거나 Next.js가 거부하는 값 | `pathAnchor: "base"` + `unresolved-route-prefix:` |
-| 설정을 감싼 호출(`withX(config)`) | 안쪽 리터럴 값을 쓰고 `root`, 그리고 `unresolved-route-prefix:`(감싼 함수가 값을 바꾸거나 라우트를 더할 수 있다) |
+| 설정을 `@next/bundle-analyzer`·`@next/mdx`·`@sentry/nextjs`·`next-intl/plugin`·`next-pwa`의 래퍼로 감쌈(`basePath`·`trailingSlash`·`pageExtensions`를 그대로 둔다) | 안쪽 리터럴 값을 쓰고 `root`, 그리고 `unresolved-route-prefix:`(감싼 함수가 라우트를 더할 수 있다) |
+| 설정을 그 밖의 호출로 감쌈(프로젝트 함수, 목록에 없는 패키지) | `basePath`·`trailingSlash`·`pageExtensions`를 모른다: `pathAnchor: "base"` + `unresolved-route-prefix:` |
 | `pageExtensions`가 리터럴 문자열 배열이 아님 | 기본 확장자 + `route-coverage:` |
 | `rewrites`·`redirects`·`i18n`, 또는 열거할 수 없는 키 | `framework-provided-routes:` |
 | `proxy`/`middleware` 파일, 메타데이터 파일, 비어 있지 않은 `public/`·구 규칙 `static/` | `framework-provided-routes:`(합성 decl 없음) |
@@ -412,9 +413,9 @@ Next.js route 파일은 TypeScript 파서로 읽기만 하고, Node 백엔드는
 - **optional catch-all 접두사와 usr.** isthmus는 `catchAllPrefix` decl에 `symbol.usr`를 요구한다. usr가 없는
   CommonJS 핸들러의 접두사 decl은 일반 decl로 낸다. Next.js는 같은 자리의 명시 라우트를 빌드 오류(E458)로
   막으므로 명시 decl과 충돌하지 않는다. 대신 `route-decl-without-call`·드리프트 경고에 나타날 수 있다.
-- **감싼 설정은 `root`를 유지한다.** `withX(config)`를 모두 basePath 미상으로 보면 실제 프로젝트 대부분이
-  `base`가 된다. 안쪽 리터럴을 쓰고 불확실성은 `unresolved-route-prefix:`로 알린다. 이 limitation이 이미
-  거짓 error를 막는다.
+- **아는 래퍼만 `root`를 유지한다.** `withX(config)`를 모두 basePath 미상으로 보면 실제 프로젝트 대부분이
+  `base`가 되므로, 위 목록 패키지의 래퍼는 안쪽 리터럴을 쓴다. 그 밖의 래퍼는 다른 `basePath`를 돌려줄 수
+  있고(프로젝트 함수가 흔히 그렇다) 틀린 `root` 경로가 `base` 경로보다 나쁘므로 설정을 모르는 값으로 둔다.
 - **설정은 프로젝트 루트에서만 찾는다.** Next.js는 부모 디렉터리도 찾는다(`find-up`). `next.config.*`가 있는
   디렉터리를 넘긴다.
 

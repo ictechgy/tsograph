@@ -485,13 +485,15 @@ bundled docs under `dist/docs/`), not guessed.
 
 `next.config.*` is read statically: `export default`, `module.exports`, or `export =`,
 followed through `const` bindings, `satisfies`/`as`, and resolvable spreads. Names that are
-reassigned, mutated, or passed to `Object.assign` are not followed.
+reassigned, mutated, or passed to `Object.assign` are not followed, and a key written after the
+export (`module.exports.basePath = …`, `exports.basePath = …`) is unknown.
 
 | Situation | Result |
 |---|---|
 | Config exports a function, a non-object, nothing, or has syntax errors, or nests syntax more than 400 levels deep (or overflows the parser's call stack) | `pathAnchor: "base"` + `unresolved-route-prefix:` |
 | `basePath` is not a string literal, or is a value Next.js rejects | `pathAnchor: "base"` + `unresolved-route-prefix:` |
-| Config passes through wrapper calls (`withX(config)`) | values read from the wrapped literal, `root`, plus `unresolved-route-prefix:` (a wrapper may change them or add routes) |
+| Config passes through a wrapper from `@next/bundle-analyzer`, `@next/mdx`, `@sentry/nextjs`, `next-intl/plugin`, or `next-pwa` (they leave `basePath`, `trailingSlash`, and `pageExtensions` alone) | values read from the wrapped literal, `root`, plus `unresolved-route-prefix:` (a wrapper may add routes) |
+| Config passes through any other wrapper call (a project function, an unlisted package) | `basePath`, `trailingSlash`, and `pageExtensions` are unknown: `pathAnchor: "base"` + `unresolved-route-prefix:` |
 | `pageExtensions` is not a literal string array | default extensions + `route-coverage:` |
 | `rewrites`, `redirects`, `i18n`, or keys tsograph cannot enumerate | `framework-provided-routes:` |
 | `proxy`/`middleware` file, metadata files, non-empty `public/` or legacy `static/` | `framework-provided-routes:` (no synthetic decls) |
@@ -537,9 +539,10 @@ are checked against the contract before they are written (`src/exchange/http-lim
   decl. A CommonJS handler has no usr, so its prefix decl is emitted as a plain decl. Next.js
   rejects an explicit route at the same place (build error E458), so it cannot collide with an
   explicit decl; the cost is that it may appear in `route-decl-without-call` / drift warnings.
-- **Wrapped configs stay `root`.** Treating every `withX(config)` as an unknown basePath
-  would make most real projects `base`; the literal inside is used and the uncertainty is
-  reported with `unresolved-route-prefix:`, which already prevents false errors.
+- **Only known wrappers keep `root`.** Treating every `withX(config)` as an unknown basePath
+  would make most real projects `base`, so wrappers from the packages listed above keep the
+  literal inside. Any other wrapper can return a different `basePath` (a project function
+  often does), and a wrong `root` path is worse than a `base` one, so its settings are unknown.
 - **Config lookup is the project root only.** Next.js searches parent directories too
   (`find-up`); pass the directory that holds `next.config.*`.
 

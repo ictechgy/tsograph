@@ -27,6 +27,13 @@
 
 ### Fixed
 
+- `routes --role server`가 Next.js 설정을 내보낸 뒤 `module.exports.basePath = …`·`exports.basePath = …`로 덮어쓴 값을 보지 않고
+  객체 리터럴의 `basePath`를 root 사실로 확정하던 문제를 고쳤다. 덮어쓴 키는 모르는 값(`pathAnchor: "base"`)이다.
+- Next.js 설정을 프로젝트 함수나 모르는 패키지의 래퍼(`withPlugin({ basePath })`)로 감싸면 안쪽 리터럴의 `basePath`·
+  `trailingSlash`·`pageExtensions`를 확정하지 않는다. 경로 설정을 그대로 두는 것으로 아는 래퍼(`@next/bundle-analyzer`,
+  `@next/mdx`, `@sentry/nextjs`, `next-intl/plugin`, `next-pwa`)만 예전처럼 안쪽 값을 쓴다.
+- `openapi`가 문서 기준 상대 서버 URL의 퍼센트 인코딩한 점 세그먼트(`v1/%2e%2e/v2`)를 접지 않고 `/v1/../v2`를 확정한 base
+  꼬리로 남기던 문제를 고쳤다. 이제 `..`와 똑같이 접어 `/v2`로 낸다.
 - `routes --role server`의 NestJS 추출이 읽지 못한 값을 "없음"으로 확정하던 문제를 고쳤다.
   - `setGlobalPrefix()`·`enableVersioning()`을 `NestFactory.create()` 호출(앱)마다 따로 읽고, 도우미 함수의 매개변수
     (`configure(app)`), `let app; app = …`, 별칭, 앱을 돌려주는 함수, 이어 부른 호출을 따라간다. 어느 앱의 것인지 정하지 못했거나

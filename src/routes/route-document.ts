@@ -437,13 +437,15 @@ function configLimitations(config: NextRouteConfig, decision: BasePathDecision):
   const lines: string[] = [];
   if (config.unresolvedReason !== undefined) {
     lines.push(`unresolved-route-prefix: ${name} could not be resolved statically (${reasons[config.unresolvedReason]}); basePath, trailingSlash, and pageExtensions are unknown, so facts use pathAnchor base and the default page extensions`);
+  } else if (config.unknownWrapperCalls > 0) {
+    lines.push(`unresolved-route-prefix: ${name} passes its configuration through ${config.unknownWrapperCalls} wrapper call(s) that tsograph does not know to leave basePath, trailingSlash, and pageExtensions unchanged (a project function or an unlisted package); those settings are unknown, so facts use pathAnchor base and the default page extensions`);
   } else if (decision.problem === 'unknown') {
     lines.push(`unresolved-route-prefix: ${name} basePath is not a string literal tsograph can resolve; facts use pathAnchor base`);
   } else if (decision.problem === 'invalid') {
     lines.push(`unresolved-route-prefix: ${name} basePath is not a value Next.js accepts (empty, or starting with "/" without a trailing "/"); facts use pathAnchor base`);
   }
-  if (config.unresolvedReason === undefined && config.wrapperCalls > 0) {
-    lines.push(`unresolved-route-prefix: ${name} passes its configuration through ${config.wrapperCalls} wrapper call(s); basePath and trailing-slash settings were read from the wrapped object literal, but a wrapper may change them or add routes`);
+  if (config.unresolvedReason === undefined && config.wrapperCalls > config.unknownWrapperCalls) {
+    lines.push(`unresolved-route-prefix: ${name} passes its configuration through ${config.wrapperCalls - config.unknownWrapperCalls} known wrapper call(s); basePath and trailing-slash settings were read from the wrapped object literal, but a wrapper may add routes`);
   }
   if (config.unresolvedReason === undefined && config.pageExtensions.kind === 'unknown') {
     lines.push(`route-coverage: ${name} pageExtensions is not a literal string array; the default extensions (tsx, ts, jsx, js) were used, so route files with other extensions may be missing`);

@@ -227,7 +227,9 @@ function classifyConcreteUrl(rawText: string, rawSpans: readonly FreeSpan[]): Co
   if (authorityStart === 'opaque') return { kind: 'base', tail: '' };
   if (authorityStart === undefined && !text.startsWith('/')) {
     // 문서 기준 상대 URL. 열린 변수가 있으면 `{scheme}://` 같은 구조일 수 있어 꼬리를 믿지 않는다.
-    return { kind: 'base', tail: spans.length > 0 ? '' : literalTail(text, 0, [], true) };
+    // 점 세그먼트는 `literalTail`이 인코딩된 표기(`%2e`)까지 접는다. 그래도 남으면 꼬리를 믿지 않는다.
+    const tail = spans.length > 0 ? '' : literalTail(text, 0, [], true);
+    return { kind: 'base', tail: hasDotSegment(tail) ? '' : tail };
   }
   const pathStart = authorityStart === undefined ? 0 : findPathStart(text, authorityStart);
   const pathSpans = authorityStart === undefined
@@ -335,6 +337,7 @@ function hostLength(authority: string): number {
  *
  * 열린 변수가 걸친 마지막 세그먼트 뒤의 세그먼트만 남긴다. 문서 기준 상대
  * URL이면 `.`은 버리고 `..`는 알 수 없는 세그먼트를 지우므로 그 뒤부터 남긴다.
+ * 퍼센트 인코딩한 점(`%2e`, `%2E`, `.%2e`)도 같은 점 세그먼트다.
  *
  * @param text URL
  * @param pathStart 경로 시작 오프셋
@@ -353,9 +356,10 @@ function literalTail(
   for (const segment of text.slice(pathStart).split('/')) {
     const end = offset + segment.length;
     const touchesSpan = spans.some((span) => span.start <= end && span.end >= offset);
-    const isDotReset = isDocumentRelative && segment === '..';
-    if (touchesSpan || isDotReset) segments.length = 0;
-    else if (!(isDocumentRelative && segment === '.')) segments.push(segment);
+    // URL 해석은 `%2e`·`%2E`도 점으로 읽는다(WHATWG URL의 single-dot·double-dot path segment). 디코드한 뒤 비교한다.
+    const dots = isDocumentRelative ? segment.replace(/%2e/giu, '.') : undefined;
+    if (touchesSpan || dots === '..') segments.length = 0;
+    else if (dots !== '.') segments.push(segment);
     offset = end + 1;
   }
   const kept = segments[0] === '' ? segments.slice(1) : segments;

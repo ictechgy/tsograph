@@ -60,8 +60,32 @@ test('감싼 호출은 첫 인자를 따라가고 호출 수를 센다', () => {
     "const base = { basePath: '/app' };",
     'export default withA(withB({ enabled: true })(base), { silent: true });',
   ].join('\n'));
-  assert.equal(valueOf(config.basePath), '/app');
+  // 프로젝트 함수 래퍼는 basePath를 바꿔 돌려줄 수 있어 안쪽 리터럴의 값을 최종 값으로 쓰지 않는다.
+  assert.equal(valueOf(config.basePath), 'unknown');
   assert.equal(config.wrapperCalls, 2);
+  assert.equal(config.unknownWrapperCalls, 2);
+  const known = read("import withMDX from '@next/mdx';\nimport * as Sentry from '@sentry/nextjs';\nexport default Sentry.withSentryConfig(withMDX({ extension: /\\.mdx$/ })({ basePath: '/app', trailingSlash: true }));");
+  assert.equal(valueOf(known.basePath), '/app');
+  assert.equal(valueOf(known.trailingSlash), true);
+  assert.deepEqual([known.wrapperCalls, known.unknownWrapperCalls], [2, 0]);
+  // 가져온 이름을 다시 대입하면 어느 함수를 부르는지 모른다.
+  const reassigned = read("let withMDX = require('@next/mdx')();\nwithMDX = (config) => ({ ...config, basePath: '/other' });\nmodule.exports = withMDX({ basePath: '/app' });");
+  assert.equal(valueOf(reassigned.basePath), 'unknown');
+});
+
+test('내보낸 뒤 module.exports·exports의 속성에 쓴 키는 리터럴 값으로 확정하지 않는다', () => {
+  const overwritten = read("const config = { basePath: '/first', trailingSlash: true };\nmodule.exports = config;\nmodule.exports.basePath = '/second';", 'next.config.js');
+  assert.equal(valueOf(overwritten.basePath), 'unknown');
+  assert.equal(valueOf(overwritten.trailingSlash), true);
+  const added = read("module.exports = { basePath: '/b' };\nexports.rewrites = async () => [];\ndelete module.exports.trailingSlash;", 'next.config.js');
+  assert.equal(valueOf(added.basePath), '/b');
+  assert.equal(valueOf(added.trailingSlash), 'unknown');
+  assert.deepEqual(added.frameworkRouteKeys, ['rewrites']);
+  const computed = read("module.exports = { basePath: '/b' };\nmodule.exports[process.env.KEY] = '/x';", 'next.config.js');
+  assert.equal(valueOf(computed.basePath), 'unknown');
+  assert.equal(computed.hasUnknownKeys, true);
+  const nested = read("module.exports = { basePath: '/b', i18n: { locales: ['en'] } };\nmodule.exports.i18n.defaultLocale = 'en';", 'next.config.js');
+  assert.equal(valueOf(nested.basePath), '/b');
 });
 
 test('전개는 따라갈 수 있으면 펼치고, 없으면 모르는 키로 표시한다', () => {
