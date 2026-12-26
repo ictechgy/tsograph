@@ -42,6 +42,9 @@
   이제 경계는 검증한 `location.path` 바로 뒤의 `#`다. 또 쓰는 쪽이 읽기 쪽 검사(id 8,192자, 경로 문자, 노드·간선·limitation
   수와 길이)를 그대로 돌려, 다시 읽지 못할 스냅샷은 쓰지 않고 이름 없는 문구와 종료 코드 2로 끝낸다. 바뀌는 동작: 8,192자를 넘는
   심볼 id가 있는 프로젝트의 `graph`는 읽지 못할 파일을 내는 대신 실패한다.
+- CLI: `tsograph --help`와 `tsograph schema --help`가 Prisma와 SQL만 적던 것을 고쳐, Drizzle·TypeORM·Sequelize 6·knex·원시 SQL
+  드라이버·Cloudflare D1 지원과 `docs/PERSISTENCE.md`를 알린다(Astra L01). `AGENTS.md`의 구현 목록에 `navigation`과
+  `change-impact`를 더했다(Fable L5).
 - `schema`: the ORM value evaluator no longer picks one branch when values differ. Strings are
   compared by text, objects and functions by literal, tables, entities and models by declaration,
   so `db(a ? 'x_archive' : 'x_live')`, a function with two different `return` strings, and

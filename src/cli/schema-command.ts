@@ -24,6 +24,11 @@ export const schemaUsage = `Usage: tsograph schema --project <root> [--format js
 Read the project's Prisma schema, Prisma Client usage, and SQL text, and write an isthmus
 bridge-facts v1 document (platform "js", target "persistence", relation-use facts).
 
+Node ORMs and drivers are read by the same command: Drizzle, TypeORM, Sequelize 6, knex,
+raw SQL drivers (pg, mysql2, SQLite, libSQL, postgres.js, Neon, Vercel Postgres, PlanetScale),
+and Cloudflare D1. Names that cannot be proven statically are emitted as dynamic or counted as
+limitations. The rules are in docs/PERSISTENCE.md.
+
 Options:
   --respect-gitignore         Select entries with project-local .gitignore rules (default off)
   --project <root>   Join root to scan; locations are relative to it (required)

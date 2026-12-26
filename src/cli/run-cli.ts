@@ -52,7 +52,7 @@ export const rootHelp = `Usage: tsograph <command> [options]
 Commands:
   openapi      Convert an OpenAPI 2.0/3.0/3.1 spec into isthmus route-contract facts
   routes       Extract server route-decl or web/React Native client route-call facts
-  schema       Extract Prisma/SQL relation-use facts for the isthmus persistence join
+  schema       Extract Prisma, ORM (Drizzle/TypeORM/Sequelize), query-builder, and SQL relation-use facts
   graph        Build the TypeScript/JavaScript call graph snapshot
   navigation   Extract configured screen URL mappings with project graph identities
   reach        Symbols reachable from ids (isthmus language-traversal, dependencies)
