@@ -204,8 +204,69 @@ function destructuredBinding(element: ts.BindingElement): PackageBinding | undef
  */
 export function requireBinding(call: ts.CallExpression): PackageBinding | undefined {
   if (!ts.isIdentifier(call.expression) || call.expression.text !== 'require' || call.arguments.length !== 1) return undefined;
+  if (isLocalRequire(call.expression)) return undefined;
   const module = moduleText(call.arguments[0]!);
   return module === undefined ? undefined : { module, name: '*' };
+}
+
+/**
+ * 이 자리의 `require`가 CommonJS 로더가 아니라 프로젝트가 선언한 같은 이름의 바인딩(매개변수, 지역 함수·변수, import)인지
+ * 어휘 스코프로 본다. `const require = createRequire(import.meta.url)`은 Node의 로더를 만드는 표준 모양이라 로더로 둔다.
+ *
+ * @param identifier 호출 대상 `require`
+ * @returns 지역 바인딩이면 true
+ */
+function isLocalRequire(identifier: ts.Identifier): boolean {
+  for (let node = identifier.parent as ts.Node | undefined; node !== undefined; node = node.parent) {
+    if (ts.isFunctionLike(node) && node.parameters.some((parameter) => bindsName(parameter.name, 'require'))) return true;
+    if (ts.isFunctionExpression(node) && node.name?.text === 'require') return true;
+    if (ts.isCatchClause(node) && node.variableDeclaration !== undefined && bindsName(node.variableDeclaration.name, 'require')) return true;
+    const statements = ts.isBlock(node) || ts.isSourceFile(node) || ts.isModuleBlock(node) || ts.isCaseClause(node) || ts.isDefaultClause(node) ? node.statements : undefined;
+    if (statements?.some(declaresLocalRequire) === true) return true;
+  }
+  return false;
+}
+
+/**
+ * 문장이 `require`라는 이름의 지역 바인딩을 선언하는지 본다(`createRequire()`로 만든 로더는 제외).
+ *
+ * @param statement 문장
+ * @returns 선언하면 true
+ */
+function declaresLocalRequire(statement: ts.Statement): boolean {
+  if ((ts.isFunctionDeclaration(statement) || ts.isClassDeclaration(statement)) && statement.name?.text === 'require') return true;
+  if (ts.isImportDeclaration(statement)) {
+    const clause = statement.importClause;
+    const named = clause?.namedBindings;
+    return clause?.name?.text === 'require' || (named !== undefined && (ts.isNamespaceImport(named) ? named.name.text === 'require' : named.elements.some((element) => element.name.text === 'require')));
+  }
+  if (!ts.isVariableStatement(statement)) return false;
+  return statement.declarationList.declarations.some((declaration) => bindsName(declaration.name, 'require') && !isCreateRequireCall(declaration.initializer));
+}
+
+/**
+ * 바인딩 이름(식별자 또는 구조 분해 패턴)이 그 이름을 묶는지 본다.
+ *
+ * @param name 바인딩 이름
+ * @param text 찾는 이름
+ * @returns 묶으면 true
+ */
+function bindsName(name: ts.BindingName, text: string): boolean {
+  if (ts.isIdentifier(name)) return name.text === text;
+  return name.elements.some((element) => !ts.isOmittedExpression(element) && bindsName(element.name, text));
+}
+
+/**
+ * 초기값이 `createRequire(…)`·`module.createRequire(…)` 호출인지 본다.
+ *
+ * @param initializer 초기값
+ * @returns 맞으면 true
+ */
+function isCreateRequireCall(initializer: ts.Expression | undefined): boolean {
+  const node = initializer === undefined ? undefined : unwrap(initializer);
+  if (node === undefined || !ts.isCallExpression(node)) return false;
+  const callee = unwrap(node.expression);
+  return (ts.isIdentifier(callee) ? callee.text : ts.isPropertyAccessExpression(callee) ? callee.name.text : undefined) === 'createRequire';
 }
 
 /**

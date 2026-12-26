@@ -1,0 +1,142 @@
+/**
+ * 클라이언트 라우트 추출이 증명하지 못한 URL·method를 정적 사실로 확정하지 않는지 검사한다(감사에서 재현한 모양).
+ *
+ * 패키지 fixture는 설치한 경우(`node_modules/axios`의 타입 선언)와 설치하지 않은 경우를 모두 실행한다 — 설치 여부에 따라
+ * import 심볼이 풀리는 선언이 달라, 한쪽만 검사하면 다른 쪽의 거짓 사실이 드러나지 않는다.
+ */
+
+import assert from 'node:assert/strict';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { test } from 'node:test';
+
+import { createNodeFileSystem } from '../../cli/file-system.ts';
+import { runRoutesCommand } from '../../cli/routes-command.ts';
+
+/** 테스트가 보는 사실 모양이다. */
+interface CallFact {
+  readonly channel: string | null;
+  readonly method?: string;
+  readonly methodDynamic?: boolean;
+  readonly dynamic: boolean;
+  readonly pathAnchor: string;
+}
+
+/** 설치한 axios를 흉내 내는 최소 타입 선언이다(합성). */
+const INSTALLED_AXIOS: Record<string, string> = {
+  'node_modules/axios/package.json': '{"name":"axios","version":"1.20.0","types":"index.d.ts"}',
+  'node_modules/axios/index.d.ts': [
+    'export interface AxiosInstance {',
+    '  defaults: { baseURL?: string; headers: Record<string, string> };',
+    '  interceptors: { request: { use(handler: (value: unknown) => unknown): number } };',
+    '  get(url: string, config?: object): Promise<unknown>;',
+    '  request(config: object): Promise<unknown>;',
+    '  (config: object): Promise<unknown>;',
+    '  (url: string, config?: object): Promise<unknown>;',
+    '}',
+    'export interface AxiosStatic extends AxiosInstance { create(config?: object): AxiosInstance; }',
+    'declare const axios: AxiosStatic;',
+    'export default axios;',
+    '',
+  ].join('\n'),
+};
+
+/**
+ * 합성 프로젝트에서 client routes 명령을 실행해 사실을 `[channel, method 또는 'dynamic', pathAnchor]`로 줄인다.
+ *
+ * @param files 프로젝트 기준 경로 → 내용
+ * @returns 줄인 사실(문서 순서)
+ */
+async function scanCalls(files: Record<string, string>): Promise<[string | null, string, string][]> {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'tsograph-client-soundness-')));
+  try {
+    for (const [path, content] of Object.entries({ 'package.json': '{"dependencies":{"axios":"1.20.0"}}', ...files })) {
+      mkdirSync(dirname(join(root, path)), { recursive: true });
+      writeFileSync(join(root, path), content);
+    }
+    const result = await runRoutesCommand(['--role', 'client', '--project', root], { fileSystem: createNodeFileSystem(), toolVersion: '0.0.0-test', now: () => new Date(0) });
+    assert.equal(result.exitCode, 0, result.standardError);
+    const document = JSON.parse(result.standardOutput) as { facts: CallFact[] };
+    return document.facts.map((fact) => [fact.channel, fact.methodDynamic === true ? 'dynamic' : fact.method ?? '-', fact.pathAnchor]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+test('axios 전역 기본값·interceptor 변경은 설치 여부·파일과 무관하게 모든 axios 호출의 경로를 모르는 값으로 만든다', async () => {
+  const calls = "import axios from 'axios';\nexport const api = axios.create();\nexport function load() { return [axios.get('/users'), api.get('/inst')]; }\n";
+  const mutations = ["axios.defaults.baseURL = 'https://x.test/base';", 'axios.interceptors.request.use((value) => value);', "Object.assign(axios.defaults, { baseURL: 'https://x.test/base' });"];
+  for (const installed of [{}, INSTALLED_AXIOS]) {
+    const label = Object.keys(installed).length === 0 ? 'not installed' : 'installed';
+    for (const mutation of mutations) {
+      // 실제 URL은 `https://x.test/base/users`다(axios.getUri). 예전에는 설치한 경우와 다른 파일에서 바꾼 경우 `/users`를 root로 냈다.
+      const sameFile = await scanCalls({ ...installed, 'src/api.ts': `${calls}${mutation}\n` });
+      assert.deepEqual(sameFile, [[null, 'GET', 'base'], [null, 'GET', 'base']], `${label}, same file: ${mutation}`);
+      const otherFile = await scanCalls({ ...installed, 'src/api.ts': calls, 'src/main.ts': `import axios from 'axios';\n${mutation}\n` });
+      assert.deepEqual(otherFile, [[null, 'GET', 'base'], [null, 'GET', 'base']], `${label}, other file: ${mutation}`);
+    }
+    // 바꾸지 않으면 그대로 확정한다.
+    assert.deepEqual(await scanCalls({ ...installed, 'src/api.ts': calls }), [['/users', 'GET', 'root'], ['/inst', 'GET', 'root']], label);
+  }
+});
+
+test('axios(arg)·axios.request(arg)의 인자가 문자열 URL임을 증명하지 못하면 method를 GET으로 확정하지 않는다', async () => {
+  const facts = await scanCalls({
+    ...INSTALLED_AXIOS,
+    'src/api.ts': [
+      "import axios from 'axios';",
+      // 실행하면 POST·DELETE만 보낸다. 예전에는 둘째 인자가 없다는 것을 "method 없음"으로 읽어 GET을 냈다.
+      "export function dispatch(cfg: { url: string; method: 'POST' | 'DELETE' }) { return axios(cfg); }",
+      'export function send(cfg: object) { return axios.request(cfg); }',
+      "declare function buildPostConfig(): { url: string; method: 'POST' };",
+      'export function built() { return axios(buildPostConfig()); }',
+      // 문자열로 증명되는 인자는 URL이다(method는 설정이 없으므로 GET).
+      'export function byUrl(url: string) { return axios(url); }',
+      "export function literal() { return axios('/literal'); }",
+      "const options = { method: 'post' };",
+      "export function configured() { return axios('/configured', options); }",
+    ].join('\n'),
+  });
+  assert.deepEqual(facts, [[null, 'dynamic', 'base'], [null, 'dynamic', 'base'], [null, 'dynamic', 'base'], [null, 'GET', 'base'], ['/literal', 'GET', 'root'], ['/configured', 'POST', 'root']]);
+  // JavaScript의 매개변수는 타입을 몰라 설정 객체일 수 있다.
+  assert.deepEqual(await scanCalls({ 'src/api.js': "import axios from 'axios';\nexport function send(cfg) { return axios(cfg); }\n" }), [[null, 'dynamic', 'base']]);
+});
+
+test('다시 대입한 함수 선언은 HTTP 래퍼로 따라가지 않는다', async () => {
+  // 마지막 줄은 실행하면 `noop`을 부른다. 예전에는 원래 선언의 요약으로 정적 GET `/changed`를 냈다.
+  const reassigned = await scanCalls({ 'src/a.js': ['export {};', 'function request(url) { return fetch(url); }', 'function noop(url) { return 1; }', 'request = noop;', "request('/changed');"].join('\n') });
+  assert.deepEqual(reassigned.filter(([channel]) => channel === '/changed'), []);
+  const conditional = await scanCalls({ 'src/a.js': ['export {};', 'function request(url) { return fetch(url); }', 'if (globalThis.offline) request = () => 1;', "request('/maybe');"].join('\n') });
+  assert.deepEqual(conditional.filter(([channel]) => channel === '/maybe'), []);
+  // 다시 대입하지 않는 함수와, 같은 이름의 매개변수만 다시 대입한 경우는 그대로 따라간다.
+  const stable = await scanCalls({ 'src/a.js': ['export {};', 'function request(url) { return fetch(url); }', 'function other(request) { request = null; return request; }', "request('/kept');"].join('\n') });
+  assert.deepEqual(stable.filter(([channel]) => channel === '/kept'), [['/kept', 'GET', 'root']]);
+});
+
+test('매개변수·지역 선언으로 가린 require는 패키지 로더로 보지 않는다', async () => {
+  // 실행하면 문자열을 돌려줄 뿐 요청하지 않는다. 예전에는 `require('axios')`라는 글자만 보고 정적 GET `/local`을 냈다.
+  const shadowed = await scanCalls({ 'src/a.js': ['export {};', "function run(require) { const axios = require('axios'); const send = (p) => axios.get(p); return send('/local'); }", 'run(() => ({ get: (p) => p }));'].join('\n') });
+  assert.deepEqual(shadowed, []);
+  const local = await scanCalls({ 'src/a.js': ['export {};', 'function require(name) { return { get: (p) => p }; }', "const axios = require('axios');", "axios.get('/local');"].join('\n') });
+  assert.deepEqual(local, []);
+  // 진짜 CommonJS 로더와 `createRequire()`로 만든 로더는 그대로 알아본다.
+  assert.deepEqual(await scanCalls({ 'src/a.cjs': "const axios = require('axios');\naxios.get('/real');\n" }), [['/real', 'GET', 'root']]);
+  assert.deepEqual(await scanCalls({ 'src/a.mjs': "import { createRequire } from 'node:module';\nconst require = createRequire(import.meta.url);\nconst axios = require('axios');\naxios.get('/created');\n" }), [['/created', 'GET', 'root']]);
+});
+
+test('fetch 옵션이 __proto__로 물려받을 수 있으면 method를 GET으로 확정하지 않는다', async () => {
+  const facts = await scanCalls({
+    'src/a.js': [
+      'export {};',
+      'const send = (u, o) => fetch(u, o);',
+      // `new Request(url, options).method`는 POST다. 예전에는 자기 속성에 method가 없다고 GET을 냈다.
+      "send('https://example.invalid/proto', { __proto__: { method: 'POST' } });",
+      "fetch('https://example.invalid/direct', { __proto__: { method: 'POST' }, cache: 'no-store' });",
+      // 계산된 키는 자기 속성을 만들 뿐이지만 설정 읽기가 계산된 키를 추측하지 않아 모르는 설정이고, `__proto__: null`은 물려줄 것이 없다.
+      "fetch('https://example.invalid/computed', { ['__proto__']: { method: 'POST' } });",
+      "fetch('https://example.invalid/null', { __proto__: null });",
+    ].join('\n'),
+  });
+  assert.deepEqual(facts.map(([channel, method]) => [channel, method]), [[null, 'dynamic'], [null, 'dynamic'], [null, 'dynamic'], ['/null', 'GET']]);
+});

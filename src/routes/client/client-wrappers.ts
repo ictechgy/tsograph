@@ -253,7 +253,8 @@ export class ClientWrappers {
     const cached = this.summaryMemo.get(symbol);
     if (cached !== undefined) return cached === null ? undefined : cached;
     this.summaryMemo.set(symbol, null);
-    if (this.isMutated(symbol) || (symbol.declarations?.length ?? 0) !== 1) return undefined;
+    // 다시 대입한 함수 바인딩(`request = other`)은 호출 시점에 원래 함수가 아닐 수 있어 요약을 쓰지 않는다.
+    if (this.isMutated(symbol) || this.values.writes.isReassigned(symbol) || (symbol.declarations?.length ?? 0) !== 1) return undefined;
     const value = symbol.valueDeclaration ?? symbol.declarations?.[0];
     let declaration: ts.FunctionLikeDeclaration | undefined;
     if (value !== undefined && ts.isFunctionDeclaration(value)) declaration = value;

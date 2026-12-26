@@ -59,7 +59,13 @@ axios 1.20.0·ky 1.10.0(`prefixUrl`)·ky 2.1.0(`prefix`/`baseUrl`) 결합을 ist
 넘으면 URL 전체를 모르는 값으로 본다(`channel: null`, `pathAnchor: "base"`).
 
 미상 전개, 변경되거나 외부로 넘겨진 설정, interceptor·hook·adapter 및 미확정 동사는 `dynamic`·
-`methodDynamic`·`pathAnchor: "base"`·limitation으로 보존한다. 추가 문장·인자 변환·default/rest가 있는
+`methodDynamic`·`pathAnchor: "base"`·limitation으로 보존한다. 패키지 전역 클라이언트의 변경
+(`axios.defaults.baseURL = …`, `axios.interceptors.request.use(…)`)은 패키지 이름으로 맞추므로, 패키지를
+설치했든 안 했든 모든 파일의 axios 호출과 `axios.create()` 인스턴스에 전해진다. `axios(arg)`·
+`axios.request(arg)`의 인자가 문자열 URL임을 증명하지 못하면 설정 객체일 수 있어 `methodDynamic`이고,
+`__proto__: 값`이 있는 옵션 객체는 `method`를 물려받을 수 있어 역시 모르는 설정이다. 다시 대입한 함수 선언
+(`request = other`)은 래퍼로 따라가지 않고, `require('axios')`는 `require`가 매개변수·지역 선언이 아닌
+자리에서만 패키지 가져오기다. 추가 문장·인자 변환·default/rest가 있는
 래퍼, 클래스 메서드, URL/Request 객체, 계산된 메서드,
 런타임 설정, ky prefix+baseUrl 동시 사용, 전역 fetch 교체는 증명 범위 밖이다. 0건이어도 coverage 한계가 남는다.
 건너뛴 프로젝트 소스, 해석하지 못한 `tsconfig.json`/`jsconfig.json`(기본 compiler 옵션을 써서 경로 별칭이 풀리지

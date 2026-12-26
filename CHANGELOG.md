@@ -27,6 +27,16 @@
 
 ### Fixed
 
+- `routes --role client`가 `axios.defaults.baseURL = …`·`axios.interceptors.request.use(…)` 같은 전역 변경을 놓쳐 거짓 root
+  경로를 내던 문제를 고쳤다. `node_modules/axios`가 설치돼 있으면 변경을 전혀 기록하지 못했고, 설치돼 있지 않으면 다른 파일의
+  변경이 전해지지 않았다. 이제 패키지 이름으로 맞춰 모든 파일의 axios 호출과 `axios.create()` 인스턴스에 전한다.
+- `axios(buildConfig())`처럼 문자열 URL임을 증명하지 못한 한 인자 `axios(arg)`·`axios.request(arg)`를 `method: "GET"`으로
+  확정하지 않고 `methodDynamic: true`로 낸다. 타입이 문자열인 인자(`axios(url)`)는 그대로 URL이다.
+- 다시 대입한 함수 선언(`request = noop`)을 HTTP 래퍼로 따라가 실제로 요청하지 않는 호출에 정적 사실을 내던 문제를 고쳤다.
+- 매개변수·지역 선언으로 가린 `require`를 패키지 로더로 읽지 않는다(`function run(require) { require('axios') }`).
+  `createRequire()`로 만든 로더는 그대로 알아본다. 서버 라우트의 패키지 판정도 같은 규칙을 쓴다.
+- `fetch(url, { __proto__: { method: 'POST' } })`처럼 프로토타입으로 설정을 물려받을 수 있는 옵션 객체의 method를 GET으로
+  확정하지 않는다.
 - `routes --role server`가 Next.js 설정을 내보낸 뒤 `module.exports.basePath = …`·`exports.basePath = …`로 덮어쓴 값을 보지 않고
   객체 리터럴의 `basePath`를 root 사실로 확정하던 문제를 고쳤다. 덮어쓴 키는 모르는 값(`pathAnchor: "base"`)이다.
 - Next.js 설정을 프로젝트 함수나 모르는 패키지의 래퍼(`withPlugin({ basePath })`)로 감싸면 안쪽 리터럴의 `basePath`·

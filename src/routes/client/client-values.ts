@@ -1,6 +1,7 @@
 /** 실행 없이 불변 상수와 요청 설정을 읽는다. 심볼로 스코프·import를 구분한다. */
 import ts from 'typescript';
-import { declarationOf, resolveAlias, symbolAt, unwrap } from '../node/symbols.ts';
+import { createWriteIndex, type WriteIndex } from '../../scan/write-index.ts';
+import { declarationOf, packageBindingOf, resolveAlias, symbolAt, unwrap } from '../node/symbols.ts';
 import { isNodeTestPath, type NodeProject } from '../node/node-project.ts';
 import type { UrlPart } from './url-compose.ts';
 
@@ -107,6 +108,17 @@ export type ConfigValue = ts.Expression | undefined | null;
 export class ClientValues {
   readonly project: NodeProject;
   readonly mutated = new Set<ts.Symbol>();
+  /**
+   * 바인딩 자체를 다시 쓰는 자리(`request = other`)의 색인이다. `mutated`는 값의 내용 변경을 따라가므로 본문이 있는 함수
+   * 선언의 재대입을 담지 않는다. 래퍼 요약은 이 색인으로 "호출 시점에도 그 함수인지"를 따로 확인한다.
+   */
+  readonly writes: WriteIndex;
+  /**
+   * 기본·네임스페이스로 가져온 값이 바뀌거나 밖으로 흘러간 패키지 이름이다(`axios.defaults.baseURL = …`,
+   * `axios.interceptors.request.use(…)`). 패키지의 전역 객체는 파일마다 import 심볼이 다르고 설치 여부에 따라 풀리는 선언도
+   * 달라서, 심볼이 아니라 패키지 이름으로 모든 파일에 전한다.
+   */
+  readonly #mutatedPackages = new Set<string>();
   readonly #mutatedThisFields = new Set<ts.Symbol>();
   readonly #mutatedPrototypes = new Set<ts.Symbol>();
   #mutationAnalysisIncomplete = false;
@@ -165,6 +177,7 @@ export class ClientValues {
    */
   constructor(project: NodeProject, includeTests = false, budget: ClientMutationBudget = DEFAULT_CLIENT_MUTATION_BUDGET) {
     this.project = project;
+    this.writes = createWriteIndex(project.checker, () => [...project.files].filter(([path]) => includeTests || !isNodeTestPath(path)).map(([, source]) => source));
     this.#queryWorkLimit = budget.queryWork;
     this.#phaseWorkLimit = Math.max(budget.queryWork, budget.workPerSourceUnit * analyzedSourceUnits(project, includeTests));
     const constructions: ts.NewExpression[] = [];
@@ -1158,6 +1171,26 @@ export class ClientValues {
     }
   }
 
+  /**
+   * 변경된 값이 패키지의 기본·네임스페이스 가져오기면 그 패키지를 변경된 것으로 적는다.
+   *
+   * @param identifier 변경된 값을 가리키는 식별자
+   */
+  #notePackageMutation(identifier: ts.Identifier): void {
+    const binding = packageBindingOf(this.project.checker, identifier);
+    if (binding !== undefined && (binding.name === 'default' || binding.name === '*')) this.#mutatedPackages.add(binding.module);
+  }
+
+  /**
+   * 패키지의 전역 객체(기본·네임스페이스 가져오기)가 프로젝트 어디선가 바뀌거나 밖으로 흘러갔는지 본다.
+   *
+   * @param module 패키지 이름
+   * @returns 바뀔 수 있으면 true
+   */
+  packageIsMutated(module: string): boolean {
+    return this.#mutatedPackages.has(module);
+  }
+
   /** 속성 접근의 루트 식별자에 붙은 심볼이다. */
   rootSymbol(expression: ts.Expression): ts.Symbol | undefined {
     let node = unwrap(expression);
@@ -1514,13 +1547,18 @@ export class ClientValues {
       const symbol = ts.isIdentifier(node) ? this.rootSymbol(node) : undefined;
       const declaration = symbol?.valueDeclaration ?? symbol?.declarations?.[0];
       const callbackBody = symbol === undefined ? undefined : this.#callableBindingBody(symbol);
-      if (symbol !== undefined && current.projection.length > 0
-        && (declaration === undefined || !ts.isVariableDeclaration(declaration) && !ts.isBindingElement(declaration))) {
-        this.mutated.add(symbol);
-      }
-      if (symbol !== undefined && current.projection.length === 0
+      // 프로젝트 밖(설치된 패키지의 타입 선언)의 변수는 따라갈 초기값이 없으므로 그 심볼 자체를 변경된 것으로 적는다.
+      const externalVariable = declaration !== undefined && ts.isVariableDeclaration(declaration)
+        && this.project.pathOf(declaration.getSourceFile()) === undefined;
+      const memberChanged = symbol !== undefined && current.projection.length > 0
+        && (declaration === undefined || externalVariable || !ts.isVariableDeclaration(declaration) && !ts.isBindingElement(declaration));
+      const wholeChanged = symbol !== undefined && current.projection.length === 0
         && callbackBody === undefined
-        && (!current.contentsMayEscape || !this.#definitelyPrimitive(node as ts.Expression))) this.mutated.add(symbol);
+        && (!current.contentsMayEscape || !this.#definitelyPrimitive(node as ts.Expression));
+      if (symbol !== undefined && (memberChanged || wholeChanged)) {
+        this.mutated.add(symbol);
+        this.#notePackageMutation(node as ts.Identifier);
+      }
       if (ts.isArrowFunction(node) && current.contentsMayEscape) {
         if (ts.isBlock(node.body)) pending.push({ kind: 'capture', node: node.body,
           projection: current.projection, unresolvedIsIncomplete: current.unresolvedIsIncomplete,
@@ -1836,7 +1874,10 @@ export class ClientValues {
     return node !== undefined && ts.isStringLiteralLike(node) ? node.text : undefined;
   }
 
-  /** 객체 속성을 읽는다. 전개·계산된 이름·메서드가 있으면 추측하지 않는다. */
+  /**
+   * 객체 속성을 읽는다. 전개·계산된 이름·메서드가 있으면 추측하지 않는다. `__proto__: 값`은 속성이 아니라 프로토타입을 정하는
+   * 구문이라, 그 객체가 `method` 같은 설정을 물려줄 수 있다 — `null`이 아니면 설정 전체를 모르는 값으로 본다.
+   */
   config(expression: ts.Expression | undefined): ClientConfig {
     if (expression === undefined) return new Map();
     if (this.mutationAnalysisIncomplete) return null;
@@ -1844,7 +1885,9 @@ export class ClientValues {
     if (node === undefined || !ts.isObjectLiteralExpression(node)) return null;
     const properties = new Map<string, ts.Expression>();
     for (const property of node.properties) {
-      if (ts.isPropertyAssignment(property) && (ts.isIdentifier(property.name) || ts.isStringLiteral(property.name))) properties.set(property.name.text, property.initializer);
+      if (ts.isPropertyAssignment(property) && (ts.isIdentifier(property.name) || ts.isStringLiteral(property.name)) && property.name.text === '__proto__') {
+        if (unwrap(property.initializer).kind !== ts.SyntaxKind.NullKeyword) return null;
+      } else if (ts.isPropertyAssignment(property) && (ts.isIdentifier(property.name) || ts.isStringLiteral(property.name))) properties.set(property.name.text, property.initializer);
       else if (ts.isShorthandPropertyAssignment(property)) properties.set(property.name.text, property.name);
       else return null;
     }
