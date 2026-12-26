@@ -4,7 +4,44 @@
 
 ## [Unreleased]
 
+4개 모델 병렬 감사(2026-12-26, `8b762d5` 기준)에서 확인된 결함을 고쳤다. 항목 끝의 괄호는 감사 보고서의 발견 번호다.
+
+### Security
+
+- graph·reach·impact: `revision`을 채우려고 `.git`을 읽을 때 프로젝트 밖 파일을 읽던 문제를 고쳤다(Devin TSOGRAPH-C1).
+  `.git/HEAD`가 `ref: refs/../../../outside/token`이면 `join`이 git 디렉터리 밖으로 풀렸고, 그 파일이 16진 40·64자면 내용이
+  `revision`으로 출력됐다. `gitdir:`·`commondir`·symlink로도 같은 일이 가능했다. 이제 symbolic ref는 정상 `refs/…` 이름만 받고
+  (`..`·`.`·빈 세그먼트·앞뒤 `/`·역슬래시·제어 문자·공백 거부), `.git` 포인터·`HEAD`·`commondir`·`packed-refs`·loose ref는
+  `O_NOFOLLOW | O_NONBLOCK`으로 열어 일반 파일일 때만 읽으며, `.git` 자체와 ref의 중간 디렉터리가 symlink면 읽지 않는다. 프로젝트 밖
+  `gitdir:`는 그 디렉터리가 이 프로젝트를 되가리킬 때만(worktree의 `gitdir` 파일, submodule의 `core.worktree`) 쓰고, `commondir`는
+  `<common>/worktrees/<name>` 구조의 `<common>`일 때만 쓴다. 바뀌는 동작: 옛 symlink `HEAD`는 따라가지 않고 링크 글자를 ref 이름으로
+  읽으며(정상 저장소의 결과는 같다), `--separate-git-dir` 저장소와 symlink인 `.git`은 `revision`을 싣지 않는다.
+- change-impact: git 실행 격리를 강화했다(Devin TSOGRAPH-M1, Fable L2·L3, Opus M4·L3, Astra M16). 현재 디렉터리 바로 아래뿐 아니라
+  그 하위 어디에 있는 git도 고르지 않는다(현재 디렉터리가 실행 중인 Node를 담고 있으면 예외). 호출마다 `GIT_ALLOW_PROTOCOL=""`·
+  `GIT_CONFIG_NOSYSTEM=1`·`GIT_CEILING_DIRECTORIES`·`-c protocol.allow=never`·`-c core.hooksPath=/dev/null`을 더했고, 상속된 `GIT_*`를
+  대소문자와 상관없이 지운다. `rev-parse --show-toplevel`이 `--project`와 다르면 거부한다(하위 디렉터리의 빈 `.git`으로 부모 저장소의
+  설정·커밋을 쓰던 문제). git 호출은 60초, 캡처 하나는 120초 상한이고 넘으면 SIGTERM을 무시할 수 없도록 SIGKILL로 끊는다(예전에는
+  SIGTERM을 무시하는 자식이 끝날 때까지 기다렸다). 작업 트리 파일은 `lstat` 확인 뒤 `O_NOFOLLOW | O_NONBLOCK`으로 열고 연 핸들의
+  `fstat`이 같은 일반 파일일 때만 읽어, 확인과 열기 사이에 symlink·FIFO로 바뀐 경로를 읽거나 기다리지 않는다. 명령이 쓰는 상한 읽기
+  (`readBytes`)도 블로킹 없이 열고 일반 파일일 때만 읽는다.
+
 ### Fixed
+
+- change-impact: 커밋 캡처가 blob마다 `git cat-file blob` 프로세스를 띄우던 것을 `git cat-file --batch` 한 번으로 바꿨다(Fable M7,
+  Opus M4, Devin TSOGRAPH-M1). 크기는 `ls-tree -l`로 먼저 받아 예산을 읽기 전에 판정하고, before·after가 공유하는 blob id는 한 번만
+  읽는다. 1,500파일 저장소에서 캡처 준비가 43초(약 3,000회 실행)에서 git 8회 실행으로 줄었다. stdin에는 `ls-tree`·`ls-files`가 돌려준
+  16진 id만 쓴다.
+- change-impact: sparse checkout이 펼치지 않은 파일(skip-worktree)을 삭제로 보고하던 문제를 고쳤다(Astra H14). `git status`가 깨끗한
+  작업 트리에서 `skip/b.ts`가 `status: "deleted"`로 나오고 그 선언이 영향 분석 출발점이 됐다. 이제 `ls-files -t -s`의 `S` 항목은
+  인덱스의 blob을 읽고 `omittedFiles`에도 세지 않는다. 작업 트리에서 실제로 지운 파일은 예전처럼 삭제다(이제 `omittedFiles`에는 세지
+  않는다).
+- change-impact: 임시 디렉터리 조상의 무관한 `node_modules/@types` 하나로 모든 분석이 실패하던 문제를 고쳤다(Fable M8). 컴파일러의
+  자동 타입 루트·패키지 탐색이 실체화 위치의 조상(`$TMPDIR/node_modules/…`)까지 올라가는데, 그 경로는 분석 대상과 무관하므로
+  거부하지 않고 없는 것으로 답한다. 캡처 안 설정이 밖의 실제 파일을 가리키는 경우(`extends`·`paths`·`typeRoots`)는 예전처럼 거부한다.
+- change-impact: 실패 원인을 한 문장으로 뭉치던 것을 고쳤다(Fable L1, Opus L4). `CaptureError`의 고정 문구(리비전·저장소 루트·예산·시간
+  상한·실행 파일)를 `change capture failed: …`로 그대로 내고, 예상하지 못한 예외는 입력 실패로 숨기지 않고 내부 오류로 보고한다.
+  파일당 4 MiB를 넘는 비소스 파일(자산·바이너리) 하나 때문에 명령 전체가 실패하던 것도 고쳤다: 그런 파일은 `omittedFiles`에 세고
+  Git blob id로만 비교해 달라졌으면 `changes`에 `content: "omitted"`로 싣는다. 컴파일러가 읽는 파일이 상한을 넘으면 예전처럼 거부한다.
 
 - routes(server): 타입 주석으로만 아는 `FastifyInstance` 매개변수(fastify-cli가 불러 붙이는 플러그인처럼 붙는 위치를 모르는 인스턴스,
   `pathAnchor: "base"`) 아래에서 `register(plugin, { prefix: '/users' })`의 접두사를 버리던 문제를 고쳤다. 붙는 위치를 모르는 인스턴스를

@@ -1198,8 +1198,12 @@ isthmus-cli 0.11.0은 `symbol.entries`를 거부하므로 소비자를 먼저 �
   초과도 `rootsTruncated`로 알린다.
 - `graphRevision`은 노드 id·종류·진입점·모드별 미해석 호출 수와 간선(근거 포함)의 `sha256:` 해시다(위치 제외).
   같은 그래프의 `graph`·`reach`·`impact`는 `--dispatch` 모드와 관계없이 같은 값을 싣는다. `revision`은 `.git`에서 읽은 프로젝트 루트의 git `HEAD` 커밋이다
-  (작업 트리 변경은 반영하지 않는다). git 메타데이터는 symlink여도 따라가지만(옛 symlink `HEAD`) 1 MiB 안의 일반 파일일 때만
-  읽고, FIFO·장치면 `revision`을 싣지 않는다.
+  (작업 트리 변경은 반영하지 않는다). 분석 대상 저장소는 믿지 않는다. git 메타데이터는 1 MiB 안의 symlink가 아닌 일반 파일일 때만
+  읽는다(`.git`·ref·`packed-refs`·중간 `refs/…` 디렉터리가 symlink거나 FIFO·장치면 `revision`을 싣지 않는다. 옛 symlink `HEAD`는
+  따라가지 않고 링크 글자를 ref 이름으로만 읽는다). symbolic ref는 정상 `refs/…` 이름이어야 하고(`..`·`.`·빈 세그먼트·역슬래시·제어 문자
+  거부), 프로젝트 밖 `gitdir:`는 그 디렉터리가 이 프로젝트를 되가리킬 때만(worktree의 `gitdir` 파일, submodule의 `core.worktree`),
+  `commondir`는 `<common>/worktrees/<name>` 구조의 `<common>`일 때만 쓴다. `--separate-git-dir`로 만든 저장소는 되가리킴이 없어
+  `revision`을 싣지 않는다.
 - `limitations`는 모드의 그래프 limitation과 이 문서 범위의 `non-http-entries:`다. `unresolved-calls:`·
   `partial-dispatch:` 계수는 모드가 이은 인터페이스 호출을 빼고, `bound-dispatch:`·`candidate-dispatch:`는 모드의
   디스패치 간선이 이은 호출 수를 알린다. 스냅샷은 `unresolved-calls:`를 `direct` 기준으로 세고 두 디스패치 줄을

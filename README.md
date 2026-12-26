@@ -1495,8 +1495,14 @@ compatibility; released isthmus-cli 0.11.0 rejects `symbol.entries`, so upgrade 
 - `graphRevision` is `sha256:` over node ids, kinds, entries, per-mode unresolved-call counts, and edges
   with their evidence (locations excluded), so `graph`, `reach`, and `impact` over the same graph agree
   whatever the `--dispatch` mode. `revision` is the project root's git
-  `HEAD` commit read from `.git` (working-tree changes are not reflected). Git metadata may be a symlink (a legacy
-  symlinked `HEAD`) but is read only as regular files within 1 MiB; a FIFO or device omits `revision`.
+  `HEAD` commit read from `.git` (working-tree changes are not reflected). The scanned repository is not trusted:
+  Git metadata is read only as regular, non-symlink files within 1 MiB (a symlinked `.git`, ref, `packed-refs`, or
+  intermediate `refs/…` directory, a FIFO, or a device omits `revision`; a legacy symlinked `HEAD` is read as the
+  ref name in the link text, never followed), a symbolic ref must be a well-formed `refs/…` name (no `..`, `.`,
+  empty segment, backslash, or control character), a `gitdir:` outside the project is used only when that
+  directory points back to this project (a worktree's `gitdir` file or `core.worktree` of a submodule), and
+  `commondir` only when it names the `<common>` of a `<common>/worktrees/<name>` layout. A repository created with
+  `--separate-git-dir` has no such back-pointer, so its `revision` is omitted.
 - `limitations` carries the graph's limitations for the mode plus the document-scoped
   `non-http-entries:`. The `unresolved-calls:` and `partial-dispatch:` counts exclude the interface
   calls the mode links, and `bound-dispatch:`/`candidate-dispatch:` report how many calls the mode's

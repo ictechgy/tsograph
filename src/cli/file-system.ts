@@ -87,16 +87,21 @@ async function* readChunksWithin(path: string, maximumBytes: number): AsyncGener
 /**
  * 파일을 고정 크기 chunk로 상한+1 byte까지만 읽는다.
  *
+ * 블로킹 없이(`O_NONBLOCK`) 열고 연 핸들이 일반 파일일 때만 읽는다. 호출자가 종류를 확인한 뒤 경로가 FIFO나 장치로
+ * 바뀌어도 쓰는 쪽을 기다리거나 끝없이 읽지 않는다. 명령 인자로 받은 경로는 symlink일 수 있어 링크는 따라간다.
+ *
  * @param path 읽을 파일
  * @param maximumBytes 호출자가 허용하는 최대 byte 수
  * @returns EOF까지의 bytes 또는 oversized를 증명하는 최대 `maximumBytes + 1` bytes
  */
 async function readBytesWithin(path: string, maximumBytes: number): Promise<Uint8Array> {
   const budget = readBudget(maximumBytes);
-  const handle = await open(path, 'r');
+  /* node:coverage ignore next */
+  const handle = await open(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
   const chunks: Buffer[] = [];
   let total = 0;
   try {
+    if (!(await handle.stat()).isFile()) throw new Error('not a regular file');
     while (total < budget) {
       const length = Math.min(READ_CHUNK_BYTES, budget - total);
       const chunk = Buffer.allocUnsafe(length);
