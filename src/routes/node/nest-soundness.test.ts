@@ -103,6 +103,73 @@ test('Nest 앱이 여럿이면 설정을 앱마다 따로 적용하고, 같은 �
   assert.deepEqual(factLines(reused), ['GET base /alpha optional #0 ci', 'GET base /beta optional #0 ci']);
 });
 
+test('앱을 다시 담은 별칭과 조건부로 부르는 클로저의 Nest 설정은 한 앱의 접두사로 확정하지 않는다', async () => {
+  const controllers = {
+    'src/a.controller.ts': "import { Controller, Get } from '@nestjs/common';\n@Controller('a')\nexport class AController {\n  @Get('x')\n  x() { return 'a'; }\n}\n",
+    'src/b.controller.ts': "import { Controller, Get } from '@nestjs/common';\n@Controller('b')\nexport class BController {\n  @Get('x')\n  x() { return 'b'; }\n}\n",
+    'src/modules.ts': "import { Module } from '@nestjs/common';\nimport { AController } from './a.controller.js';\nimport { BController } from './b.controller.js';\n@Module({ controllers: [AController] })\nexport class First {}\n@Module({ controllers: [BController] })\nexport class Second {}\n",
+  };
+  const main = (lines: readonly string[]): string => ["import { NestFactory } from '@nestjs/core';", "import { First, Second } from './modules.js';", 'declare const flag: boolean;', 'export async function bootstrap() {', '  const a = await NestFactory.create(First);', '  const b = await NestFactory.create(Second);', ...lines.map((line) => `  ${line}`), '}', ''].join('\n');
+  const unproven = 'unresolved-route-prefix: 1 NestJS setGlobalPrefix()/enableVersioning() call(s) could not be tied';
+  // 실제 Nest 11(재검토 H5): `/a/x`와 `/v1/b/x`. 예전에는 `active`가 거친 두 앱 모두에 `v1`을 붙여 `/v1/a/x`를 냈다.
+  const alias = await scanNest({ ...controllers, 'src/main.ts': main(['let active = a;', 'active = b;', "active.setGlobalPrefix('v1');"]) });
+  assert.deepEqual(factLines(alias), ['GET base /a/x optional #0 ci', 'GET base /b/x optional #0 ci']);
+  assert.equal(limitationsWith(alias, 'unresolved-route-prefix: 2 NestJS setGlobalPrefix()/enableVersioning() call(s) could not be tied').length, 1);
+  // 다시 담은 별칭에서 이어진 바인딩(도우미의 매개변수)도 어느 앱인지 모른다.
+  const forwarded = await scanNest({ ...controllers, 'src/main.ts': main(['let active = a;', 'active = b;', 'configure(active);', "function configure(app: { setGlobalPrefix(prefix: string): void }) { app.setGlobalPrefix('v1'); }"]) });
+  assert.deepEqual(factLines(forwarded), ['GET base /a/x optional #0 ci', 'GET base /b/x optional #0 ci']);
+  // 초기값 없이 선언하고 한 번 대입한 변수는 하나만 담는다.
+  const single = await scanNest({ ...controllers, 'src/main.ts': main(['let active: typeof a;', 'active = b;', "active.setGlobalPrefix('v1');"]) });
+  assert.deepEqual(factLines(single), ['GET root /a/x optional #0 ci', 'GET root /v1/b/x optional #0 ci']);
+  // 조건부로 부르는 클로저의 설정은 꺼진 실행에서 적용되지 않는다. 예전에는 `/api/a/x`를 확정했다.
+  for (const lines of [["const cfg = () => a.setGlobalPrefix('api');", 'if (flag) cfg();'], ["const cfg = () => a.setGlobalPrefix('api');"], ["const cfg = () => a.setGlobalPrefix('api');", 'setTimeout(cfg, 0);'], ["const cfg = () => a.setGlobalPrefix('api');", 'cfg();', 'cfg();']]) {
+    const document = await scanNest({ ...controllers, 'src/main.ts': main(lines) });
+    assert.deepEqual(factLines(document), ['GET base /a/x optional #0 ci', 'GET root /b/x optional #0 ci'], lines.join(' '));
+    assert.equal(limitationsWith(document, unproven).length, 1, lines.join(' '));
+  }
+  // 조건 없이 한 번 부르는 클로저와, 앱을 만든 함수 안에서 바깥 변수에 담아 설정한 앱은 그대로 읽는다.
+  const once = await scanNest({ ...controllers, 'src/main.ts': main(["const cfg = () => a.setGlobalPrefix('api');", 'cfg();']) });
+  assert.deepEqual(factLines(once), ['GET root /api/a/x optional #0 ci', 'GET root /b/x optional #0 ci']);
+  const outer = ["import { NestFactory } from '@nestjs/core';", "import { First } from './modules.js';", 'let app: Awaited<ReturnType<typeof NestFactory.create>>;', 'export async function bootstrap() {', '  app = await NestFactory.create(First);', "  app.setGlobalPrefix('api');", '}', ''].join('\n');
+  assert.deepEqual(factLines(await scanNest({ ...controllers, 'src/main.ts': outer })), ['GET root /api/a/x optional #0 ci']);
+});
+
+test('앱이 싣지 않는 모듈의 RouterModule 경로와 동적 모듈 컨트롤러를 실리는 모듈에 섞지 않는다', async () => {
+  const controllers = "import { Controller, Get } from '@nestjs/common';\n@Controller('a')\nexport class AController {\n  @Get('x')\n  x() { return 'a'; }\n}\n@Controller('b')\nexport class BController {\n  @Get('x')\n  x() { return 'b'; }\n}\n";
+  const project = (modules: readonly string[], root: string): Record<string, string> => ({
+    'src/controllers.ts': controllers,
+    'src/modules.ts': ["import { Module } from '@nestjs/common';", "import { RouterModule } from '@nestjs/core';", "import { AController, BController } from './controllers.js';", 'declare const flag: boolean;', ...modules, ''].join('\n'),
+    'src/main.ts': ["import { NestFactory } from '@nestjs/core';", `import { ${root} } from './modules.js';`, 'export async function bootstrap() {', `  const app = await NestFactory.create(${root});`, '  await app.listen(3000);', '}', ''].join('\n'),
+  });
+  const first = '@Module({ controllers: [AController] })\nexport class First {}';
+  const routing = "RouterModule.register([{ path: 'debug', module: First }])";
+  // 실제 Nest 11(재검토 H6): `First`만 부팅하면 `/a/x`다. 예전에는 쓰지 않는 모듈의 RouterModule 경로를 붙여 `/debug/a/x`를 냈다.
+  const unused = await scanNest(project([first, `@Module({ imports: [First, ${routing}] })\nexport class Unused {}`], 'First'));
+  assert.deepEqual(factLines(unused), ['GET root /a/x optional #0 ci']);
+  assert.equal(limitationsWith(unused, 'unresolved-route-prefix:').length, 0);
+  // 그 모듈을 부팅하면 경로가 붙는다(직접 쓴 호출과 바뀌지 않는 변수에 담은 호출).
+  const booted = (modules: readonly string[]): Record<string, string> => project(modules, 'Root');
+  assert.deepEqual(factLines(await scanNest(booted([first, `@Module({ imports: [First, ${routing}] })\nexport class Root {}`]))), ['GET root /debug/a/x optional #0 ci']);
+  assert.deepEqual(factLines(await scanNest(booted([first, `const routes = ${routing};`, '@Module({ imports: [First, routes] })\nexport class Root {}']))), ['GET root /debug/a/x optional #0 ci']);
+  // 조건부로만 import한 RouterModule과, 어느 모듈의 imports에도 달지 못한 호출이 이름 붙인 모듈은 경로를 모른다.
+  for (const modules of [[first, `@Module({ imports: [First, ...(flag ? [${routing}] : [])] })\nexport class Root {}`], [first, `export function routes() { return ${routing}; }`, '@Module({ imports: [First] })\nexport class Root {}']]) {
+    const document = await scanNest(booted(modules));
+    assert.deepEqual(factLines(document), ['GET base /a/x optional #0 ci'], modules.join(' '));
+    assert.equal(limitationsWith(document, 'unresolved-route-prefix:').length, 1, modules.join(' '));
+  }
+  // 실제 Nest 11: Root가 정적 `Feature`만 import하면 `/b/x`는 없다. 예전에는 쓰지 않는 모듈이 import한 동적 모듈의 컨트롤러를 정적 모듈에 합쳤다.
+  const feature = '@Module({ controllers: [AController] })\nexport class Feature {\n  static debug() { return { module: Feature, controllers: [BController] }; }\n}';
+  const dynamicUnused = await scanNest(booted([feature, '@Module({ imports: [Feature] })\nexport class Root {}', '@Module({ imports: [Feature.debug()] })\nexport class Unused {}']));
+  assert.deepEqual(factLines(dynamicUnused), ['GET root /a/x optional #0 ci']);
+  assert.equal(limitationsWith(dynamicUnused, 'route-coverage:').length, 0);
+  // 동적 모듈을 import하면 정적 메타데이터와 돌려준 메타데이터의 컨트롤러가 모두 실리고, 정적 모듈과 함께 import해도 한 번만 낸다.
+  const both = ['GET root /a/x optional #0 ci', 'GET root /b/x optional #0 ci'];
+  assert.deepEqual(factLines(await scanNest(booted([feature, '@Module({ imports: [Feature.debug()] })\nexport class Root {}']))), both);
+  assert.deepEqual(factLines(await scanNest(booted([feature, '@Module({ imports: [Feature, Feature.debug()] })\nexport class Root {}']))), both);
+  // RouterModule 경로는 모듈 클래스로 찾으므로 동적 모듈에도 붙는다.
+  assert.deepEqual(factLines(await scanNest(booted([feature, "@Module({ imports: [Feature.debug(), RouterModule.register([{ path: 'm', module: Feature }])] })\nexport class Root {}"]))), ['GET root /m/a/x optional #0 ci', 'GET root /m/b/x optional #0 ci']);
+});
+
 test('Nest HTTP 어댑터는 변수에 담은 FastifyAdapter와 타입 인자로도 정하고, 정하지 못하면 경로를 dynamic으로 낸다', async () => {
   const fastify = { '@nestjs/platform-fastify': '11.1.0' };
   const main = (create: readonly string[]): string => ["import { NestFactory } from '@nestjs/core';", "import { FastifyAdapter, type NestFastifyApplication } from '@nestjs/platform-fastify';", "import { AppModule } from './app.module.js';", 'export async function bootstrap(given: unknown) {', ...create.map((line) => `  ${line}`), '  await app.listen(3000);', '}', ''].join('\n');

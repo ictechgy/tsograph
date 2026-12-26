@@ -5,6 +5,11 @@
  * - 컨트롤러는 **모듈 메타데이터**의 `controllers`에 있을 때만 등록된다. 그래서 이름이 `controllers`인 아무 객체 속성이 아니라
  *   `@Module()` 인자, 동적 모듈을 돌려주는 정적 메서드의 반환 객체, `Test.createTestingModule()` 인자만 읽는다.
  * - 앱은 `NestFactory.create()`에 준 루트 모듈에서 `imports`를 따라 닿는 모듈만 싣는다.
+ * - 동적 모듈(`Feature.register()`가 돌려준 `{ module: Feature, controllers }`)은 정적 `Feature`와 다른 모듈 인스턴스다
+ *   (`reflectControllers`가 정적 메타데이터와 그 import의 동적 메타데이터를 합친다). 그래서 정적 메서드마다 모듈을 따로 두고,
+ *   그 메서드를 import한 모듈에서만 닿게 한다 — 쓰지 않는 모듈이 import한 동적 모듈의 컨트롤러가 정적 `Feature`에 섞이지 않는다.
+ * - `RouterModule.register()`의 모듈 경로는 그 호출을 `imports`에 둔 모듈이 앱에 실릴 때만 적용된다. 그래서 호출을 import한
+ *   모듈에 달아 두고, 앱별 도달성과 합치는 일은 쓰는 쪽({@link routerModulePaths})에 맡긴다.
  *
  * 목록을 끝까지 읽지 못하면 그 사실을 세어 돌려준다 — 읽지 못한 원소로만 등록한 컨트롤러·모듈을 조용히 빠뜨리거나
  * 없는 것으로 확정하지 않기 위해서다.
@@ -12,11 +17,21 @@
 
 import ts from 'typescript';
 
-import { arrayLiteralOf, constantString, type NestScan, objectLiteralOf, optionProperty } from './nest-values.ts';
+import { arrayLiteralOf, constantString, type NestScan, objectLiteralOf, optionProperty, stableValue } from './nest-values.ts';
 import { declarationOf, packageBindingOf, unwrap } from './symbols.ts';
 
-/** 모듈을 가리키는 열쇠다(모듈 클래스, 또는 `Test.createTestingModule()`에 준 메타데이터 리터럴). */
-export type ModuleKey = ts.ClassDeclaration | ts.ObjectLiteralExpression;
+/**
+ * 모듈을 가리키는 열쇠다: 모듈 클래스, `Test.createTestingModule()`에 준 메타데이터 리터럴, 동적 모듈을 돌려주는 정적 메서드
+ * (메서드를 찾지 못한 동적 모듈은 그 호출 식).
+ */
+export type ModuleKey = ts.ClassDeclaration | ts.ObjectLiteralExpression | ts.MethodDeclaration | ts.CallExpression;
+
+/** `imports`에 든 `RouterModule.register()` 호출 하나다. */
+export interface RouterRegistration {
+  readonly call: ts.CallExpression;
+  /** 조건부로만 들어가는 원소면 true */
+  readonly conditional: boolean;
+}
 
 /** 목록 원소 하나와 그 원소가 조건부로만 들어가는지다. */
 interface ListElement {
@@ -27,6 +42,10 @@ interface ListElement {
 /** 모듈 하나가 등록하는 컨트롤러와 가져오는 모듈이다. */
 export interface NestModule {
   readonly key: ModuleKey;
+  /** 이 모듈의 클래스(동적 모듈이면 그 바탕 클래스). RouterModule 경로는 클래스로 찾는다. 테스트 모듈은 undefined */
+  readonly owner: ts.ClassDeclaration | undefined;
+  /** `imports`에 든 `RouterModule.register()` 호출 */
+  readonly routerRegistrations: RouterRegistration[];
   /** `controllers`에 든 클래스(조건부로만 들어가면 conditional) */
   readonly controllers: { readonly declaration: ts.ClassDeclaration; readonly conditional: boolean }[];
   /** `imports`에 든 프로젝트 모듈 */
@@ -39,12 +58,24 @@ export interface NestModule {
 
 /** 모듈 그래프다. */
 export interface NestModules {
-  /** 프로젝트의 모든 모듈(발견 순서) */
+  /** 프로젝트의 모든 모듈(발견 순서). 루트 인자의 동적 모듈처럼 나중에 푼 모듈도 담는다 */
   readonly all: readonly NestModule[];
   /** 열쇠로 모듈을 찾는다(모듈이 아니면 undefined) */
   readonly moduleOf: (key: ModuleKey) => NestModule | undefined;
+  /** 모듈을 가리키는 식(루트 모듈 인자)을 열쇠로 푼다. 동적 모듈이면 그 모듈을 그래프에 더한다 */
+  readonly resolve: (expression: ts.Expression) => ModuleKey | 'package' | 'unknown';
+  /** 프로젝트의 모든 `RouterModule.register()` 호출(모듈의 `imports`에 달지 못한 것 포함) */
+  readonly routerCalls: readonly ts.CallExpression[];
   /** `Test.createTestingModule()` 메타데이터로 만든 모듈 */
   readonly testing: readonly NestModule[];
+}
+
+/** 열쇠로 모듈을 찾고 만드는 등록부다. */
+interface ModuleRegistry {
+  /** 이미 만든 모듈(없으면 undefined) */
+  readonly get: (key: ModuleKey) => NestModule | undefined;
+  /** 빈 모듈을 만들어 등록한다 */
+  readonly create: (key: ModuleKey, owner: ts.ClassDeclaration | undefined) => NestModule;
 }
 
 /** 목록·전개·동적 모듈을 따라가는 최대 깊이다(순환 참조 방지). */
@@ -58,32 +89,44 @@ const MAX_LIST_DEPTH = 8;
  */
 export function readNestModules(scan: NestScan): NestModules {
   const modules = new Map<ModuleKey, NestModule>();
-  const ensure = (key: ModuleKey): NestModule => {
-    const existing = modules.get(key);
-    if (existing !== undefined) return existing;
-    const created: NestModule = { key, controllers: [], imports: [], unresolvedControllerLists: 0, unresolvedImportLists: 0 };
-    modules.set(key, created);
-    return created;
+  const registry: ModuleRegistry = {
+    get: (key) => modules.get(key),
+    create: (key, owner) => {
+      const created: NestModule = { key, owner, routerRegistrations: [], controllers: [], imports: [], unresolvedControllerLists: 0, unresolvedImportLists: 0 };
+      modules.set(key, created);
+      return created;
+    },
   };
   const testing: NestModule[] = [];
+  const routerCalls: ts.CallExpression[] = [];
   for (const sourceFile of scan.files) {
     const visit = (node: ts.Node): void => {
       if (ts.isClassDeclaration(node)) {
         const argument = moduleDecoratorArgument(scan, node);
-        if (argument !== undefined) readMetadata(scan, ensure(node), argument.expression, ensure, 0);
+        if (argument !== undefined && !modules.has(node)) readMetadata(scan, registry.create(node, node), argument.expression, registry, 0);
+      } else if (ts.isCallExpression(node) && isRouterRegister(scan, node)) {
+        routerCalls.push(node);
       } else if (ts.isCallExpression(node) && isTestingModuleCall(scan, node) && node.arguments[0] !== undefined) {
         const literal = objectLiteralOf(scan, node.arguments[0]);
         if (literal !== undefined && !modules.has(literal)) {
-          const module = ensure(literal);
+          const module = registry.create(literal, undefined);
           testing.push(module);
-          readMetadata(scan, module, literal, ensure, 0);
+          readMetadata(scan, module, literal, registry, 0);
         }
       }
       ts.forEachChild(node, visit);
     };
     visit(sourceFile);
   }
-  return { all: [...modules.values()], moduleOf: (key) => modules.get(key), testing };
+  return {
+    get all() {
+      return [...modules.values()];
+    },
+    moduleOf: (key) => modules.get(key),
+    resolve: (expression) => importedModule(scan, expression, registry, 0),
+    routerCalls,
+    testing,
+  };
 }
 
 /**
@@ -122,10 +165,10 @@ function isTestingModuleCall(scan: NestScan, call: ts.CallExpression): boolean {
  * @param scan 문맥
  * @param module 모듈(갱신)
  * @param metadata 메타데이터 식(없으면 빈 메타데이터)
- * @param ensure 열쇠의 모듈을 만들거나 찾는 함수
+ * @param registry 모듈 등록부
  * @param depth 동적 모듈을 따라간 깊이
  */
-function readMetadata(scan: NestScan, module: NestModule, metadata: ts.Expression | undefined, ensure: (key: ModuleKey) => NestModule, depth: number): void {
+function readMetadata(scan: NestScan, module: NestModule, metadata: ts.Expression | undefined, registry: ModuleRegistry, depth: number): void {
   if (metadata === undefined) return;
   const literal = objectLiteralOf(scan, metadata);
   if (literal === undefined) {
@@ -134,7 +177,7 @@ function readMetadata(scan: NestScan, module: NestModule, metadata: ts.Expressio
     return;
   }
   readControllers(scan, module, literal);
-  readImports(scan, module, literal, ensure, depth);
+  readImports(scan, module, literal, registry, depth);
 }
 
 /**
@@ -159,24 +202,57 @@ function readControllers(scan: NestScan, module: NestModule, literal: ts.ObjectL
 
 /**
  * 메타데이터의 `imports`를 읽는다. 패키지 모듈(`TypeOrmModule.forRoot()` 등)은 프로젝트 컨트롤러를 싣지 않으므로 건너뛴다.
+ * `RouterModule.register()`는 모듈 경로를 주는 import라 이 모듈에 달아 둔다.
  *
  * @param scan 문맥
  * @param module 모듈(갱신)
  * @param literal 메타데이터 리터럴
- * @param ensure 열쇠의 모듈을 만들거나 찾는 함수
+ * @param registry 모듈 등록부
  * @param depth 동적 모듈을 따라간 깊이
  */
-function readImports(scan: NestScan, module: NestModule, literal: ts.ObjectLiteralExpression, ensure: (key: ModuleKey) => NestModule, depth: number): void {
+function readImports(scan: NestScan, module: NestModule, literal: ts.ObjectLiteralExpression, registry: ModuleRegistry, depth: number): void {
   const lookup = optionProperty(scan, literal, 'imports');
   if (lookup.kind === 'absent') return;
   const list = lookup.kind === 'found' ? listElements(scan, lookup.expression, false, 0) : { elements: [], complete: false };
   let complete = list.complete;
   for (const element of list.elements) {
-    const imported = importedModule(scan, element.node, ensure, depth);
+    const registration = routerRegistrationOf(scan, element.node);
+    if (registration !== undefined) {
+      module.routerRegistrations.push({ call: registration, conditional: element.conditional });
+      continue;
+    }
+    const imported = importedModule(scan, element.node, registry, depth);
     if (imported === 'unknown') complete = false;
     else if (imported !== 'package') module.imports.push({ module: imported, conditional: element.conditional });
   }
   if (!complete) module.unresolvedImportLists += 1;
+}
+
+/**
+ * `imports` 원소가 `RouterModule.register()` 호출이면(그 호출을 담은 바뀌지 않는 변수 포함) 호출을 돌려준다.
+ *
+ * @param scan 문맥
+ * @param element 원소 식
+ * @returns 호출 또는 undefined
+ */
+function routerRegistrationOf(scan: NestScan, element: ts.Expression): ts.CallExpression | undefined {
+  const node = unwrap(element);
+  const value = ts.isIdentifier(node) ? stableValue(scan, node)?.expression : node;
+  const call = value === undefined ? undefined : unwrap(value);
+  return call !== undefined && ts.isCallExpression(call) && isRouterRegister(scan, call) ? call : undefined;
+}
+
+/**
+ * `RouterModule.register(…)` 호출인지 본다(`@nestjs/core`).
+ *
+ * @param scan 문맥
+ * @param call 호출
+ * @returns 맞으면 true
+ */
+function isRouterRegister(scan: NestScan, call: ts.CallExpression): boolean {
+  if (!ts.isPropertyAccessExpression(call.expression) || call.expression.name.text !== 'register') return false;
+  const binding = packageBindingOf(scan.checker, call.expression.expression);
+  return binding?.module === '@nestjs/core' && binding.name === 'RouterModule';
 }
 
 /**
@@ -185,11 +261,11 @@ function readImports(scan: NestScan, module: NestModule, literal: ts.ObjectLiter
  *
  * @param scan 문맥
  * @param element 원소 식
- * @param ensure 열쇠의 모듈을 만들거나 찾는 함수
+ * @param registry 모듈 등록부
  * @param depth 동적 모듈을 따라간 깊이
  * @returns 모듈 열쇠, 패키지 모듈이면 `'package'`, 정하지 못하면 `'unknown'`
  */
-export function importedModule(scan: NestScan, element: ts.Expression, ensure: (key: ModuleKey) => NestModule, depth: number): ModuleKey | 'package' | 'unknown' {
+function importedModule(scan: NestScan, element: ts.Expression, registry: ModuleRegistry, depth: number): ModuleKey | 'package' | 'unknown' {
   const node = unwrap(element);
   if (packageBindingOf(scan.checker, ts.isCallExpression(node) ? calleeRoot(node.expression) : node) !== undefined && !isForwardRef(scan, node)) return 'package';
   if (ts.isIdentifier(node)) return classOf(scan, node) ?? 'unknown';
@@ -197,43 +273,58 @@ export function importedModule(scan: NestScan, element: ts.Expression, ensure: (
   if (isForwardRef(scan, node)) {
     const target = node.arguments[0] === undefined ? undefined : unwrap(node.arguments[0]);
     const body = target !== undefined && ts.isArrowFunction(target) && !ts.isBlock(target.body) ? target.body : undefined;
-    return body === undefined ? 'unknown' : importedModule(scan, body, ensure, depth + 1);
+    return body === undefined ? 'unknown' : importedModule(scan, body, registry, depth + 1);
   }
-  return dynamicModule(scan, node, ensure, depth);
+  return dynamicModule(scan, node, registry, depth);
 }
 
 /**
- * `클래스.정적메서드()`가 돌려주는 동적 모듈을 그 클래스의 모듈에 합친다. 반환 객체를 읽지 못하면 그 모듈의 목록이
- * 불완전하다고 센다.
+ * `클래스.정적메서드()`가 돌려주는 동적 모듈을 정적 모듈과 따로 둔 모듈로 만든다(메서드마다 하나). 그 모듈은 바탕 클래스의
+ * `@Module()` 메타데이터와 메서드가 돌려준 메타데이터를 함께 가진다. 반환 객체를 읽지 못하면 그 모듈의 목록이 불완전하다고 센다.
  *
  * @param scan 문맥
  * @param call 호출
- * @param ensure 열쇠의 모듈을 만들거나 찾는 함수
+ * @param registry 모듈 등록부
  * @param depth 따라간 깊이
- * @returns 모듈 클래스 또는 `'unknown'`
+ * @returns 모듈 열쇠 또는 `'unknown'`
  */
-function dynamicModule(scan: NestScan, call: ts.CallExpression, ensure: (key: ModuleKey) => NestModule, depth: number): ModuleKey | 'unknown' {
+function dynamicModule(scan: NestScan, call: ts.CallExpression, registry: ModuleRegistry, depth: number): ModuleKey | 'unknown' {
   const callee = unwrap(call.expression);
   if (!ts.isPropertyAccessExpression(callee)) return 'unknown';
   const owner = classOf(scan, callee.expression);
   if (owner === undefined) return 'unknown';
-  const module = ensure(owner);
   const method = owner.members.find((member): member is ts.MethodDeclaration => ts.isMethodDeclaration(member) && isStatic(member) && ts.isIdentifier(member.name) && member.name.text === callee.name.text);
+  const key: ModuleKey = method ?? call;
+  if (registry.get(key) !== undefined) return key;
   const returned = method === undefined ? undefined : returnedExpressions(method);
-  if (returned === undefined || returned.length !== 1) {
+  const metadata = returned?.length === 1 ? returned[0] : undefined;
+  const base = metadata === undefined ? owner : dynamicModuleBase(scan, metadata, owner);
+  const module = registry.create(key, base);
+  // 순환 import(`forwardRef`)는 위에서 등록한 모듈을 다시 만나 멈춘다.
+  const decorator = moduleDecoratorArgument(scan, base);
+  if (decorator !== undefined) readMetadata(scan, module, decorator.expression, registry, depth + 1);
+  if (metadata === undefined) {
     module.unresolvedControllerLists += 1;
     module.unresolvedImportLists += 1;
-    return owner;
+  } else {
+    readMetadata(scan, module, metadata, registry, depth + 1);
   }
-  if (!dynamicModulesRead.has(method!)) {
-    dynamicModulesRead.add(method!);
-    readMetadata(scan, module, returned[0], ensure, depth + 1);
-  }
-  return owner;
+  return key;
 }
 
-/** 이미 읽은 동적 모듈 메서드다(여러 번 import해도 한 번만 합친다). 노드가 사라지면 함께 비워진다. */
-const dynamicModulesRead = new WeakSet<ts.MethodDeclaration>();
+/**
+ * 동적 모듈 메타데이터의 `module`이 가리키는 바탕 클래스다. 읽지 못하면 정적 메서드를 가진 클래스로 본다.
+ *
+ * @param scan 문맥
+ * @param metadata 돌려준 메타데이터 식
+ * @param owner 정적 메서드를 가진 클래스
+ * @returns 바탕 클래스
+ */
+function dynamicModuleBase(scan: NestScan, metadata: ts.Expression, owner: ts.ClassDeclaration): ts.ClassDeclaration {
+  const literal = objectLiteralOf(scan, metadata);
+  const lookup = literal === undefined ? undefined : optionProperty(scan, literal, 'module');
+  return (lookup?.kind === 'found' ? classOf(scan, lookup.expression) : undefined) ?? owner;
+}
 
 /**
  * 메서드가 돌려주는 식 목록이다(중첩 함수 제외). 본문이 없으면 undefined다.
@@ -362,28 +453,43 @@ export interface RouterModulePaths {
   unknown: boolean;
 }
 
+/** 모듈 경로를 읽을 `RouterModule.register()` 호출 하나와, 그 호출이 앱에 확실히 실리는지다. */
+export interface RouterPathSource {
+  readonly call: ts.CallExpression;
+  /** 앱이 조건 없이 싣는 모듈의 `imports`에 조건 없이 든 호출이면 true */
+  readonly certain: boolean;
+}
+
 /**
- * `RouterModule.register([...])`의 모듈 경로를 모은다(`flattenRoutePaths`·`normalizePath`와 같은 규칙).
+ * `RouterModule.register([...])` 호출들의 모듈 경로를 모은다(`flattenRoutePaths`·`normalizePath`와 같은 규칙). 실리는지 확실하지
+ * 않은 호출이 이름 붙인 모듈은 경로가 있을 수도 없을 수도 있어 "정하지 못한 경로"로 둔다.
  *
  * @param scan 문맥
+ * @param sources 읽을 호출
  * @returns 모듈 경로
  */
-export function routerModulePaths(scan: NestScan): RouterModulePaths {
+export function routerModulePaths(scan: NestScan, sources: readonly RouterPathSource[]): RouterModulePaths {
   const result: RouterModulePaths = { paths: new Map(), unknown: false };
-  for (const sourceFile of scan.files) {
-    const visit = (node: ts.Node): void => {
-      if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) && node.expression.name.text === 'register') {
-        const binding = packageBindingOf(scan.checker, node.expression.expression);
-        if (binding?.module === '@nestjs/core' && binding.name === 'RouterModule') {
-          if (node.arguments[0] === undefined) result.unknown = true;
-          else collectRoutes(scan, node.arguments[0], '', result, 0);
-        }
-      }
-      ts.forEachChild(node, visit);
-    };
-    visit(sourceFile);
+  for (const source of sources.filter((entry) => entry.certain)) readRegistration(scan, source.call, result);
+  for (const source of sources.filter((entry) => !entry.certain)) {
+    const maybe: RouterModulePaths = { paths: new Map(), unknown: false };
+    readRegistration(scan, source.call, maybe);
+    for (const module of maybe.paths.keys()) result.paths.set(module, undefined);
+    if (maybe.unknown) result.unknown = true;
   }
   return result;
+}
+
+/**
+ * `RouterModule.register()` 호출 하나의 라우트 배열을 읽어 결과에 더한다.
+ *
+ * @param scan 문맥
+ * @param call 호출
+ * @param result 결과(갱신)
+ */
+function readRegistration(scan: NestScan, call: ts.CallExpression, result: RouterModulePaths): void {
+  if (call.arguments[0] === undefined) result.unknown = true;
+  else collectRoutes(scan, call.arguments[0], '', result, 0);
 }
 
 /**

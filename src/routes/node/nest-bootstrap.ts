@@ -6,8 +6,10 @@
  * `setGlobalPrefix()`·`enableVersioning()`만 그 앱의 설정으로 읽는다.
  *
  * 증명하지 못하면 "설정 없음"이 아니라 모름이다: 어느 앱의 것인지 정하지 못한 설정 호출이 하나라도 있으면 모든 앱의 그 설정을
- * 모르는 값으로 두고, 조건 아래의 호출·같은 앱에 둘 이상인 호출·읽지 못한 인자도 모름이다. 모르는 접두사는 `pathAnchor: "base"`로
- * 나간다.
+ * 모르는 값으로 두고, 조건 아래의 호출·같은 앱에 둘 이상인 호출·읽지 못한 인자도 모름이다. 값을 두 번 이상 받는 변수
+ * (`let active = a; active = b;`)는 설정 호출 시점에 어느 앱을 담는지 몰라 그 변수를 거친 흐름이 모두 모호하고, 바깥 변수의 앱을
+ * 설정하는 클로저(`const cfg = () => app.setGlobalPrefix('api')`)는 조건 없이 한 번 불리는 것이 보일 때만 실행된 것으로 본다.
+ * 모르는 접두사는 `pathAnchor: "base"`로 나간다.
  */
 
 import ts from 'typescript';
@@ -94,14 +96,16 @@ export function readNestBootstraps(scan: NestScan, adapters: readonly ('express'
   let unattributedVersioning = 0;
   for (const call of collected.configs) {
     const versioning = (call.expression as ts.PropertyAccessExpression).name.text === 'enableVersioning';
-    const flow = receiverFlow(scan, (call.expression as ts.PropertyAccessExpression).expression, records, flows, 0);
+    const receiver = (call.expression as ts.PropertyAccessExpression).expression;
+    const flow = receiverFlow(scan, receiver, records, flows, 0);
     if (flow === undefined || flow.size === 0) {
       if (versioning) unattributedVersioning += 1;
       else unattributedPrefix += 1;
       continue;
     }
     for (const [index, uncertain] of flow) {
-      (versioning ? records[index]!.versioningCalls : records[index]!.prefixCalls).push({ call, conditional: uncertain || isConditionalSite(call) });
+      const conditional = uncertain || isConditionalSite(call) || !runsWithApp(scan, collected.identifiers, call, receiver, records[index]!.create, 0);
+      (versioning ? records[index]!.versioningCalls : records[index]!.prefixCalls).push({ call, conditional });
     }
   }
   let unproven = unattributedPrefix + unattributedVersioning;
@@ -133,6 +137,95 @@ export function readNestBootstraps(scan: NestScan, adapters: readonly ('express'
  */
 function isProven(calls: readonly ConfigCall[]): boolean {
   return calls.length === 0 || (calls.length === 1 && !calls[0]!.conditional);
+}
+
+/**
+ * 설정 호출이 그 앱이 만들어진 실행에서 조건 없이 실행되는지 본다(감싼 함수가 불리는 조건까지).
+ *
+ * 설정 호출이 모듈 최상위에 있거나, 수신자 변수가 그 호출을 감싼 함수 안에서 선언됐거나(지역 변수·매개변수: 넘어온 흐름의 조건은
+ * 흐름이 이미 싣고 있다), 그 함수가 앱을 만든 함수면 실행된다. 그 밖은 바깥 변수의 앱을 설정하는 클로저다 — 이름 있는 함수이고
+ * 그 이름의 쓰임이 조건 없는 호출 하나뿐이며 그 호출 자리가 다시 같은 조건을 채울 때만 실행된 것으로 본다. `if (flag) cfg();`,
+ * 부르지 않는 클로저, 다른 곳에 넘긴 클로저는 실행을 증명하지 못한다.
+ *
+ * @param scan 문맥
+ * @param identifiers 이름별 식별자
+ * @param site 설정 호출(또는 그 호출을 담은 함수를 부르는 자리)
+ * @param receiver 설정 호출의 수신자
+ * @param create 앱 생성 호출
+ * @param depth 호출 자리를 거슬러 올라간 깊이
+ * @returns 실행이 증명되면 true
+ */
+function runsWithApp(scan: NestScan, identifiers: ReadonlyMap<string, readonly ts.Identifier[]>, site: ts.Node, receiver: ts.Expression, create: ts.CallExpression, depth: number): boolean {
+  const fn = enclosingFunctionOf(site);
+  const node = unwrap(receiver);
+  if (fn === undefined || !ts.isIdentifier(node)) return true;
+  const declaration = variableSymbol(scan, node)?.valueDeclaration;
+  if (declaration !== undefined && isWithin(declaration, fn)) return true;
+  if (fn === enclosingFunctionOf(create)) return true;
+  const call = depth > MAX_FLOW_DEPTH ? undefined : soleUnconditionalCall(scan, identifiers, fn);
+  return call !== undefined && runsWithApp(scan, identifiers, call, receiver, create, depth + 1);
+}
+
+/**
+ * 노드가 조상 노드 안에 있는지 본다.
+ *
+ * @param node 노드
+ * @param ancestor 조상 후보
+ * @returns 안에 있으면 true
+ */
+function isWithin(node: ts.Node, ancestor: ts.Node): boolean {
+  for (let current: ts.Node | undefined = node; current !== undefined; current = current.parent) {
+    if (current === ancestor) return true;
+  }
+  return false;
+}
+
+/**
+ * 이름 있는 함수의 이름이 조건 없는 직접 호출 하나로만 쓰이면 그 호출을 돌려준다. 쓰임이 없거나 둘 이상이거나, 호출이 아닌 쓰임
+ * (다른 함수에 넘김, 내보내기)이 있으면 언제·몇 번 불리는지 몰라 undefined다.
+ *
+ * @param scan 문맥
+ * @param identifiers 이름별 식별자
+ * @param fn 함수
+ * @returns 유일한 호출 또는 undefined
+ */
+function soleUnconditionalCall(scan: NestScan, identifiers: ReadonlyMap<string, readonly ts.Identifier[]>, fn: ts.SignatureDeclaration): ts.CallExpression | undefined {
+  const name = functionName(fn);
+  const symbol = name === undefined ? undefined : variableSymbol(scan, name);
+  if (name === undefined || symbol === undefined || scan.writes.isReassigned(symbol) || isExported(fn)) return undefined;
+  const uses = (identifiers.get(name.text) ?? []).filter((identifier) => identifier !== name && variableSymbol(scan, identifier) === symbol);
+  const [use] = uses;
+  if (uses.length !== 1 || use === undefined || !ts.isCallExpression(use.parent) || use.parent.expression !== use) return undefined;
+  return isConditionalSite(use.parent) ? undefined : use.parent;
+}
+
+/**
+ * 함수(또는 그 함수를 담은 변수 문)가 `export`로 내보내졌는지 본다(다른 모듈이 부를 수 있다).
+ *
+ * @param fn 함수
+ * @returns 내보냈으면 true
+ */
+function isExported(fn: ts.SignatureDeclaration): boolean {
+  const holder = ts.isFunctionDeclaration(fn) ? fn : fn.parent.parent.parent;
+  return ts.canHaveModifiers(holder) && (ts.getModifiers(holder) ?? []).some((modifier) => modifier.kind === ts.SyntaxKind.ExportKeyword);
+}
+
+/**
+ * 변수가 값을 두 번 이상 받을 수 있는지 본다. 그런 변수는 설정 호출 시점에 어느 값을 담는지 순서를 따지지 않고는 모른다.
+ * `let app; app = await create();`처럼 초기값 없이(또는 `null`·`undefined`로) 선언하고 한 번 대입한 변수는 하나만 담는다.
+ *
+ * @param scan 문맥
+ * @param symbol 변수 심볼
+ * @returns 둘 이상 받을 수 있으면 true
+ */
+function holdsSeveralValues(scan: NestScan, symbol: ts.Symbol): boolean {
+  const writes = scan.writes.writes(symbol);
+  if (writes === undefined) return false;
+  if (!writes.plain) return true;
+  const declaration = symbol.valueDeclaration;
+  const initializer = declaration !== undefined && ts.isVariableDeclaration(declaration) && declaration.initializer !== undefined ? unwrap(declaration.initializer) : undefined;
+  const initialized = declaration !== undefined && !ts.isVariableDeclaration(declaration) ? true : initializer !== undefined && initializer.kind !== ts.SyntaxKind.NullKeyword && !(ts.isIdentifier(initializer) && initializer.text === 'undefined');
+  return writes.count + (initialized ? 1 : 0) > 1;
 }
 
 /**
@@ -189,10 +282,13 @@ function appFlows(scan: NestScan, records: readonly AppRecord[], identifiers: Re
   const pending: ts.Symbol[] = [];
   const add = (symbol: ts.Symbol | undefined, index: number, uncertain: boolean): void => {
     if (symbol === undefined) return;
+    // 값을 여러 번 받는 변수를 거친 흐름은 모호하다(`let active = a; active = b;` 뒤의 `active`는 `a`가 아니다). 그 모호함은
+    // 이 변수에서 이어지는 바인딩으로도 전파된다.
+    const ambiguous = uncertain || holdsSeveralValues(scan, symbol);
     const flow = flows.get(symbol) ?? new Map<number, boolean>();
     const known = flow.get(index);
-    if (known !== undefined && (known || !uncertain)) return;
-    flow.set(index, uncertain);
+    if (known !== undefined && (known || !ambiguous)) return;
+    flow.set(index, ambiguous);
     flows.set(symbol, flow);
     pending.push(symbol);
   };

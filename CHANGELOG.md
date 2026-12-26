@@ -44,6 +44,17 @@
   `let r = a; [r] = [b]; r.get('/ping', h);`는 coverage를 `/a/ping`으로 좁혔고, `const alias = box; alias.r = b; box.r.get(…)`은
   `a`에 등록했으며, `let f = (q, s) => s.end(); f = (q, s, next) => next(); app.use('/api', f);`는 첫 함수로 판단했다. 이제 따라가지
   않는 쓰기를 거친 라우터 참조는 범위 없는 `route-coverage:` limitation으로 알리고, 다시 대입한 핸들러 이름은 함수로 풀지 않는다.
+- routes(NestJS): 앱을 다시 담은 별칭과 조건부로 부르는 클로저의 설정을 한 앱의 접두사로 확정하던 문제를 고쳤다(재검토 H5).
+  `let active = a; active = b; active.setGlobalPrefix('v1');`는 실제로 `/a/x`·`/v1/b/x`인데 두 앱 모두에 `v1`을 붙였고,
+  `const cfg = () => app.setGlobalPrefix('api'); if (flag) cfg();`는 꺼진 실행까지 `/api`를 확정했다. 이제 값을 두 번 이상 받는
+  변수를 거친 흐름(거기서 이어진 바인딩 포함)은 모호하고, 바깥 변수의 앱을 설정하는 클로저는 내보내지 않은 이름 있는 함수가 조건
+  없는 호출 하나로만 쓰일 때만 실행된 것으로 본다. 증명하지 못하면 `pathAnchor: "base"`와 `unresolved-route-prefix:`다.
+- routes(NestJS): 앱이 싣지 않는 모듈의 `RouterModule.register()` 경로와 동적 모듈 컨트롤러가 실리는 모듈에 섞이던 문제를
+  고쳤다(재검토 H6). `First`만 부팅해도 쓰지 않는 `Unused`가 import한 `RouterModule.register([{ path: 'debug', module: First }])`
+  때문에 `/a/x`가 `/debug/a/x`로 나왔고, `Unused`가 import한 `Feature.debug()`의 컨트롤러가 정적 `Feature`에 합쳐져 없는 `/b/x`가
+  나왔다. 이제 RouterModule 경로는 그 호출을 `imports`에 둔 모듈이 앱에 실릴 때만 앱별로 적용하고(조건부·달지 못한 호출이 이름
+  붙인 모듈은 base), 동적 모듈은 정적 모듈과 따로 두어 그 호출을 import한 모듈에서만 닿는다. 바뀌는 동작: 같은 컨트롤러가 같은
+  설정·모듈 경로로 여러 모듈에 실리면 사실을 한 번만 낸다.
 - routes(Fastify): 최상위 `await` 뒤에 쓴 skip-override를 그보다 앞선 등록에 소급해 접두사 없는 경로로 확정하던 문제를 고쳤다
   (재검토 H4). `app.register(routes, { prefix: '/v1' }); await app.ready(); fp(routes);`는 `ready()`에서 플러그인이 캡슐화된 채
   실행돼 `/v1/x`인데 `/x`를 냈다(`routes[Symbol.for('skip-override')] = true`도 같다). 이제 `await` 뒤의 쓰기는 같은 파일의 모듈

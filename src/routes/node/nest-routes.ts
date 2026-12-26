@@ -30,7 +30,7 @@ import type { FlatRoute, FrameworkRoutes } from './flat-route.ts';
 import { compileFindMyWayPath } from './fmw-path.ts';
 import { groupName } from './group-name.ts';
 import { NEUTRAL, type NestApp, type NestBootstrap, readNestBootstraps, versionList, type VersionValue } from './nest-bootstrap.ts';
-import { importedModule, isStatic, type NestModule, type NestModules, normalizeNestPath, readNestModules, routerModulePaths, type RouterModulePaths } from './nest-modules.ts';
+import { isStatic, type NestModule, type NestModules, normalizeNestPath, readNestModules, routerModulePaths, type RouterModulePaths, type RouterPathSource } from './nest-modules.ts';
 import { type NestScan, objectLiteralOf, optionProperty, propertyKey, stringList } from './nest-values.ts';
 import type { DetectedFrameworks } from './node-frameworks.ts';
 import type { NodeProject } from './node-project.ts';
@@ -82,21 +82,16 @@ export function extractNestRoutes(project: NodeProject, nest: NonNullable<Detect
   const files = [...project.files].filter(([path]) => includeFile(path)).map(([, sourceFile]) => sourceFile);
   const scan: NestScan = { project, checker: project.checker, files, writes: createWriteIndex(project.checker, () => files) };
   const modules = readNestModules(scan);
-  const modulePaths = routerModulePaths(scan);
   const bootstraps = readNestBootstraps(scan, nest.adapters);
-  const reach = reachOf(scan, modules, bootstraps.apps);
+  const reach = reachOf(modules, bootstraps.apps);
+  const modulePathOf = modulePathResolver(scan, modules, reach);
   const fallback: NestBootstrap = { globalPrefix: '', excluded: [], versioning: undefined, adapter: nest.adapters.length === 1 && nest.adapters[0] === 'fastify' ? 'fastify' : 'express', reordered: false, found: false };
   const gaps: NestGaps = { unreadControllers: new Set(), unreadMethods: new Set() };
   const routes: FlatRoute[] = [];
-  for (const module of modules.all) {
-    const applied = moduleBootstrap(module, modules, bootstraps.apps, reach, fallback);
-    if (applied === undefined) continue;
-    const modulePath = modulePathOf(module, modulePaths);
-    for (const entry of module.controllers) {
-      const controller = controllerOf(scan, entry.declaration);
-      if (controller === undefined) gaps.unreadControllers.add(entry.declaration);
-      else routes.push(...controllerRoutes(scan, controller, modulePath, applied.bootstrap, nest, applied.conditional || entry.conditional, gaps));
-    }
+  for (const registration of controllerRegistrations(modules, bootstraps.apps, reach, fallback, modulePathOf)) {
+    const controller = controllerOf(scan, registration.declaration);
+    if (controller === undefined) gaps.unreadControllers.add(registration.declaration);
+    else routes.push(...controllerRoutes(scan, controller, registration.modulePath, registration.bootstrap, nest, registration.conditional, gaps));
   }
   const notes = nestNotes(modules, bootstraps, reach, gaps);
   const ordered = routes.filter((route) => route.trailingSlash !== 'strict');
@@ -108,6 +103,48 @@ export function extractNestRoutes(project: NodeProject, nest: NonNullable<Detect
   if (ordered.length > 0 || specific.length === 0) results.push({ framework: 'nest', dispatch: ordered.length === 0 ? emptyDispatch : 'registration-order', routes: ordered, provided: [], middlewareCount: 0, notes });
   if (specific.length > 0) results.push({ framework: 'nest', dispatch: 'specificity', routes: specific, provided: [], middlewareCount: 0, notes: results.length === 0 ? notes : [] });
   return results;
+}
+
+/** 컨트롤러 하나를 어떤 설정·모듈 경로로 등록하는지다. */
+interface ControllerRegistration {
+  readonly declaration: ts.ClassDeclaration;
+  readonly modulePath: string | null;
+  readonly bootstrap: NestBootstrap;
+  conditional: boolean;
+}
+
+/**
+ * 등록되는 컨트롤러를 모듈 순서대로 모은다. 같은 컨트롤러가 같은 설정·모듈 경로로 여러 모듈에 실리면(정적 모듈과 그 동적 모듈이
+ * 정적 `controllers`를 함께 가진다) 한 번만 내고, 하나라도 조건 없이 실리면 조건 없는 등록이다.
+ *
+ * @param modules 모듈 그래프
+ * @param apps 앱 목록
+ * @param reach 도달 결과
+ * @param fallback 앱이 없을 때의 설정
+ * @param modulePathOf 모듈의 RouterModule 경로
+ * @returns 등록 목록
+ */
+function controllerRegistrations(modules: NestModules, apps: readonly NestApp[], reach: NestReach, fallback: NestBootstrap, modulePathOf: (module: NestModule) => string | null): ControllerRegistration[] {
+  const registrations: ControllerRegistration[] = [];
+  const seen = new Map<ts.ClassDeclaration, ControllerRegistration[]>();
+  for (const module of modules.all) {
+    const applied = moduleBootstrap(module, modules, apps, reach, fallback);
+    if (applied === undefined) continue;
+    const modulePath = modulePathOf(module);
+    for (const entry of module.controllers) {
+      const conditional = applied.conditional || entry.conditional;
+      const known = seen.get(entry.declaration) ?? [];
+      const same = known.find((registration) => registration.modulePath === modulePath && bootstrapKey(registration.bootstrap) === bootstrapKey(applied.bootstrap));
+      if (same !== undefined) {
+        same.conditional &&= conditional;
+        continue;
+      }
+      const registration: ControllerRegistration = { declaration: entry.declaration, modulePath, bootstrap: applied.bootstrap, conditional };
+      seen.set(entry.declaration, [...known, registration]);
+      registrations.push(registration);
+    }
+  }
+  return registrations;
 }
 
 /** 앱에서 닿는 모듈을 읽은 결과다. */
@@ -123,17 +160,16 @@ interface NestReach {
 /**
  * 앱마다 루트 모듈에서 `imports`를 따라 닿는 모듈을 모은다.
  *
- * @param scan 문맥
  * @param modules 모듈 그래프
  * @param apps 앱 목록
  * @returns 도달 결과
  */
-function reachOf(scan: NestScan, modules: NestModules, apps: readonly NestApp[]): NestReach {
+function reachOf(modules: NestModules, apps: readonly NestApp[]): NestReach {
   let unresolvedRoots = 0;
   let incomplete = false;
   const perApp = apps.map((app) => {
     const reached = new Map<NestModule, boolean>();
-    const rootKey = app.root === undefined || ts.isSpreadElement(app.root) ? 'unknown' : importedModule(scan, app.root, (key) => modules.moduleOf(key) ?? { key, controllers: [], imports: [], unresolvedControllerLists: 0, unresolvedImportLists: 0 }, 0);
+    const rootKey = app.root === undefined || ts.isSpreadElement(app.root) ? 'unknown' : modules.resolve(app.root);
     const root = rootKey === 'unknown' || rootKey === 'package' ? undefined : modules.moduleOf(rootKey);
     if (root === undefined) {
       unresolvedRoots += 1;
@@ -192,8 +228,7 @@ function moduleBootstrap(module: NestModule, modules: NestModules, apps: readonl
  */
 function mergedBootstrap(bootstraps: readonly NestBootstrap[]): NestBootstrap {
   const first = bootstraps[0]!;
-  const keyOf = (bootstrap: NestBootstrap): string => JSON.stringify(bootstrap, (_key, value: unknown) => (value === NEUTRAL ? { neutral: true } : value === undefined ? { missing: true } : value));
-  if (bootstraps.every((bootstrap) => keyOf(bootstrap) === keyOf(first))) return first;
+  if (bootstraps.every((bootstrap) => bootstrapKey(bootstrap) === bootstrapKey(first))) return first;
   return {
     globalPrefix: undefined,
     excluded: undefined,
@@ -205,16 +240,85 @@ function mergedBootstrap(bootstraps: readonly NestBootstrap[]): NestBootstrap {
 }
 
 /**
- * 모듈의 RouterModule 경로다.
+ * 설정이 같은지 비교할 열쇠다(`VERSION_NEUTRAL`과 undefined도 구별한다).
+ *
+ * @param bootstrap 설정
+ * @returns 열쇠
+ */
+function bootstrapKey(bootstrap: NestBootstrap): string {
+  return JSON.stringify(bootstrap, (_key, value: unknown) => (value === NEUTRAL ? { neutral: true } : value === undefined ? { missing: true } : value));
+}
+
+/**
+ * 모듈의 RouterModule 경로를 앱별 도달성으로 정하는 함수를 만든다.
+ *
+ * `RouterModule.register()`의 경로는 그 호출을 `imports`에 둔 모듈이 앱에 실릴 때만 적용된다. 그래서 모듈에 닿는 앱마다 그 앱이
+ * 싣는 모듈의 호출만 읽고, 닿는 앱들의 경로가 다르면 모르는 값이다. 실리는지 확실하지 않은 호출(조건부 import·조건부로 닿는 모듈,
+ * 어느 모듈의 `imports`에도 달지 못한 호출, 그래프를 끝까지 읽지 못했을 때 닿지 않은 모듈의 호출)이 이름 붙인 모듈도 모른다.
+ * 앱이 없거나 어느 앱에서도 닿지 않는 모듈(테스트 모듈, 읽지 못한 경로로 닿을 수 있는 모듈)은 프로젝트의 모든 호출을 읽는다.
+ *
+ * @param scan 문맥
+ * @param modules 모듈 그래프
+ * @param reach 도달 결과
+ * @returns 모듈 → 경로(없으면 `''`, 확정하지 못했으면 null)
+ */
+function modulePathResolver(scan: NestScan, modules: NestModules, reach: NestReach): (module: NestModule) => string | null {
+  const everywhere = memo(() => routerModulePaths(scan, modules.routerCalls.map((call) => ({ call, certain: true }))));
+  const perApp = reach.perApp.map((reached) => memo(() => routerModulePaths(scan, appRouterSources(modules, reached, reach.incomplete))));
+  return (module) => {
+    const paths = perApp.filter((_, index) => reach.perApp[index]!.has(module)).map((pathsOf) => pathIn(module, pathsOf()));
+    if (paths.length === 0) return pathIn(module, everywhere());
+    return paths.every((path) => path === paths[0]) ? paths[0]! : null;
+  };
+}
+
+/**
+ * 앱 하나가 읽을 `RouterModule.register()` 호출과 그 확실함을 모은다.
+ *
+ * @param modules 모듈 그래프
+ * @param reached 그 앱이 닿는 모듈 → 조건부로만 닿는지
+ * @param incomplete 닿는 모듈을 끝까지 따라가지 못했는지
+ * @returns 읽을 호출
+ */
+function appRouterSources(modules: NestModules, reached: ReadonlyMap<NestModule, boolean>, incomplete: boolean): RouterPathSource[] {
+  const sources: RouterPathSource[] = [];
+  const attributed = new Set<ts.CallExpression>();
+  for (const module of modules.all) {
+    const conditional = reached.get(module);
+    for (const registration of module.routerRegistrations) {
+      attributed.add(registration.call);
+      if (conditional !== undefined) sources.push({ call: registration.call, certain: !conditional && !registration.conditional });
+      else if (incomplete) sources.push({ call: registration.call, certain: false });
+    }
+  }
+  for (const call of modules.routerCalls) {
+    if (!attributed.has(call)) sources.push({ call, certain: false });
+  }
+  return sources;
+}
+
+/**
+ * 값을 처음 쓸 때 한 번만 계산한다.
+ *
+ * @param compute 계산
+ * @returns 값을 돌려주는 함수
+ */
+function memo<T>(compute: () => T): () => T {
+  let value: { readonly current: T } | undefined;
+  return () => (value ??= { current: compute() }).current;
+}
+
+/**
+ * 읽은 모듈 경로에서 모듈 하나의 경로를 찾는다(동적 모듈은 바탕 클래스로 찾는다).
  *
  * @param module 모듈
  * @param modulePaths 읽은 모듈 경로
  * @returns 경로(없으면 `''`), 확정하지 못했으면 null
  */
-function modulePathOf(module: NestModule, modulePaths: RouterModulePaths): string | null {
+function pathIn(module: NestModule, modulePaths: RouterModulePaths): string | null {
   if (modulePaths.unknown) return null;
-  if (!ts.isClassDeclaration(module.key) || !modulePaths.paths.has(module.key)) return '';
-  return modulePaths.paths.get(module.key) ?? null;
+  if (module.owner === undefined || !modulePaths.paths.has(module.owner)) return '';
+  return modulePaths.paths.get(module.owner) ?? null;
 }
 
 /**
