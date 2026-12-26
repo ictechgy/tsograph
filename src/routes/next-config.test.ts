@@ -88,6 +88,56 @@ test('내보낸 뒤 module.exports·exports의 속성에 쓴 키는 리터럴 �
   assert.equal(valueOf(nested.basePath), '/b');
 });
 
+test('내보낸 객체를 별칭·module[\'exports\']로 고치거나 다른 코드에 넘기면 리터럴 값으로 확정하지 않는다', () => {
+  const basePath = (text: string, fileName = 'next.config.js'): string | 'unknown' => valueOf(read(text, fileName).basePath);
+  const literal = "module.exports = { basePath: '/old', trailingSlash: true };\n";
+  // 재검토 M2: 실제 값은 `/new`다. 예전에는 `module.exports.<키>`·`exports.<키>` 꼴의 쓰기만 봐서 `/old`를 냈다.
+  const alias = read(`${literal}const cfg = module.exports;\ncfg.basePath = '/new';`, 'next.config.js');
+  assert.equal(valueOf(alias.basePath), 'unknown');
+  assert.equal(valueOf(alias.trailingSlash), true);
+  assert.equal(alias.hasUnknownKeys, false);
+  const element = read(`${literal}module['exports'].basePath = '/new';`, 'next.config.js');
+  assert.equal(valueOf(element.basePath), 'unknown');
+  assert.equal(valueOf(element.trailingSlash), true);
+  for (const write of [
+    'const cfg = module.exports;\nconst again = cfg;\nagain.basePath = \'/new\';',
+    "({ basePath: module.exports.basePath } = { basePath: '/new' });",
+    "[(module.exports as any).basePath] = ['/new'];",
+    "for (module.exports.basePath of ['/new']) {}",
+  ]) assert.equal(basePath(literal + write, 'next.config.ts'), 'unknown', write);
+  // 객체 자체를 값으로 넘기면 어떤 키가 바뀌는지 모른다.
+  for (const escape of [
+    'const cfg = module.exports;\ntweak(cfg);',
+    'tweak(module.exports);',
+    'tweak(module);',
+    "const m = module;\nm.exports.basePath = '/new';",
+    "const { exports: e } = module;\ne.basePath = '/new';",
+    "let cfg;\ncfg = module.exports;\ncfg.basePath = '/new';",
+    "Object.assign(module['exports'], { basePath: '/new' });",
+    "module[process.env.KEY].basePath = '/new';",
+    "if (process.env.CI) module.exports = { basePath: '/new' };",
+    "const all = { module };",
+  ]) {
+    const config = read(literal + escape, 'next.config.js');
+    assert.deepEqual([valueOf(config.basePath), valueOf(config.trailingSlash), config.hasUnknownKeys], ['unknown', 'unknown', true], escape);
+  }
+  // 읽기만 하는 쓰임과 이름만 같은 속성은 그대로다.
+  for (const harmless of [
+    'const cfg = module.exports;\nconsole.log(cfg.basePath, typeof module, typeof module.exports, module.id);',
+    "const webpack = (config) => { config.module.rules.push({}); config.exports = {}; return { module: config.module, exports: 1 }; };",
+    'console.log(module.exports.i18n?.locales);',
+  ]) assert.equal(basePath(literal + harmless), '/old', harmless);
+  assert.equal(basePath("module['exports'] = { basePath: '/element' };"), '/element');
+  // 배열인 pageExtensions는 읽어 간 값이나 메서드 호출로도 바뀐다.
+  const extensions = "module.exports = { basePath: '/old', pageExtensions: ['tsx'] };\n";
+  for (const change of ["module.exports.pageExtensions.push('mdx');", "const e = module.exports.pageExtensions;\ne.push('mdx');", "const e = module.exports[process.env.KEY];"]) {
+    const config = read(extensions + change, 'next.config.js');
+    assert.deepEqual([valueOf(config.basePath), valueOf(config.pageExtensions)], ['/old', 'unknown'], change);
+  }
+  // const 별칭을 거친 변경은 원래 이름도 따라가지 않는다.
+  assert.equal(basePath("const c = { basePath: '/old' };\nconst d = c;\nd.basePath = '/new';\nexport default c;", 'next.config.mjs'), 'unknown');
+});
+
 test('전개는 따라갈 수 있으면 펼치고, 없으면 모르는 키로 표시한다', () => {
   const merged = read("const shared = { basePath: '/s', trailingSlash: true };\nexport default { ...shared, trailingSlash: false };");
   assert.equal(valueOf(merged.basePath), '/s');

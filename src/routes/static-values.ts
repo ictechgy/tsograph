@@ -37,7 +37,28 @@ export function indexModuleBindings(sourceFile: ts.SourceFile): ModuleBindings {
       }
     }
   }
-  return { sourceFile, constants, mutated: collectMutatedNames(sourceFile) };
+  return { sourceFile, constants, mutated: withAliasedMutations(collectMutatedNames(sourceFile), constants) };
+}
+
+/**
+ * 별칭을 거친 변경을 원래 이름에도 적는다: `const d = c; d.basePath = '/new'`는 `c`가 가리키는 객체를 바꾼다. 예전에는 `d`만
+ * 변경된 이름이어서 `c`의 초기값을 그대로 읽었다.
+ *
+ * @param mutated 변경된 이름(갱신된다)
+ * @param constants 최상위 const 초기값
+ * @returns 별칭의 원래 이름까지 더한 집합
+ */
+function withAliasedMutations(mutated: Set<string>, constants: ReadonlyMap<string, ts.Expression>): Set<string> {
+  for (let grew = true; grew; ) {
+    grew = false;
+    for (const [name, initializer] of constants) {
+      const target = unwrapExpression(initializer);
+      if (!mutated.has(name) || !ts.isIdentifier(target) || mutated.has(target.text)) continue;
+      mutated.add(target.text);
+      grew = true;
+    }
+  }
+  return mutated;
 }
 
 /**

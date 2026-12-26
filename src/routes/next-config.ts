@@ -156,59 +156,203 @@ function overwriteExportedKeys(properties: ConfigProperties, sourceFile: ts.Sour
   return { values, hasUnknownKeys: properties.hasUnknownKeys || writes.unknownKey };
 }
 
+/** 내보낸 객체의 속성에 쓴 키와, 키를 정하지 못한 쓰기가 있는지다. */
+interface ExportedWrites {
+  readonly keys: Set<string>;
+  unknownKey: boolean;
+}
+
 /**
- * 파일에서 `module.exports`·`exports` 객체의 속성에 쓰는 자리를 모은다(대입·복합 대입·증감·`delete`·`Object.assign`·
- * `Object.defineProperty`).
+ * 파일에서 CommonJS가 내보내는 객체(`module.exports`·`module['exports']`·`exports`와 그 객체를 담은 최상위 const 별칭)를
+ * 쓰는 자리를 모은다. 이해하는 쓰임만 허용하고 나머지는 모두 "어떤 키든 바뀔 수 있음"으로 센다:
+ *
+ * - 속성 쓰기(대입·복합 대입·증감·`delete`·구조 분해 대입의 대상·`for…of` 대상), 속성을 거친 호출
+ *   (`module.exports.pageExtensions.push(…)`), `Object.assign(module.exports.i18n, …)`은 그 키를 쓴 것이다.
+ * - 객체 자체를 값으로 넘기는 쓰임(`tweak(module.exports)`, `let cfg = module.exports`, `Object.assign(module.exports, …)`,
+ *   `const m = module`)은 키를 정하지 못한 쓰기다.
+ * - 최상위 `module.exports = …` 문, 최상위 const 별칭 선언, `typeof`, 원시 값 속성의 읽기는 쓰기가 아니다.
+ *
+ * 예전에는 `module.exports.<키>`·`exports.<키>` 꼴의 쓰기만 봐서 `const cfg = module.exports; cfg.basePath = '/new'`와
+ * `module['exports'].basePath = '/new'`를 놓쳤다(재검토 M2).
  *
  * @param sourceFile 설정 파일
  * @returns 쓴 키와, 키를 정하지 못한 쓰기가 있는지
  */
-function exportedKeyWrites(sourceFile: ts.SourceFile): { keys: Set<string>; unknownKey: boolean } {
-  const keys = new Set<string>();
-  let unknownKey = false;
-  const record = (target: ts.Expression): void => {
-    const key = exportedKey(target);
-    if (key === 'unknown') unknownKey = true;
-    else if (key !== undefined) keys.add(key);
-  };
+function exportedKeyWrites(sourceFile: ts.SourceFile): ExportedWrites {
+  const writes: ExportedWrites = { keys: new Set<string>(), unknownKey: false };
+  const aliases = exportsAliases(sourceFile);
   const visit = (node: ts.Node): void => {
-    if (ts.isBinaryExpression(node) && node.operatorToken.kind >= ts.SyntaxKind.FirstAssignment && node.operatorToken.kind <= ts.SyntaxKind.LastAssignment) record(node.left);
-    else if (ts.isDeleteExpression(node)) record(node.expression);
-    else if ((ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node)) && (node.operator === ts.SyntaxKind.PlusPlusToken || node.operator === ts.SyntaxKind.MinusMinusToken)) record(node.operand);
-    else if (ts.isCallExpression(node) && isObjectMutator(node.expression) && node.arguments[0] !== undefined && isExportsObject(unwrapExpression(node.arguments[0]))) unknownKey = true;
+    if (ts.isIdentifier(node) && isValueReference(node)) {
+      if (node.text === 'module') recordModuleUse(node, aliases, writes);
+      else if (node.text === 'exports' || aliases.has(node.text)) recordExportsUse(node, aliases, writes);
+    }
     ts.forEachChild(node, visit);
   };
   visit(sourceFile);
-  return { keys, unknownKey };
+  return writes;
 }
 
 /**
- * 쓰기 대상이 내보낸 객체의 속성이면 그 키를 돌려준다(`module.exports.basePath`, `exports['basePath']`, 그 안쪽 속성 포함).
+ * 내보낸 객체를 담은 최상위 const 이름을 모은다(`const cfg = module.exports`, 그 별칭의 별칭).
  *
- * @param target 쓰기 대상 식
- * @returns 키, 정하지 못한 키면 `'unknown'`, 내보낸 객체의 속성이 아니면 undefined
+ * @param sourceFile 설정 파일
+ * @returns 별칭 이름
  */
-function exportedKey(target: ts.Expression): string | 'unknown' | undefined {
-  let current = unwrapExpression(target);
-  let key: string | 'unknown' | undefined;
-  while (ts.isPropertyAccessExpression(current) || ts.isElementAccessExpression(current)) {
-    if (isExportsObject(current)) return key;
-    const argument = ts.isElementAccessExpression(current) ? unwrapExpression(current.argumentExpression) : undefined;
-    key = ts.isPropertyAccessExpression(current) ? current.name.text : argument !== undefined && ts.isStringLiteralLike(argument) ? argument.text : 'unknown';
-    current = unwrapExpression(current.expression);
+function exportsAliases(sourceFile: ts.SourceFile): Set<string> {
+  const aliases = new Set<string>();
+  for (let grew = true; grew; ) {
+    grew = false;
+    for (const statement of sourceFile.statements) {
+      if (!ts.isVariableStatement(statement) || (statement.declarationList.flags & ts.NodeFlags.Const) === 0) continue;
+      for (const declaration of statement.declarationList.declarations) {
+        if (!ts.isIdentifier(declaration.name) || declaration.initializer === undefined || aliases.has(declaration.name.text)) continue;
+        if (!isExportsObject(unwrapExpression(declaration.initializer), aliases)) continue;
+        aliases.add(declaration.name.text);
+        grew = true;
+      }
+    }
   }
-  return isExportsObject(current) ? key : undefined;
+  return aliases;
 }
 
 /**
- * 식이 CommonJS가 내보내는 객체(`module.exports` 또는 `exports`)인지 본다.
+ * `module` 참조 하나를 본다. `module.exports`·`module['exports']`는 내보낸 객체의 쓰임으로 넘기고, 다른 이름의 속성 읽기와
+ * `typeof module`은 지나친다. `module` 자체를 값으로 쓰거나 계산된 키로 읽으면 내보낸 객체가 어디로 가는지 모른다.
+ *
+ * @param node `module` 식별자
+ * @param aliases 내보낸 객체의 별칭
+ * @param writes 쓰기 기록(갱신된다)
+ */
+function recordModuleUse(node: ts.Identifier, aliases: ReadonlySet<string>, writes: ExportedWrites): void {
+  const access = outermost(node).parent;
+  if (ts.isTypeOfExpression(access)) return;
+  const member = (ts.isPropertyAccessExpression(access) || ts.isElementAccessExpression(access)) && unwrapExpression(access.expression) === node
+    ? memberName(access)
+    : 'unknown';
+  if (member === 'exports') recordExportsUse(access as ts.Expression, aliases, writes);
+  else if (member === 'unknown') writes.unknownKey = true;
+}
+
+/**
+ * 내보낸 객체를 가리키는 식 하나의 쓰임을 분류해 적는다.
+ *
+ * @param node 내보낸 객체 식(`module.exports`, `exports`, 별칭)
+ * @param aliases 내보낸 객체의 별칭
+ * @param writes 쓰기 기록(갱신된다)
+ */
+function recordExportsUse(node: ts.Expression, aliases: ReadonlySet<string>, writes: ExportedWrites): void {
+  let top = outermost(node);
+  let key: string | undefined;
+  while ((ts.isPropertyAccessExpression(top.parent) || ts.isElementAccessExpression(top.parent)) && top.parent.expression === top) {
+    key ??= memberName(top.parent);
+    top = outermost(top.parent);
+  }
+  if (key === undefined) {
+    if (!isHarmlessObjectUse(node, top, aliases)) writes.unknownKey = true;
+    return;
+  }
+  const parent = top.parent;
+  const written = isWriteTarget(top)
+    || (ts.isCallExpression(parent) && (parent.expression === top || (isObjectMutator(parent.expression) && parent.arguments[0] === top)));
+  // 배열인 `pageExtensions`는 읽어 간 값으로도 바뀐다(`const e = module.exports.pageExtensions; e.push('mdx')`).
+  if (!written && key !== 'unknown' && key !== 'pageExtensions') return;
+  if (key === 'unknown' && written) writes.unknownKey = true;
+  else writes.keys.add(key === 'unknown' ? 'pageExtensions' : key);
+}
+
+/**
+ * 내보낸 객체 자체(속성을 거치지 않은 쓰임)가 객체를 바꾸거나 다른 곳으로 넘기지 않는 자리인지 본다: 최상위
+ * `module.exports = …` 문의 왼쪽, 별칭 const의 초기값, `typeof`다.
+ *
+ * @param node 내보낸 객체 식
+ * @param top 괄호·단언을 벗겨 올라간 바깥 식
+ * @param aliases 내보낸 객체의 별칭
+ * @returns 그런 자리면 true
+ */
+function isHarmlessObjectUse(node: ts.Expression, top: ts.Expression, aliases: ReadonlySet<string>): boolean {
+  const parent = top.parent;
+  if (ts.isTypeOfExpression(parent)) return true;
+  if (ts.isVariableDeclaration(parent)) return parent.initializer === top && ts.isIdentifier(parent.name) && aliases.has(parent.name.text);
+  return !ts.isIdentifier(node) && ts.isBinaryExpression(parent) && parent.left === top && parent.operatorToken.kind === ts.SyntaxKind.EqualsToken
+    && ts.isExpressionStatement(parent.parent) && ts.isSourceFile(parent.parent.parent);
+}
+
+/**
+ * 식을 감싼 괄호·타입 단언·non-null을 벗겨 올라간 가장 바깥 식을 돌려준다.
+ *
+ * @param node 식
+ * @returns 바깥 식
+ */
+function outermost(node: ts.Expression): ts.Expression {
+  let current = node;
+  while (
+    (ts.isParenthesizedExpression(current.parent) || ts.isAsExpression(current.parent) || ts.isSatisfiesExpression(current.parent)
+      || ts.isNonNullExpression(current.parent) || ts.isTypeAssertionExpression(current.parent))
+    && current.parent.expression === current
+  ) current = current.parent;
+  return current;
+}
+
+/**
+ * 속성 접근의 이름을 돌려준다. 계산된 키는 `'unknown'`이다.
+ *
+ * @param access 속성·원소 접근
+ * @returns 이름 또는 `'unknown'`
+ */
+function memberName(access: ts.PropertyAccessExpression | ts.ElementAccessExpression): string {
+  if (ts.isPropertyAccessExpression(access)) return access.name.text;
+  const argument = unwrapExpression(access.argumentExpression);
+  return ts.isStringLiteralLike(argument) ? argument.text : 'unknown';
+}
+
+/**
+ * 식이 쓰기의 대상인지 본다: 대입·복합 대입의 왼쪽, 증감·`delete`의 피연산자, `for (x of …)`의 대상, 구조 분해 대입 패턴 안의
+ * 대상(`({ basePath: x } = …)`, `[x] = …`, 기본값, 나머지)이다.
+ *
+ * @param expression 바깥까지 벗긴 식
+ * @returns 쓰기 대상이면 true
+ */
+function isWriteTarget(expression: ts.Expression): boolean {
+  for (let current: ts.Node = expression; ; ) {
+    const parent = current.parent;
+    if (ts.isBinaryExpression(parent)) {
+      return parent.left === current && parent.operatorToken.kind >= ts.SyntaxKind.FirstAssignment && parent.operatorToken.kind <= ts.SyntaxKind.LastAssignment;
+    }
+    if (ts.isDeleteExpression(parent)) return true;
+    if (ts.isPrefixUnaryExpression(parent) || ts.isPostfixUnaryExpression(parent)) return parent.operator === ts.SyntaxKind.PlusPlusToken || parent.operator === ts.SyntaxKind.MinusMinusToken;
+    if (ts.isForOfStatement(parent) || ts.isForInStatement(parent)) return parent.initializer === current;
+    if (ts.isParenthesizedExpression(parent) || ts.isArrayLiteralExpression(parent) || ts.isSpreadElement(parent)) current = parent;
+    else if ((ts.isPropertyAssignment(parent) && parent.initializer === current) || ts.isSpreadAssignment(parent)) current = parent.parent;
+    else return false;
+  }
+}
+
+/**
+ * 식별자가 값을 가리키는 참조인지 본다. 속성 이름(`config.module`, `{ exports: … }`)·선언 이름·타입 자리는 참조가 아니다.
+ *
+ * @param node 식별자
+ * @returns 값 참조면 true
+ */
+function isValueReference(node: ts.Identifier): boolean {
+  const parent = node.parent;
+  if (ts.isShorthandPropertyAssignment(parent)) return true;
+  if (ts.isQualifiedName(parent) || ts.isTypeReferenceNode(parent) || ts.isTypeQueryNode(parent) || ts.isLabeledStatement(parent) || ts.isBreakOrContinueStatement(parent)) return false;
+  const named = parent as ts.Node & { readonly name?: ts.Node; readonly propertyName?: ts.Node };
+  return named.name !== node && named.propertyName !== node;
+}
+
+/**
+ * 식이 CommonJS가 내보내는 객체(`module.exports`·`module['exports']`·`exports` 또는 그 별칭)인지 본다.
  *
  * @param expression 벗긴 식
+ * @param aliases 내보낸 객체를 담은 최상위 const 이름
  * @returns 맞으면 true
  */
-function isExportsObject(expression: ts.Expression): boolean {
-  if (ts.isIdentifier(expression)) return expression.text === 'exports';
-  return ts.isPropertyAccessExpression(expression) && ts.isIdentifier(expression.expression) && expression.expression.text === 'module' && expression.name.text === 'exports';
+function isExportsObject(expression: ts.Expression, aliases: ReadonlySet<string> = new Set()): boolean {
+  if (ts.isIdentifier(expression)) return expression.text === 'exports' || aliases.has(expression.text);
+  if (!ts.isPropertyAccessExpression(expression) && !ts.isElementAccessExpression(expression)) return false;
+  const object = unwrapExpression(expression.expression);
+  return ts.isIdentifier(object) && object.text === 'module' && memberName(expression) === 'exports';
 }
 
 /**
@@ -286,9 +430,8 @@ function isDefaultExport(declaration: ts.FunctionDeclaration): boolean {
  */
 function isModuleExportsAssignment(expression: ts.Expression): boolean {
   if (!ts.isBinaryExpression(expression) || expression.operatorToken.kind !== ts.SyntaxKind.EqualsToken) return false;
-  const left = expression.left;
-  return ts.isPropertyAccessExpression(left) && ts.isIdentifier(left.expression)
-    && left.expression.text === 'module' && left.name.text === 'exports';
+  const left = unwrapExpression(expression.left);
+  return !ts.isIdentifier(left) && isExportsObject(left);
 }
 
 /** 따라가며 센 감싼 호출 수다. */

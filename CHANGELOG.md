@@ -91,6 +91,13 @@
   delegate 이름이 여러 스키마에 걸리면 파일이 속한 패키지(스키마를 찾은 디렉터리 중 가장 깊은 곳)의 스키마로 정한다. 다른
   패키지 밖의 소스가 그 패키지 안을 가져오거나(상대·`paths` import, package.json 이름, generator output) 다른 스키마의
   generator output을 읽지 못하면 좁히지 않고 dynamic으로 둔다. MongoDB 패키지 안의 같은 호출은 사실로 내지 않는다.
+- routes(Next): 내보낸 설정 객체를 별칭이나 `module['exports']`로 고친 쓰기를 놓쳐 옛 `basePath`로 경로를 확정하던 문제를
+  고쳤다(재검토 M2). `module.exports = { basePath: '/old' }; const cfg = module.exports; cfg.basePath = '/new'`와
+  `module['exports'].basePath = '/new'`가 `/old`를 냈다. 이제 내보낸 객체(`module.exports`·`module['exports']`·`exports`와
+  그 객체를 담은 최상위 const 별칭)의 쓰임을 허용 목록으로 본다: 속성 쓰기(구조 분해 대입의 대상 포함)와 속성을 거친 호출은 그
+  키를 모르는 값으로 하고, 객체 자체를 값으로 넘기는 쓰임(`tweak(module.exports)`, `let cfg = module.exports`,
+  `const m = module`, 최상위가 아닌 `module.exports = …`)은 경로 설정을 모두 모르게 한다. `module['exports'] = {…}`도 내보내기로
+  읽고, `const d = c; d.basePath = …`처럼 const 별칭을 거친 변경은 원래 이름(`c`)도 따라가지 않는다.
 - routes(Fastify): 최상위 `await` 뒤에 쓴 skip-override를 그보다 앞선 등록에 소급해 접두사 없는 경로로 확정하던 문제를 고쳤다
   (재검토 H4). `app.register(routes, { prefix: '/v1' }); await app.ready(); fp(routes);`는 `ready()`에서 플러그인이 캡슐화된 채
   실행돼 `/v1/x`인데 `/x`를 냈다(`routes[Symbol.for('skip-override')] = true`도 같다). 이제 `await` 뒤의 쓰기는 같은 파일의 모듈
