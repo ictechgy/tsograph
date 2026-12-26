@@ -76,6 +76,13 @@ export interface PrismaCatalog {
   readonly delegates: ReadonlyMap<string, CatalogModel | undefined>;
   /** datasource provider 값들이다. */
   readonly providers: readonly string[];
+  /**
+   * 비관계형(MongoDB) 스키마의 delegate 이름이다. 관계형 스키마와 함께 있는 프로젝트에서 이 이름의 접근은 SQL 관계가
+   * 아니라 사실로 내지 않는다(관계형 모델과 이름이 겹치면 `delegates`에 undefined로 남는다).
+   */
+  readonly nonRelationalDelegates: ReadonlySet<string>;
+  /** 이 표를 만든 스키마(루트) 수다: 관계형과 비관계형. */
+  readonly schemas: { readonly relational: number; readonly nonRelational: number };
   readonly counts: CatalogCounts;
 }
 
@@ -121,7 +128,58 @@ export function buildPrismaCatalog(files: readonly LoadedSchemaFile[], rules: re
     models.push(buildModel(block, file, names, rules, counts));
   }
   const joinTables = buildJoinTables(blocks, names, rules, counts);
-  return { models, joinTables, delegates: buildDelegates(models), providers: datasourceProviders(blocks), counts };
+  const providers = datasourceProviders(blocks);
+  const nonRelational = providers.includes('mongodb') ? 1 : 0;
+  return {
+    models, joinTables, delegates: buildDelegates(models), providers, nonRelationalDelegates: new Set(),
+    schemas: { relational: 1 - nonRelational, nonRelational }, counts,
+  };
+}
+
+/**
+ * 서로 독립인 스키마(루트)마다 만든 이름 표를 하나로 합친다. provider는 스키마마다 판정한다: MongoDB 스키마 하나가 다른
+ * 패키지의 SQL 스키마 사실을 지우지 않게, 관계형 스키마의 모델만 합치고 비관계형 스키마의 delegate 이름은 따로 둔다.
+ * 표가 하나면 그대로 돌려준다.
+ *
+ * @param catalogs 스키마마다의 이름 표
+ * @returns 합친 이름 표, 표가 없으면 undefined
+ */
+export function mergePrismaCatalogs(catalogs: readonly PrismaCatalog[]): PrismaCatalog | undefined {
+  if (catalogs.length <= 1) return catalogs[0];
+  const relational = catalogs.filter((catalog) => catalog.schemas.nonRelational === 0);
+  const models = relational.flatMap((catalog) => catalog.models);
+  const delegates = buildDelegates(models);
+  const nonRelationalDelegates = new Set<string>();
+  for (const catalog of catalogs) {
+    if (catalog.schemas.nonRelational === 0) continue;
+    for (const name of catalog.delegates.keys()) {
+      if (delegates.has(name)) delegates.set(name, undefined);
+      else nonRelationalDelegates.add(name);
+    }
+  }
+  return {
+    models,
+    joinTables: relational.flatMap((catalog) => catalog.joinTables),
+    delegates,
+    providers: [...new Set(catalogs.flatMap((catalog) => catalog.providers))].sort(compareStrings),
+    nonRelationalDelegates,
+    schemas: { relational: relational.length, nonRelational: catalogs.length - relational.length },
+    counts: sumCounts(catalogs.map((catalog) => catalog.counts)),
+  };
+}
+
+/**
+ * 계수를 더한다.
+ *
+ * @param all 스키마마다의 계수
+ * @returns 합
+ */
+function sumCounts(all: readonly CatalogCounts[]): CatalogCounts {
+  const sum: CatalogCounts = { ignoredModels: 0, ignoredFields: 0, unresolvedFieldTypes: 0, dynamicTables: 0, dynamicJoinTables: 0, unparsedLines: 0 };
+  for (const counts of all) {
+    for (const key of Object.keys(sum) as (keyof CatalogCounts)[]) sum[key] += counts[key];
+  }
+  return sum;
 }
 
 /** 이름 종류별 집합이다. */

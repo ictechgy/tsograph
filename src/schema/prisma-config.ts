@@ -5,6 +5,10 @@
  * export 객체(`defineConfig({...})`, 객체 리터럴, 같은 파일의 const, `satisfies`·`as` 래퍼)의
  * `schema`와 `typedSql.path`가 문자열 리터럴일 때만 값으로 인정한다. 그 밖의 식(`path.join(...)`,
  * 환경 변수)은 "읽지 못함"으로 알려 호출자가 추측 대신 limitation을 내게 한다.
+ *
+ * 인자를 그대로 돌려주는 호출은 `prisma/config`(또는 그것이 다시 내보내는 `@prisma/config`)에서 가져온
+ * `defineConfig`뿐이다. 프로젝트 함수(`adjust({...})`)는 다른 객체를 돌려줄 수 있어 풀지 않는다. 설정 객체를 담은
+ * const의 속성을 뒤에서 바꾸거나(`c.schema = …`) 다른 곳에 넘기면 리터럴의 값을 믿지 않는다.
  */
 
 import ts from 'typescript';
@@ -45,7 +49,7 @@ export function readPrismaConfig(fileName: string, text: string): PrismaConfigPa
   // 파서가 스택을 넘기거나 구문이 소스와 같은 깊이 상한을 넘는 설정은 값을 읽지 않는다(읽지 못한 설정과 같은 계수).
   const sourceFile = parseWithinSyntaxDepth(() => ts.createSourceFile(fileName, text, ts.ScriptTarget.Latest, true, kind));
   if (sourceFile === TOO_DEEP) return { schema: UNRESOLVED, typedSqlPath: UNRESOLVED };
-  const config = defaultExportObject(sourceFile);
+  const config = hasExportMemberWrites(sourceFile) ? undefined : defaultExportObject(sourceFile);
   if (config === undefined) return { schema: UNRESOLVED, typedSqlPath: UNRESOLVED };
   const typedSql = propertyValue(config, 'typedSql');
   return {
@@ -54,24 +58,32 @@ export function readPrismaConfig(fileName: string, text: string): PrismaConfigPa
   };
 }
 
+/** `defineConfig`를 내보내는 Prisma 설정 모듈이다(`prisma/config`는 `@prisma/config`를 다시 내보낸다). */
+const CONFIG_MODULES: ReadonlySet<string> = new Set(['prisma/config', '@prisma/config']);
+
+/** 첫 인자 객체를 바꾸는 내장 호출이다(`Object.assign(c, …)`). */
+const OBJECT_MUTATORS: ReadonlySet<string> = new Set(['assign', 'defineProperty', 'defineProperties', 'setPrototypeOf', 'set', 'deleteProperty']);
+
 /**
- * default export(ESM `export default`, CJS `module.exports =`)의 설정 객체 리터럴을 찾는다.
+ * default export(ESM `export default`, CJS `module.exports =`)의 설정 객체 리터럴을 찾는다. default export가 둘 이상이면
+ * (뒤의 `module.exports =`가 앞을 덮는다) 어느 것도 확정하지 않는다.
  *
  * @param sourceFile 소스 파일
  * @returns 객체 리터럴 또는 undefined
  */
 function defaultExportObject(sourceFile: ts.SourceFile): ts.ObjectLiteralExpression | undefined {
+  const exported: ts.Expression[] = [];
   for (const statement of sourceFile.statements) {
-    if (ts.isExportAssignment(statement)) return configObject(statement.expression, sourceFile);
-    if (ts.isExpressionStatement(statement) && isModuleExportsAssignment(statement.expression)) {
-      return configObject((statement.expression as ts.BinaryExpression).right, sourceFile);
+    if (ts.isExportAssignment(statement)) exported.push(statement.expression);
+    else if (ts.isExpressionStatement(statement) && isModuleExportsAssignment(statement.expression)) {
+      exported.push((statement.expression as ts.BinaryExpression).right);
     }
   }
-  return undefined;
+  return exported.length === 1 ? configObject(exported[0]!, sourceFile) : undefined;
 }
 
 /**
- * 식을 설정 객체 리터럴로 푼다(래퍼·`defineConfig` 호출·같은 파일 const).
+ * 식을 설정 객체 리터럴로 푼다(래퍼·`prisma/config`의 `defineConfig` 호출·같은 파일의 바뀌지 않는 const).
  *
  * @param expression 식
  * @param sourceFile 소스 파일
@@ -82,14 +94,211 @@ function configObject(expression: ts.Expression, sourceFile: ts.SourceFile, dept
   if (depth > 8) return undefined;
   const inner = unwrap(expression);
   if (ts.isObjectLiteralExpression(inner)) return inner;
-  if (ts.isCallExpression(inner) && inner.arguments.length === 1) {
+  if (ts.isCallExpression(inner) && inner.arguments.length === 1 && isDefineConfig(inner.expression, sourceFile)) {
     return configObject(inner.arguments[0]!, sourceFile, depth + 1);
   }
   if (ts.isIdentifier(inner)) {
     const initializer = constInitializer(sourceFile, inner.text);
-    return initializer === undefined ? undefined : configObject(initializer, sourceFile, depth + 1);
+    if (initializer === undefined || !isUntouchedBinding(sourceFile, inner)) return undefined;
+    return configObject(initializer, sourceFile, depth + 1);
   }
   return undefined;
+}
+
+/**
+ * 호출 대상이 Prisma 설정 모듈에서 가져온 `defineConfig`인지 본다: `import { defineConfig } from 'prisma/config'`(별칭
+ * 포함), 이름공간·기본 import나 `require('prisma/config')`의 `.defineConfig`, `require` 구조 분해. 같은 이름의 최상위
+ * 선언이 하나 더 있으면(가린 바인딩) 인정하지 않는다.
+ *
+ * @param callee 호출 대상 식
+ * @param sourceFile 소스 파일
+ * @returns 맞으면 true
+ */
+function isDefineConfig(callee: ts.Expression, sourceFile: ts.SourceFile): boolean {
+  const target = unwrap(callee);
+  if (ts.isIdentifier(target)) return topLevelBindings(sourceFile, target.text).join() === 'defineConfig';
+  if (!ts.isPropertyAccessExpression(target) || target.name.text !== 'defineConfig') return false;
+  const owner = unwrap(target.expression);
+  if (ts.isIdentifier(owner)) return topLevelBindings(sourceFile, owner.text).join() === '*';
+  return ts.isCallExpression(owner) && requiredConfigModule(owner);
+}
+
+/**
+ * 최상위에서 이름을 묶는 선언들이 Prisma 설정 모듈의 무엇을 가리키는지 모은다: export 이름, 모듈 전체면 `*`, 설정 모듈이
+ * 아닌 선언이면 `?`다. 호출자는 결과가 정확히 하나의 기대한 값일 때만 인정한다.
+ *
+ * @param sourceFile 소스 파일
+ * @param name 지역 이름
+ * @returns 선언마다 가리키는 것
+ */
+function topLevelBindings(sourceFile: ts.SourceFile, name: string): string[] {
+  const found: string[] = [];
+  for (const statement of sourceFile.statements) {
+    if (ts.isImportDeclaration(statement)) found.push(...importedNames(statement, name));
+    else if (ts.isVariableStatement(statement)) {
+      for (const declaration of statement.declarationList.declarations) found.push(...requiredNames(declaration, name));
+    } else if ((ts.isFunctionDeclaration(statement) || ts.isClassDeclaration(statement)) && statement.name?.text === name) found.push('?');
+  }
+  return found;
+}
+
+/**
+ * import 선언이 이름을 묶으면 그것이 가리키는 것을 돌려준다.
+ *
+ * @param statement import 선언
+ * @param name 지역 이름
+ * @returns 가리키는 것(묶지 않으면 빈 목록)
+ */
+function importedNames(statement: ts.ImportDeclaration, name: string): string[] {
+  const clause = statement.importClause;
+  const isConfigModule = ts.isStringLiteralLike(statement.moduleSpecifier) && CONFIG_MODULES.has(statement.moduleSpecifier.text);
+  const found: string[] = [];
+  if (clause?.name?.text === name) found.push(isConfigModule ? '*' : '?');
+  const bindings = clause?.namedBindings;
+  if (bindings !== undefined && ts.isNamespaceImport(bindings) && bindings.name.text === name) found.push(isConfigModule ? '*' : '?');
+  if (bindings !== undefined && ts.isNamedImports(bindings)) {
+    for (const element of bindings.elements) {
+      if (element.name.text === name) found.push(isConfigModule ? (element.propertyName ?? element.name).text : '?');
+    }
+  }
+  return found;
+}
+
+/**
+ * 변수 선언이 이름을 묶으면 그것이 가리키는 것을 돌려준다(`const x = require('prisma/config')`, `const { defineConfig } = …`).
+ *
+ * @param declaration 변수 선언
+ * @param name 지역 이름
+ * @returns 가리키는 것(묶지 않으면 빈 목록)
+ */
+function requiredNames(declaration: ts.VariableDeclaration, name: string): string[] {
+  const initializer = declaration.initializer === undefined ? undefined : unwrap(declaration.initializer);
+  const isConst = (declaration.parent.flags & ts.NodeFlags.Const) !== 0;
+  const isConfigModule = isConst && initializer !== undefined && ts.isCallExpression(initializer) && requiredConfigModule(initializer);
+  if (ts.isIdentifier(declaration.name)) return declaration.name.text === name ? [isConfigModule ? '*' : '?'] : [];
+  if (!ts.isObjectBindingPattern(declaration.name)) return declaration.name.getText().includes(name) ? ['?'] : [];
+  const found: string[] = [];
+  for (const element of declaration.name.elements) {
+    if (!ts.isIdentifier(element.name)) found.push('?');
+    else if (element.name.text === name) {
+      const key = element.propertyName ?? element.name;
+      found.push(isConfigModule && element.dotDotDotToken === undefined && ts.isIdentifier(key) ? key.text : '?');
+    }
+  }
+  return found;
+}
+
+/**
+ * 호출이 `require('prisma/config')`(또는 `@prisma/config`)인지 본다.
+ *
+ * @param call 호출 식
+ * @returns 맞으면 true
+ */
+function requiredConfigModule(call: ts.CallExpression): boolean {
+  const [argument] = call.arguments;
+  return ts.isIdentifier(call.expression) && call.expression.text === 'require' && call.arguments.length === 1
+    && argument !== undefined && ts.isStringLiteralLike(argument) && CONFIG_MODULES.has(argument.text);
+}
+
+/**
+ * 설정 객체를 담은 const가 이 참조 말고는 읽히기만 하는지 본다. 속성 쓰기(`c.schema = …`, `delete c.x`,
+ * `Object.assign(c, …)`), 메서드 호출, 값으로 다른 곳에 넘기기(인자·별칭·전개)가 하나라도 있으면 리터럴의 값이 export
+ * 시점의 값이라고 증명하지 못한다. 이름만 보므로 안쪽 스코프의 같은 이름도 보수적으로 센다.
+ *
+ * @param sourceFile 소스 파일
+ * @param reference 설정으로 이어지는 참조(이 식별자는 세지 않는다)
+ * @returns 읽히기만 하면 true
+ */
+function isUntouchedBinding(sourceFile: ts.SourceFile, reference: ts.Identifier): boolean {
+  let untouched = true;
+  const visit = (node: ts.Node): void => {
+    if (!untouched) return;
+    if (ts.isIdentifier(node) && node.text === reference.text && node !== reference && isValueUse(node) && !isPlainRead(node)) untouched = false;
+    ts.forEachChild(node, visit);
+  };
+  visit(sourceFile);
+  return untouched;
+}
+
+/**
+ * 식별자가 값을 가리키는 자리인지 본다(선언 이름, 속성 이름·키는 아니다).
+ *
+ * @param node 식별자
+ * @returns 값 참조면 true
+ */
+function isValueUse(node: ts.Identifier): boolean {
+  const parent = node.parent;
+  if (ts.isVariableDeclaration(parent) && parent.name === node) return false;
+  if (ts.isPropertyAccessExpression(parent) && parent.name === node) return false;
+  if (ts.isPropertyAssignment(parent) && parent.name === node) return false;
+  return !ts.isTypeNode(parent);
+}
+
+/**
+ * 값 참조가 속성을 읽기만 하는 자리(`c.schema`, `c.typedSql.path`)인지 본다.
+ *
+ * @param node 식별자
+ * @returns 읽기만 하면 true
+ */
+function isPlainRead(node: ts.Identifier): boolean {
+  let top: ts.Expression = node;
+  while ((ts.isPropertyAccessExpression(top.parent) || ts.isElementAccessExpression(top.parent)) && top.parent.expression === top) top = top.parent;
+  if (top === node) return false;
+  const parent = top.parent;
+  if (ts.isBinaryExpression(parent) && parent.left === top && parent.operatorToken.kind >= ts.SyntaxKind.FirstAssignment && parent.operatorToken.kind <= ts.SyntaxKind.LastAssignment) return false;
+  if (ts.isDeleteExpression(parent) || ts.isPrefixUnaryExpression(parent) || ts.isPostfixUnaryExpression(parent)) return false;
+  return !(ts.isCallExpression(parent) && parent.expression === top);
+}
+
+/**
+ * 파일이 export 객체의 멤버를 따로 쓰는지 본다(`module.exports.schema = …`, `exports.schema = …`,
+ * `Object.assign(module.exports, …)`). 그러면 `module.exports = {…}`의 리터럴이 최종 설정이 아니다.
+ *
+ * @param sourceFile 소스 파일
+ * @returns 쓰면 true
+ */
+function hasExportMemberWrites(sourceFile: ts.SourceFile): boolean {
+  let found = false;
+  const visit = (node: ts.Node): void => {
+    if (found) return;
+    if (ts.isBinaryExpression(node) && node.operatorToken.kind >= ts.SyntaxKind.FirstAssignment && node.operatorToken.kind <= ts.SyntaxKind.LastAssignment) {
+      found = isExportMember(node.left);
+    } else if (ts.isDeleteExpression(node)) found = isExportMember(node.expression);
+    else if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) && OBJECT_MUTATORS.has(node.expression.name.text)) {
+      const [first] = node.arguments;
+      found = first !== undefined && isExportsObject(unwrap(first));
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sourceFile);
+  return found;
+}
+
+/**
+ * 식이 export 객체의 멤버(`module.exports.x`, `exports.x`, 그 안쪽)인지 본다.
+ *
+ * @param expression 식
+ * @returns 멤버면 true
+ */
+function isExportMember(expression: ts.Expression): boolean {
+  let current = unwrap(expression);
+  while (ts.isPropertyAccessExpression(current) || ts.isElementAccessExpression(current)) {
+    current = unwrap(current.expression);
+    if (isExportsObject(current)) return true;
+  }
+  return false;
+}
+
+/**
+ * 식이 CommonJS export 객체(`module.exports`·`exports`)인지 본다.
+ *
+ * @param expression 식
+ * @returns 맞으면 true
+ */
+function isExportsObject(expression: ts.Expression): boolean {
+  if (ts.isIdentifier(expression)) return expression.text === 'exports';
+  return ts.isPropertyAccessExpression(expression) && ts.isIdentifier(expression.expression) && expression.expression.text === 'module'
+    && expression.name.text === 'exports';
 }
 
 /**

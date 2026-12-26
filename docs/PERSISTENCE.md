@@ -16,8 +16,17 @@ Prisma 규칙은 [README](../README.ko.md#tsograph-schema)에 있다. 출력은 
   초기값, 함수 반환(표기·식 본문·모든 return이 같은 값), 매개변수·필드 타입 표기와 그 타입의 멤버(타입 리터럴,
   프로젝트 인터페이스와 상속, 교차·합 타입, 구조 분해 매개변수), 데코레이터, 알려진 호출의 콜백 매개변수
   (`db.transaction(async (tx) => …)`), 파일 사이 import·재수출·CommonJS `require`·`module.exports`다.
-- **이름 해석 단계는 관련 패키지가 있을 때만 돈다.** 소스가 아래 패키지 중 하나를 import·require하거나
-  `D1Database`를 언급하지 않으면 건너뛴다(Prisma만 쓰는 프로젝트의 비용·결과는 그대로다). 이 단계가 돌면 Program이
+- **값이 하나로 정해질 때만 이름을 확정한다.** 여러 갈래(조건식, 여러 `return`, 다시 대입한 `let`·`var`의 초기값과 모든
+  대입)는 **같은 값**일 때만 그 값이다: 문자열은 글자가, 객체·함수는 같은 리터럴이, 테이블·엔터티·모델은 같은 선언이어야
+  한다(`a ? 'x_archive' : 'x_live'`, `let t = 'one'; t = 'two'`는 dynamic). `sql += ' JOIN …'` 같은 복합 대입이 있으면
+  그 변수는 모르는 값이다(SQL 리터럴 자체의 관계는 그대로 내고 호출 인자는 dynamic 사실로 낸다). 객체 리터럴을 담은
+  변수의 속성을 선언 뒤에 바꾸면(`T.u = 'b'`, `Object.assign(T, …)`, 별칭·프로젝트 함수의 매개변수를 통한 쓰기) 그
+  속성은 리터럴의 값으로 읽지 않는다. `left ?? right`·`left || right`는 왼쪽이 `null`·`undefined` 리터럴이면 오른쪽,
+  왼쪽을 알면 왼쪽이다. 왼쪽을 모를 때 오른쪽이 이름을 정하는 값(문자열·객체·테이블 등)이면 확정하지 않고
+  (`process.env.TABLE ?? 'defaults'`는 dynamic), 클라이언트·저장소 같은 수신자면 오른쪽으로 읽는다
+  (`globalThis.pool ?? new Pool()`).
+- **이름 해석 단계는 관련 패키지가 있을 때만 돈다.** 소스가 아래 패키지 중 하나를 import·require(`import x =
+  require('pkg')`·re-export 포함)하거나 `D1Database`를 언급하지 않으면 건너뛴다(Prisma만 쓰는 프로젝트의 비용·결과는 그대로다). 이 단계가 돌면 Program이
   모든 소스의 구문 트리를 담으므로 단계가 끝날 때까지 트리를 모두 붙잡는다. 다른 단계는 파일 하나의 스캔을 마치면 그
   트리를 놓는다([README 메모리 항목](../README.ko.md#tsograph-schema)).
 - **깊게 중첩된 파일은 그 파일만 뺀다.** 구문 중첩이 400단을 넘거나 파싱이 호출 스택을 넘긴 소스(생성·압축 코드의 긴
@@ -60,8 +69,10 @@ tsograph는 기본 스키마(`public`)를 추측하지 않는다.
 - **테이블**: `pgTable`·`mysqlTable`·`sqliteTable`·`singlestoreTable`·`gelTable`의 첫 인자 그대로
   (`pg-core/table.js` `pgTableWithSchema(name, …)` — 변환 없음). `pgView`·`pgMaterializedView`·`mysqlView`·`sqliteView`도
   관계다. `pgSchema('s').table('t')`(`mysqlSchema` 등)는 `s.t`다. `pgTableCreator(fn)`은 `fn(name)`이다
-  (`pg-core/table.js` `pgTableCreator`) — `fn`이 매개변수와 문자열 리터럴만으로 된 템플릿·`+` 연결·반환이면 계산하고,
-  그 밖(`name.toUpperCase()` 등)은 dynamic이다. 이름·스키마가 리터럴이 아니면 dynamic이다.
+  (`pg-core/table.js` `pgTableCreator`) — `fn`이 매개변수와 문자열 리터럴만으로 된 템플릿·`+` 연결을 식 본문이나
+  `return` 문 하나뿐인 블록으로 돌려주면 계산하고, 그 밖(`name.toUpperCase()`, 앞에 `if (…) return …`이 있는 본문 등)은
+  dynamic이다. 이름·스키마가 리터럴이 아니면 dynamic이다. `drizzle(client, { schema })`의 `schema`는 뒤의 속성·전개가
+  앞을 덮는 순서로 읽고, 풀지 못한 전개가 가릴 수 있으면 확정하지 않는다.
 - **컬럼**: 빌더 첫 인자가 비지 않은 문자열이면 그 이름(`utils.js` `getColumnNameAndConfig`), 아니면(`text()`,
   `text({ mode })`, `text('')`) 객체 키(`column-builder.js` `setName`, `keyAsName: true`). 컬럼 객체는 객체 리터럴,
   `(t) => ({…})`, 같은 프로젝트의 객체 const와 스프레드를 따라간다.
@@ -96,18 +107,25 @@ tsograph는 기본 스키마(`public`)를 추측하지 않는다.
   클래스(추상 기반 클래스 포함)의 컬럼을 물려받는다. 임베디드 `@Column(() => Name, { prefix })`는
   `camelCase(접두사들.join('_')) + titleCase(이름)`이고 접두사는 속성 이름(기본)·문자열·없음(`false`·`''`)이다
   (`EmbeddedMetadata.buildPartialPrefix`). `@TableInheritance`의 판별 컬럼은 `column.name`, 기본 `type`이다.
+  자기 자신을 다시 임베드하는 클래스(`prefix: false`여도)는 그 임베드에서 멈추고 `unreadable-orm-declarations:`로 센다.
+- **옵션 읽기(없음·값·읽지 못함)**: 데코레이터 옵션은 객체 리터럴과 그것을 담은 바뀌지 않는 변수(`@Column(opts)`)를
+  따라간다. 명시 이름 옵션(`name`·`schema`·`prefix`·`referencedColumnName`)이 **있지만 읽지 못한** 경우(환경 변수, 호출
+  결과, 풀지 못한 전개, 선언 뒤에 바뀐 객체)는 "없음"으로 보지 않는다: 기본 이름으로 대체하지 않고 테이블은 dynamic,
+  컬럼·조인 컬럼은 생략하며 `orm-naming-unverified:`와 `unreadable-orm-declarations:`를 남긴다.
 - **조인 컬럼**: `@ManyToOne`과 `@JoinColumn`이 붙은 `@OneToOne`은 `@JoinColumn({ name })`(배열 포함), 없으면
   `camelCase(속성 + '_' + 참조 속성)`이다(`joinColumnName`). 참조 속성은 `referencedColumnName` 또는 대상 엔터티의 주 키
   속성들이다. 대상은 `() => User`·`type => User` 또는 문자열 엔터티 이름(`'User'`)이다.
 - **조인 테이블**: `@JoinTable({ name })`, 없으면 `snakeCase(소유 테이블 + '_' + 속성 경로 + '_' + 대상 테이블)`(접두사
-  전 이름, `joinTableName`). 컬럼은 `joinColumn`·`inverseJoinColumn`의 `name`, 없으면 `camelCase(테이블 + '_' + 주 키
-  컬럼)`(`joinTableColumnName`)이고, 두 이름이 같으면(자기 참조) `_1`·`_2`가 붙는다(`joinTableColumnDuplicationPrefix`).
+  전 이름, `joinTableName`). 컬럼은 `joinColumn`·`inverseJoinColumn`(없으면 복수형 `joinColumns`·`inverseJoinColumns`
+  배열)의 `name`, 옵션이 없으면 `camelCase(테이블 + '_' + 주 키 컬럼)`(`joinTableColumnName`)이고, 두 이름이 같으면(자기 참조) `_1`·`_2`가 붙는다(`joinTableColumnDuplicationPrefix`).
 - **사용자 namingStrategy**: DataSource 옵션에 `namingStrategy`가 보이면 명시한 이름만 확정한다 — 이름 없는 테이블은
   dynamic, 이름 없는 컬럼은 내지 않고 `orm-naming-unverified:`를 남긴다. 명시 이름도 전략이 바꿀 수는 있지만
   (`tableName(target, userSpecifiedName)`에 넘어간다) 널리 쓰이는 전략(typeorm-naming-strategies 등)은 명시 이름을
   그대로 두므로 정적으로 낸다. 여러 DataSource의 `entityPrefix`가 다르거나 비리터럴이면 테이블 이름은 dynamic이고,
-  스키마가 다르면 한정하지 않는다. 옵션 스프레드나 `TypeOrmModule.forRootAsync`의 `useFactory`(식 본문·블록·메서드
-  축약형의 반환 객체를 읽는다)를 풀지 못하면 기본 전략을 가정하고 limitation에 남긴다.
+  스키마가 다르면 한정하지 않는다. `namingStrategy`·`entityPrefix`를 풀지 못한 전개나 선언 뒤의 속성 쓰기
+  (`options.entityPrefix = …`)가 정할 수 있으면 사용자 전략이 있는 것처럼 다룬다(테이블 dynamic, 명시 컬럼만).
+  `TypeOrmModule.forRootAsync`의 `useFactory`(식 본문·블록·메서드 축약형의 반환 객체를 읽는다)를 풀지 못하면 기본
+  전략을 가정하고 limitation에 남긴다.
 - **사용**: 저장소(`getRepository(User)`·`x.getRepository(User)`·`Repository<User>`·`@InjectRepository(User)`·
   `class R extends Repository<User>`의 `this`·`withRepository`·`extend`)와 ActiveRecord 엔터티 클래스(`User.find()`)의
   `find`·`findBy`·`findOne(By)`·`findAndCount(By)`·`count(By)`·`exist(s)(By)`·`save`·`insert`·`update`·`upsert`·`delete`·
@@ -128,7 +146,10 @@ tsograph는 기본 스키마(`public`)를 추측하지 않는다.
 - **옵션 병합**: 모델 옵션은 `new Sequelize(…, { define })`의 전역 옵션 위에 덮인다(`Utils.merge`, undefined는 덮지
   않는다). 인스턴스가 여럿이고 `define`이 다르거나 비리터럴이면 파생 이름(복수화 테이블, `underscored` 컬럼·외래 키)을
   확정하지 않는다(`orm-naming-unverified:`). 모델이 직접 준 `tableName`·`freezeTableName`·`schema`와 속성의 `field`는
-  그래도 정적으로 낸다.
+  그래도 정적으로 낸다. 모델·전역 옵션 가운데 이름에 영향을 주는 값이 **있지만 읽지 못하면**(`tableName:
+  process.env.T`, `underscored: flag`, 선언 뒤에 바꾼 옵션 객체) "지정하지 않음"으로 보지 않는다: 그 모델의 파생 이름을
+  내지 않고(`tableName`·`schema`를 읽었으면 테이블만 낸다) 읽지 못한 `field`의 컬럼, 읽지 못한 `as`·`foreignKey`로 만든
+  외래 키도 내지 않는다.
 - **테이블**: `tableName`, 없으면 `freezeTableName ? modelName : underscoredIf(pluralize(modelName), underscored)`.
   `pluralize`·`singularize`는 inflection 1.13.4의 규칙 데이터(`uncountable_words`·`plural_rules`·`singular_rules`,
   `src/schema/orm/inflection-rules.ts`에 스크립트로 옮김)와 `_apply_rules`를, `underscore`는 inflection `underscore`를,
@@ -199,7 +220,7 @@ tsograph는 기본 스키마(`public`)를 추측하지 않는다.
 
 - `unresolved-orm-receivers:` 쿼리 모양이지만 수신자를 모델·저장소·클라이언트로 증명하지 못해 내지 않은 호출 수(표면별).
 - `orm-naming-unverified:` 이름 규칙을 확정하지 못한 이유(Drizzle casing 불일치, TypeORM 사용자 전략·접두사 불일치,
-  Sequelize 전역 `define` 불일치). 해당 이름은 dynamic이거나 생략된다.
+  Sequelize 전역 `define` 불일치, TypeORM·Sequelize의 읽지 못한 이름 옵션). 해당 이름은 dynamic이거나 생략된다.
 - `unreadable-orm-declarations:` 정적으로 읽지 못한 선언 조각(비리터럴 이름·옵션, 계산된 키, 풀지 못한 스프레드) 수(표면별).
 - `orm-evaluation-truncated:` 값 평가가 문맥에 기댄 타입 값(순환 감지·깊이 상한으로 끊긴 값)을 그 문맥이 맞지 않아
   다시 계산하는 상한(10,000회)에 닿아 남은 값을 모르는 값으로 두었다. 그 값에 기댄 사용은 빠졌을 수 있다. 여러 선언이

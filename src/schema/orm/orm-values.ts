@@ -9,6 +9,7 @@
 
 import ts from 'typescript';
 
+import type { SymbolWrites } from '../../scan/write-index.ts';
 import { type BindingOrigin, type OrmBinder } from './orm-binder.ts';
 import type { DrizzleTable, SequelizeModel, TypeormEntity } from './orm-model.ts';
 
@@ -506,14 +507,16 @@ export class OrmEvaluator {
   }
 
   /**
-   * 객체 리터럴의 속성 값 식을 스프레드까지 따라 찾는다(뒤의 속성이 앞을 덮는다).
+   * 객체 리터럴의 속성 값 식을 스프레드까지 따라 찾는다(뒤의 속성이 앞을 덮는다). 그 객체를 담은 변수의 속성이 선언
+   * 뒤에 바뀌면(`T.u = 'b'`, `Object.assign(T, …)`) 리터럴의 값을 믿지 않는다.
    *
    * @param object 객체 리터럴
    * @param name 속성 이름
    * @param depth 스프레드 깊이
-   * @returns 값 식, 없으면 undefined, 풀지 못한 스프레드가 가릴 수 있으면 null
+   * @returns 값 식, 없으면 undefined, 풀지 못한 스프레드가 가리거나 선언 뒤의 쓰기가 바꿀 수 있으면 null
    */
   propertyOf(object: ts.ObjectLiteralExpression, name: string, depth = 0): ts.Expression | undefined | null {
+    if (this.memberMutated(object, name)) return null;
     for (let index = object.properties.length - 1; index >= 0; index--) {
       const property = object.properties[index]!;
       if (ts.isPropertyAssignment(property) && propertyNameText(property.name) === name) return property.initializer;
@@ -579,11 +582,27 @@ export class OrmEvaluator {
     if (ts.isConditionalExpression(expression)) {
       return sameValue([expression.whenTrue, expression.whenFalse].filter((branch) => !isNullish(branch)).map((branch) => this.valueOf(branch)));
     }
-    if (ts.isBinaryExpression(expression) && isFallbackOperator(expression.operatorToken.kind)) {
-      const left = this.valueOf(expression.left);
-      return left.kind === 'unknown' ? this.valueOf(expression.right) : left;
-    }
+    if (ts.isBinaryExpression(expression) && isFallbackOperator(expression.operatorToken.kind)) return this.fallbackValue(expression);
     return UNKNOWN;
+  }
+
+  /**
+   * `left ?? right`·`left || right`의 값이다. 왼쪽이 `null`·`undefined` 리터럴이면 오른쪽이고, 왼쪽을 알면 왼쪽이다
+   * (`||`에서 빈 문자열은 오른쪽). 왼쪽을 모르면 오른쪽이 클라이언트·저장소 같은 수신자 종류일 때만 오른쪽으로 읽는다
+   * (`globalThis.pool ?? new Pool()`): 이름을 정하는 값(문자열·객체·함수·테이블·엔터티)은 왼쪽이 실행 중에 다른 값을
+   * 줄 수 있으므로 모른다(`process.env.TABLE ?? 'defaults'`).
+   *
+   * @param expression `??`·`||` 식
+   * @returns 값
+   */
+  private fallbackValue(expression: ts.BinaryExpression): OrmValue {
+    if (isNullish(skipExpressionWrappers(expression.left))) return this.valueOf(expression.right);
+    const left = this.valueOf(expression.left);
+    const isLogicalOr = expression.operatorToken.kind === ts.SyntaxKind.BarBarToken;
+    if (left.kind === 'string' && left.value === '' && isLogicalOr) return this.valueOf(expression.right);
+    if (left.kind !== 'unknown') return left;
+    const right = this.valueOf(expression.right);
+    return NAMING_KINDS.has(right.kind) ? UNKNOWN : right;
   }
 
   /**
@@ -868,9 +887,55 @@ export class OrmEvaluator {
   private variableValue(declaration: ts.VariableDeclaration): OrmValue {
     const fromInitializer = declaration.initializer === undefined || !ts.isIdentifier(declaration.name)
       ? UNKNOWN
-      : this.valueOf(declaration.initializer);
+      : this.assignedValue(declaration, declaration.initializer);
     if (fromInitializer.kind !== 'unknown' || declaration.type === undefined) return fromInitializer;
     return this.typeValue(declaration.type);
+  }
+
+  /**
+   * 초기값 있는 변수가 읽는 자리에서 가질 값이다. 다시 대입되는 `let`·`var`는 초기값과 모든 대입의 우변이 같은 값일
+   * 때만 그 값이다(`let t = 'one'; t = 'two'`는 모른다, 복합 대입·증감·구조 분해 대입이 있으면 모른다). 속성이 바뀌는
+   * 변수가 자기 초기값이 아닌 객체(함수가 돌려준 객체 등)를 가리키면 그 객체의 속성을 믿지 않는다.
+   *
+   * @param declaration 변수 선언
+   * @param initializer 초기값
+   * @returns 값
+   */
+  private assignedValue(declaration: ts.VariableDeclaration, initializer: ts.Expression): OrmValue {
+    const initial = this.valueOf(initializer);
+    const symbol = this.binder.declaredSymbol(declaration);
+    if (symbol === undefined) return initial;
+    const index = this.binder.writes;
+    const value = index.isReassigned(symbol) ? this.reassignedValue(initial, index.writes(symbol)) : initial;
+    if (value.kind !== 'object' || objectAnchor(value.node) !== undefined) return value;
+    return index.isMutated(symbol) || index.isDeeplyMutated(symbol) ? UNKNOWN : value;
+  }
+
+  /**
+   * 다시 대입되는 변수의 값이다: 모든 쓰기가 단순 `=`이고 초기값·우변이 모두 같은 값이면 그 값이다.
+   *
+   * @param initial 초기값의 값
+   * @param writes 쓰기 기록(다시 선언만 됐으면 undefined)
+   * @returns 값
+   */
+  private reassignedValue(initial: OrmValue, writes: SymbolWrites | undefined): OrmValue {
+    if (writes === undefined || !writes.plain) return UNKNOWN;
+    return sameValue([initial, ...writes.assignments.map((assignment) => this.valueOf(assignment.right))]);
+  }
+
+  /**
+   * 객체 리터럴의 자기 속성 `name`이 선언 뒤에 바뀔 수 있는지 본다. 리터럴이 변수 초기값(또는 그 안쪽)이면 그 변수에
+   * 대한 속성 쓰기·`Object.assign`·별칭을 통한 쓰기를 쓰기 색인에 묻는다.
+   *
+   * @param object 객체 리터럴
+   * @param name 속성 이름
+   * @returns 바뀔 수 있으면 true
+   */
+  private memberMutated(object: ts.ObjectLiteralExpression, name: string): boolean {
+    const anchor = objectAnchor(object);
+    const symbol = anchor === undefined ? undefined : this.binder.declaredSymbol(anchor.declaration);
+    if (anchor === undefined || symbol === undefined) return false;
+    return anchor.depth === 0 ? this.binder.writes.isMutated(symbol, name) : this.binder.writes.isDeeplyMutated(symbol);
   }
 
   /**
@@ -1056,7 +1121,7 @@ function skipExpressionWrappers(expression: ts.Expression): ts.Expression {
 }
 
 /**
- * 여러 값이 모두 같은 종류·대상이면 그 값, 아니면 unknown이다.
+ * 여러 값이 모두 같은 대상이면 그 값, 아니면 unknown이다(하나라도 모르면 unknown).
  *
  * @param values 값 목록
  * @returns 공통 값
@@ -1068,19 +1133,85 @@ export function sameValue(values: readonly OrmValue[]): OrmValue {
 }
 
 /**
- * 두 값이 같은 대상인지 본다(종류와 테이블·엔터티·모델 동일성).
+ * 두 값이 같은 대상인지 본다. 종류만 같아서는 같지 않다: 문자열은 글자, 객체·함수는 같은 노드, 테이블·엔터티·모델은
+ * 같은 선언, 외부 export는 같은 모듈·이름이어야 한다. 비교 방법을 정하지 않은 종류는 다르다고 본다(같은 종류의 두
+ * 값을 한쪽으로 확정하지 않기 위해).
  *
  * @param left 왼쪽
  * @param right 오른쪽
  * @returns 같으면 true
  */
 function sameTarget(left: OrmValue, right: OrmValue): boolean {
-  if (left.kind !== right.kind) return false;
-  if (left.kind === 'drizzle-table' && right.kind === 'drizzle-table') return left.table === right.table;
-  if ((left.kind === 'typeorm-entity' || left.kind === 'typeorm-repository')
-    && (right.kind === 'typeorm-entity' || right.kind === 'typeorm-repository')) return left.entity === right.entity;
-  if (left.kind === 'sequelize-model' && right.kind === 'sequelize-model') return left.model === right.model;
-  return true;
+  if (left === right) return true;
+  switch (left.kind) {
+    case 'string': return right.kind === 'string' && left.value === right.value;
+    case 'object': return right.kind === 'object' && left.node === right.node;
+    case 'function': return right.kind === 'function' && left.node === right.node;
+    case 'module': return right.kind === 'module' && left.sourceFile === right.sourceFile;
+    case 'external': return right.kind === 'external' && left.module === right.module && left.name === right.name;
+    case 'drizzle-schema': return right.kind === 'drizzle-schema' && left.schema === right.schema;
+    case 'drizzle-creator': return right.kind === 'drizzle-creator' && left.rename === right.rename;
+    case 'drizzle-table': return right.kind === 'drizzle-table' && left.table === right.table;
+    case 'drizzle-db':
+    case 'drizzle-query': return right.kind === left.kind && sameSchemaSource(left.schema, right.schema);
+    case 'typeorm-entity':
+    case 'typeorm-repository': return right.kind === left.kind && left.entity === right.entity;
+    case 'sequelize-model': return right.kind === 'sequelize-model' && left.model === right.model;
+    case 'sql-client':
+    case 'sql-tag': return right.kind === left.kind && left.driver === right.driver;
+    case 'typeorm-manager':
+    case 'sequelize':
+    case 'knex': return right.kind === left.kind;
+    default: return false;
+  }
+}
+
+/**
+ * 두 Drizzle 스키마 출처가 같은지 본다: 같은 노드이거나, 같은 파일에서 글자가 같은 식·타입(`typeof schema`를 두 번 쓴
+ * 합 타입)이다.
+ *
+ * @param left 왼쪽 스키마 출처
+ * @param right 오른쪽 스키마 출처
+ * @returns 같으면 true
+ */
+function sameSchemaSource(left: ts.Expression | ts.TypeNode | undefined, right: ts.Expression | ts.TypeNode | undefined): boolean {
+  if (left === right) return true;
+  if (left === undefined || right === undefined) return false;
+  return left.getSourceFile() === right.getSourceFile() && left.getText() === right.getText();
+}
+
+/** 이름을 정하는 값의 종류다. 모르는 값의 대체값(`x ?? 'name'`)으로는 확정하지 않는다. */
+const NAMING_KINDS: ReadonlySet<OrmValue['kind']> = new Set(['string', 'object', 'function', 'drizzle-schema', 'drizzle-creator', 'drizzle-table', 'typeorm-entity', 'sequelize-model']);
+
+/**
+ * 객체 리터럴을 담은 변수 선언과, 리터럴이 그 초기값 안에서 몇 겹 안쪽인지 찾는다(`const o = { a: { b } }`의 안쪽
+ * 리터럴은 깊이 1). 변수 초기값이 아니면(인자·반환값·클래스 필드) undefined다.
+ *
+ * @param object 객체 리터럴
+ * @returns 선언과 깊이 또는 undefined
+ */
+function objectAnchor(object: ts.ObjectLiteralExpression): { readonly declaration: ts.VariableDeclaration; readonly depth: number } | undefined {
+  let node: ts.Node = object;
+  for (let depth = 0; depth < MAX_DEPTH; depth++) {
+    while (isValueWrapper(node.parent)) node = node.parent;
+    const parent = node.parent;
+    if (ts.isVariableDeclaration(parent)) return parent.initializer === node && ts.isIdentifier(parent.name) ? { declaration: parent, depth } : undefined;
+    if (ts.isPropertyAssignment(parent) && parent.initializer === node) node = parent.parent;
+    else if (ts.isArrayLiteralExpression(parent)) node = parent;
+    else return undefined;
+  }
+  return undefined;
+}
+
+/**
+ * 노드가 값을 그대로 넘기는 래퍼(괄호·`as`·`satisfies`·non-null·타입 단언)인지 본다.
+ *
+ * @param node 노드
+ * @returns 래퍼면 true
+ */
+function isValueWrapper(node: ts.Node): boolean {
+  return ts.isParenthesizedExpression(node) || ts.isAsExpression(node) || ts.isSatisfiesExpression(node) || ts.isNonNullExpression(node)
+    || ts.isTypeAssertionExpression(node);
 }
 
 /**

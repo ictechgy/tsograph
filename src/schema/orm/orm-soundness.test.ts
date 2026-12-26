@@ -1,0 +1,259 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+
+import { extractProject } from '../testing.test.ts';
+import { ormLines, usrLines } from './testing.test.ts';
+
+/**
+ * 사실 줄에서 위치를 떼고 `channel[.method][ dyn]`만 남긴다(어느 이름이 정적으로 나왔는지만 본다).
+ *
+ * @param files 프로젝트 기준 경로 → 내용
+ * @returns 이름 목록
+ */
+function names(files: Record<string, string>): string[] {
+  return ormLines(files).map((line) => line.slice(line.indexOf(' ') + 1, line.lastIndexOf(' @')));
+}
+
+test('갈래마다 다른 문자열·객체는 한쪽 테이블로 확정하지 않고 dynamic으로 낸다', () => {
+  // 예전에는 종류만 같으면 첫 갈래를 골라 `orders_archive`·`x_archive`·`v1_t`만 정적 사실로 냈다.
+  const knex = names({
+    'src/a.ts': [
+      "import knex from 'knex';",
+      'const db = knex({});',
+      "const table = (old: boolean) => { if (old) return 'orders_archive'; return 'orders'; };",
+      'declare const a: boolean;',
+      "db(table(a)).select('id');",
+      "db(a ? 'x_archive' : 'x_live').select('id');",
+      "const T = a ? { t: 'v1_t' } : { t: 'v2_t' };",
+      "db(T.t).select('id');",
+      "db(a ? 'same' : 'same').select('id');",
+      '',
+    ].join('\n'),
+  });
+  assert.deepEqual(knex, ['table(a) dyn', "a ? 'x_archive' : 'x_live' dyn", 'T.t dyn', 'same', 'same.id']);
+  const pg = names({ 'src/a.ts': "import { Pool } from 'pg';\nconst pool = new Pool();\ndeclare const a: boolean;\npool.query(a ? 'select * from q_one' : 'select * from q_two');\n" });
+  assert.deepEqual(pg, ["a ? 'select * from q_one' : 'select * from q_two' dyn"]);
+});
+
+test('모르는 값의 대체값(?? ·||)과 false인 조건의 첫 갈래를 테이블 이름으로 확정하지 않는다', () => {
+  const lines = names({
+    'src/a.ts': [
+      "import { pgTable, text } from 'drizzle-orm/pg-core';",
+      "export const t1 = pgTable(process.env.X ? 'big' : 'small', { id: text() });",
+      'const flag = false;',
+      "export const t2 = pgTable(flag ? 'old' : 'live', { id: text() });",
+      "export const t3 = pgTable(process.env.TABLE ?? 'defaults', { id: text() });",
+      "export const t4 = pgTable(process.env.TABLE || 'fallback', { id: text() });",
+      // 왼쪽이 null 리터럴이면 오른쪽이 값이다.
+      "export const t5 = pgTable(null ?? 'nullish_ok', { id: text() });",
+      '',
+    ].join('\n'),
+  });
+  assert.deepEqual(lines.filter((line) => !line.endsWith(' dyn')), ['nullish_ok', 'nullish_ok.id']);
+  assert.equal(lines.filter((line) => line.endsWith(' dyn')).length, 4);
+  // 수신자 종류(클라이언트)는 모르는 왼쪽의 대체값으로 읽는다: 지연 초기화 관용구의 SQL을 잃지 않는다.
+  const client = names({ 'src/a.ts': "import { Pool } from 'pg';\nconst pool = (globalThis as any).pool ?? new Pool();\npool.query('select * from kept_t');\n" });
+  assert.deepEqual(client, ['kept_t']);
+});
+
+test('다시 대입한 let과 속성을 바꾼 객체의 초기값으로 이름을 확정하지 않는다', () => {
+  // 실행하면 `after`·`renamed`·`archived_orders`다. 예전에는 초기값 `before`·`c_table`·`orders`를 정적 사실로 냈다.
+  const drizzle = names({
+    'src/a.ts': [
+      "import { pgTable, text } from 'drizzle-orm/pg-core';",
+      "let n = 'before'; n = 'after';",
+      'export const t1 = pgTable(n, { id: text() });',
+      "const names = { c: 'c_table' }; names.c = 'renamed';",
+      'export const t2 = pgTable(names.c, { id: text() });',
+      "const alias = { c: 'aliased' }; const same = alias; same.c = 'changed';",
+      'export const t3 = pgTable(alias.c, { id: text() });',
+      "const base = { c: 'spread_src' }; Object.assign(base, { c: 'assigned' });",
+      'export const t4 = pgTable({ ...base }.c, { id: text() });',
+      // 바뀌지 않는 객체와, 같은 값으로만 다시 대입한 변수는 그대로 읽는다.
+      "const ok = { c: 'ok_table' };",
+      'export const t5 = pgTable(ok.c, { id: text() });',
+      "let same2 = 'stay'; same2 = 'stay';",
+      'export const t6 = pgTable(same2, { id: text() });',
+      '',
+    ].join('\n'),
+  });
+  assert.deepEqual(drizzle.filter((line) => !line.endsWith(' dyn')), ['ok_table', 'ok_table.id', 'stay', 'stay.id']);
+  assert.equal(drizzle.filter((line) => line.endsWith(' dyn')).length, 4);
+  const knex = names({ 'src/a.ts': "import knex from 'knex';\nconst db = knex({});\nlet table = 'orders'; table = 'archived_orders';\ndb(table).select('id');\n" });
+  assert.deepEqual(knex, ['table dyn']);
+});
+
+test('+=로 이어 붙이거나 다시 대입한 SQL 변수는 인자 전체를 dynamic으로 낸다', () => {
+  // 예전에는 `pool.query(q)`가 초기값만 읽어 `extra_t` 조인 없이 `base_t`만 확정했다. 리터럴 자체의 관계는 그대로 남는다.
+  const result = extractProject({
+    'src/a.ts': [
+      "import { Pool } from 'pg';",
+      'const pool = new Pool();',
+      'declare const a: boolean;',
+      "export async function joined() { let q = 'SELECT id FROM base_t'; if (a) q += ' JOIN extra_t ON true'; return pool.query(q); }",
+      "export async function swapped() { let s = 'SELECT id FROM first_tbl'; s = 'SELECT id FROM second_tbl'; return pool.query(s); }",
+      '',
+    ].join('\n'),
+  });
+  const lines = usrLines(result).map((line) => line.slice(line.indexOf(' ') + 1));
+  assert.deepEqual(lines, ['base_t @src/a.ts#joined', 'q dyn @src/a.ts#joined', 'first_tbl @src/a.ts#swapped', 'second_tbl @src/a.ts#swapped', 's dyn @src/a.ts#swapped']);
+  assert.ok(result.limitations.some((line) => line.startsWith('dynamic-relation-names: 2 ')));
+});
+
+/** TypeORM import 한 줄이다. */
+const typeormImport = "import { Entity, Column, PrimaryColumn, ManyToMany, JoinTable, ManyToOne, JoinColumn, DataSource, TableInheritance } from 'typeorm';";
+
+test('TypeORM: 옵션 변수는 따라가고, 읽지 못한 명시 이름은 기본 이름으로 대체하지 않는다', () => {
+  // TypeORM 1.1.1 실제 스키마: `real_email`, 조인 테이블 `jt(my_user, my_tag)`. 예전에는 `users.email`·`users.dyn`·
+  // `jt.usersId`·`jt.tagsId`를 정적 사실로 냈다.
+  const result = extractProject({
+    'src/a.ts': [
+      typeormImport,
+      "const opts = { name: 'real_email' };",
+      "const mut = { name: 'm1' }; mut.name = 'm2';",
+      "const jc = { name: 'owner_ref' };",
+      "@Entity('users') export class User {",
+      '  @PrimaryColumn() id!: number;',
+      '  @Column(opts) email!: string;',
+      '  @Column({ name: process.env.COL }) dyn!: string;',
+      '  @Column(mut) mutated!: string;',
+      "  @Column('varchar') plain!: string;",
+      "  @ManyToMany(() => Tag) @JoinTable({ name: 'jt', joinColumns: [{ name: 'my_user' }], inverseJoinColumns: [{ name: 'my_tag' }] }) tags!: Tag[];",
+      '  @ManyToOne(() => Tag) @JoinColumn(jc) owner!: Tag;',
+      '  @ManyToOne(() => Tag) @JoinColumn({ name: process.env.FK }) other!: Tag;',
+      '}',
+      "@Entity('tags') export class Tag { @PrimaryColumn() id!: number; }",
+      "@Entity({ name: 'scoped', schema: process.env.SCHEMA }) export class Scoped { @PrimaryColumn() id!: number; }",
+      '',
+    ].join('\n'),
+  });
+  const lines = usrLines(result).map((line) => line.slice(line.indexOf(' ') + 1, line.lastIndexOf(' @')));
+  assert.deepEqual(lines, [
+    'users', 'users.id', 'users.real_email', 'users.plain', 'jt', 'jt.my_tag', 'jt.my_user', 'users.owner_ref', 'tags', 'tags.id',
+    "Entity({ name: 'scoped', schema: process.env.SCHEMA }) class Scoped dyn",
+  ]);
+  assert.deepEqual(result.limitations.filter((line) => line.startsWith('orm-') || line.startsWith('unreadable-orm')), [
+    'orm-naming-unverified: typeorm: some table, column, or join names are set by options that could not be read statically; those names are not emitted and the affected table names are dynamic',
+    'unreadable-orm-declarations: 4 ORM declaration part(s) (spreads, computed keys, non-literal names or options) could not be read statically and were not emitted: typeorm (4)',
+  ]);
+});
+
+test('TypeORM: 조인 테이블의 읽지 못한 이름·복수형 옵션과 판별 컬럼을 추측하지 않는다', () => {
+  const lines = names({
+    'src/a.ts': [
+      typeormImport,
+      "@Entity('a') export class A {",
+      '  @PrimaryColumn() id!: number;',
+      "  @ManyToMany(() => B) @JoinTable({ name: process.env.JT }) dynamicTable!: B[];",
+      "  @ManyToMany(() => B) @JoinTable({ name: 'half', joinColumn: { name: 'a_ref' }, inverseJoinColumns: [{ name: process.env.B }] }) half!: B[];",
+      "  @ManyToMany(() => B) @JoinTable({ name: 'refd', joinColumns: [{ referencedColumnName: 'id' }] }) refd!: B[];",
+      '}',
+      "@Entity('b') @TableInheritance({ column: { name: process.env.KIND } }) export class B { @PrimaryColumn() id!: number; }",
+      '',
+    ].join('\n'),
+  });
+  // `half`는 읽은 쪽(`a_ref`)만, `refd`는 이름을 준 쪽이 없어 반대쪽 기본 이름(`bId`)만 낸다. 판별 컬럼 `type`은 내지 않는다.
+  assert.deepEqual(lines, ['a', 'a.id', 'JoinTable({ name: process.env.JT }) dyn', 'half', 'half.a_ref', 'refd', 'refd.bId', 'b', 'b.id']);
+});
+
+test('TypeORM: prefix 없이 자기 자신을 임베드해도 멈추고, 순환 없는 긴 무접두사 사슬은 끝까지 편다', () => {
+  // 예전에는 깊이를 접두사 수로 세어 `prefix: false` 순환이 호출 스택을 넘겼다(schema 명령 종료 코드 2).
+  const result = extractProject({
+    'src/a.ts': [
+      typeormImport,
+      'export class Meta { @Column() note!: string; @Column(() => Meta, { prefix: false }) self!: Meta; }',
+      'export class L3 { @Column() deep!: string; }',
+      'export class L2 { @Column(() => L3, { prefix: false }) l3!: L3; }',
+      'export class L1 { @Column(() => L2, { prefix: false }) l2!: L2; }',
+      '@Entity() export class User { @PrimaryColumn() id!: number; @Column(() => Meta, { prefix: false }) meta!: Meta; @Column(() => L1, { prefix: false }) l1!: L1; }',
+      '',
+    ].join('\n'),
+  });
+  assert.deepEqual(usrLines(result).map((line) => line.slice(line.indexOf(' ') + 1)), [
+    'user @src/a.ts#model:User',
+    'user.id @src/a.ts#model:User.id',
+    'user.note @src/a.ts#model:User.meta.note',
+    'user.deep @src/a.ts#model:User.l1.l2.l3.deep',
+  ]);
+  assert.ok(result.limitations.some((line) => line.startsWith('unreadable-orm-declarations: 1 ')));
+});
+
+test('TypeORM: 선언 뒤에 namingStrategy·entityPrefix를 써 넣은 DataSource 옵션은 기본 이름을 확정하지 않는다', () => {
+  const result = extractProject({
+    'src/a.ts': [
+      typeormImport,
+      '@Entity() export class PlainThing { @PrimaryColumn() id!: number; @Column() firstName!: string; }',
+      "const options: any = { type: 'postgres' };",
+      "options.namingStrategy = {}; options.entityPrefix = 'pfx_';",
+      'export const ds = new DataSource(options);',
+      '',
+    ].join('\n'),
+  });
+  assert.deepEqual(usrLines(result).map((line) => line.slice(line.indexOf(' ') + 1)), ['Entity() class PlainThing dyn @src/a.ts#model:PlainThing']);
+  assert.ok(result.limitations.some((line) => line.includes('DataSource options set namingStrategy or entityPrefix through a spread or a later property write')));
+});
+
+test('Sequelize: 읽지 못한 tableName·field·옵션과 선언 뒤에 바꾼 옵션으로 기본 이름을 내지 않는다', () => {
+  const head = "const { Sequelize, DataTypes } = require('sequelize');\nconst sequelize = new Sequelize('sqlite::memory:');\n";
+  // 예전에는 `{ tableName: process.env.T }`를 "지정하지 않음"으로 보고 테이블 `Pets`를 정적 사실로 냈다.
+  const env = extractProject({
+    'src/a.js': `${head}const Pet = sequelize.define('Pet', { name: DataTypes.STRING }, { tableName: process.env.T });\n`
+      + "const Fix = sequelize.define('Fix', { nick: { type: DataTypes.STRING, field: process.env.F }, ok: DataTypes.STRING }, { tableName: 'fix_rows', underscored: process.env.U === '1' });\nmodule.exports = { Pet, Fix };\n",
+  });
+  assert.deepEqual(usrLines(env).map((line) => line.slice(line.indexOf(' ') + 1)), ['sequelize model Pet dyn @src/a.js#model:Pet', 'fix_rows @src/a.js#model:Fix']);
+  assert.ok(env.limitations.some((line) => line.startsWith('orm-naming-unverified: sequelize: some model or define options')));
+  assert.ok(env.limitations.some((line) => line.startsWith('unreadable-orm-declarations: 3 ')));
+  // 실행하면 `freezeTableName: true`라 테이블은 `BlogPost`다. 예전에는 초기값으로 `BlogPosts`를 냈다.
+  const mutated = names({
+    'src/a.js': `${head}const opts = { freezeTableName: false }; opts.freezeTableName = true;\nconst BlogPost = sequelize.define('BlogPost', { title: DataTypes.STRING }, opts);\n`
+      + "const Plain = sequelize.define('Plain', { firstName: DataTypes.STRING });\nmodule.exports = { BlogPost, Plain };\n",
+  });
+  assert.deepEqual(mutated, ['sequelize model BlogPost dyn', 'Plains', 'Plains.createdAt', 'Plains.id', 'Plains.updatedAt', 'Plains.firstName']);
+  // 전역 define을 조건부로 바꾸면 컬럼 이름이 `first_name`일 수도 있다.
+  const define = extractProject({
+    'src/a.js': "const { Sequelize, DataTypes } = require('sequelize');\nconst defineOptions = { underscored: false }; if (process.env.SNAKE) defineOptions.underscored = true;\n"
+      + "const sequelize = new Sequelize('sqlite::memory:', { define: defineOptions });\nconst User = sequelize.define('User', { firstName: DataTypes.STRING });\nmodule.exports = { User };\n",
+  });
+  assert.deepEqual(usrLines(define).map((line) => line.slice(line.indexOf(' ') + 1)), ['sequelize model User dyn @src/a.js#model:User']);
+  assert.ok(define.limitations.some((line) => line.includes('global define options differ across Sequelize instances or are not literals')));
+});
+
+test('Drizzle: 먼저 끝나는 갈래가 있는 이름 생성기는 dynamic이고, 옵션 전개가 덮은 schema를 쓴다', () => {
+  const lines = ormLines({
+    'src/a.ts': [
+      "import { pgTableCreator, text, pgTable } from 'drizzle-orm/pg-core';",
+      "import { drizzle } from 'drizzle-orm/node-postgres';",
+      // 실행하면 `tenant_users`다. 예전에는 마지막 return만 보고 `old_users`를 냈다.
+      "const make = pgTableCreator((n) => { if (n === 'users') return 'tenant_' + n; return 'old_' + n; });",
+      "export const users = make('users', { id: text() });",
+      'const ok = pgTableCreator((n) => { return `p_${n}`; });',
+      "export const things = ok('things', { id: text() });",
+      "export const old = pgTable('old_t', { id: text() });",
+      "export const live = pgTable('live_t', { id: text() });",
+      'declare const client: any;',
+      // 뒤의 전개가 `schema`를 덮는다: `db.query.row`는 `live_t`다. 예전에는 첫 속성의 `old_t`를 냈다.
+      'const db = drizzle(client, { schema: { row: old }, ...{ schema: { row: live } } });',
+      'export async function run() { return db.query.row.findMany(); }',
+      '',
+    ].join('\n'),
+  });
+  assert.deepEqual(lines.map((line) => line.slice(line.indexOf(' ') + 1)), [
+    "make('users', { id: text() }) dyn @src/a.ts#model:users",
+    'p_things @src/a.ts#model:things',
+    'p_things.id @src/a.ts#model:things.id',
+    'old_t @src/a.ts#model:old',
+    'old_t.id @src/a.ts#model:old.id',
+    'live_t @src/a.ts#model:live',
+    'live_t.id @src/a.ts#model:live.id',
+    'live_t @src/a.ts#run',
+  ]);
+});
+
+test('import x = require()만 쓰는 프로젝트도 ORM 단계를 연다', () => {
+  // 예전에는 다른 지원 패키지 import가 하나도 없으면 ORM 단계를 건너뛰어 사실도 limitation도 없었다.
+  const files = { 'src/a.ts': "import core = require('drizzle-orm/sqlite-core');\nexport const b = core.sqliteTable('b_rows', { id: core.integer() });\n" };
+  const expected = ['src/a.ts:2:35 b_rows @src/a.ts#model:b', 'src/a.ts:2:47 b_rows.id @src/a.ts#model:b.id'];
+  assert.deepEqual(ormLines(files), expected);
+  // 무관한 지원 패키지 import를 더해도 결과가 같다.
+  assert.deepEqual(ormLines({ ...files, 'src/other.ts': "import { Pool } from 'pg';\nexport const pool = new Pool();\n" }), expected);
+});

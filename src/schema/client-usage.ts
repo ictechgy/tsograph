@@ -367,6 +367,8 @@ export class ClientUsageScanner {
    */
   private emitDelegate(access: ts.Expression, name: string, nameNode: ts.Node): void {
     const model = this.catalog?.delegates.get(name);
+    // 다른 패키지의 MongoDB 스키마 모델이다: SQL 관계가 아니라 사실로 내지 않는다(limitation이 스키마 수로 알린다).
+    if (model === undefined && this.catalog?.nonRelationalDelegates.has(name) === true) return;
     if (model === undefined) {
       this.counts.unknownDelegates++;
       this.emitDynamic(access, nameNode);

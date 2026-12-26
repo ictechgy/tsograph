@@ -200,8 +200,8 @@ function isOrmModule(module: SourceModule, specifiers: readonly string[]): boole
 }
 
 /**
- * 모듈 하나의 지정자를 한 번에 모은다. 게이트 지정자는 예전 게이트와 같은 자리만 본다(게이트가 여는 범위를 바꾸지
- * 않는다). 나머지 자리(re-export·`import x = require`·바인딩 없는 import)는 선언 탐색 게이트에만 더한다.
+ * 모듈 하나의 지정자를 한 번에 모은다. 게이트 지정자는 값을 묶는 자리(import 바인딩, `require()`·`import()`,
+ * `import x = require`, re-export)다. 바인딩 없는 import(`import 'pg'`)는 값을 만들지 않아 선언 탐색 게이트에만 더한다.
  *
  * @param module 소스 모듈
  * @returns 게이트 지정자와 모든 지정자
@@ -214,6 +214,9 @@ function moduleSpecifiers(module: SourceModule): ModuleSpecifiers {
     if (loaded !== undefined) gate.push(loaded);
     const specifier = loaded ?? declarationSpecifier(node);
     if (specifier !== undefined) all.push(specifier);
+    // `import x = require('pkg')`와 re-export도 이름 해석기가 외부 패키지 값으로 잇는 자리다. 게이트가 이 자리를 보지
+    // 않으면 이런 구문만 쓰는 프로젝트의 ORM 단계가 limitation 없이 통째로 빠진다.
+    if (specifier !== undefined && (ts.isImportEqualsDeclaration(node) || ts.isExportDeclaration(node))) gate.push(specifier);
   });
   return { gate, all };
 }

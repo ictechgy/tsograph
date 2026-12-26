@@ -487,7 +487,8 @@ function objectOf(expression: ts.Expression, evaluator: OrmEvaluator): ts.Object
  */
 function drizzleSchemaOption(call: ts.CallExpression, evaluator: OrmEvaluator): ts.Expression | undefined {
   const options = drizzleOptions(call, evaluator);
-  return options === undefined ? undefined : objectMember(options, 'schema');
+  // 뒤의 속성·전개가 앞을 덮는 순서로 읽는다. 풀지 못한 전개가 가릴 수 있으면 앞의 `schema`를 확정하지 않는다.
+  return options === undefined ? undefined : evaluator.propertyOf(options, 'schema') ?? undefined;
 }
 
 /**
@@ -584,14 +585,15 @@ function concatenationPieces(expression: ts.Expression, parameter: string): (str
 }
 
 /**
- * 블록 본문의 첫 return 식이다.
+ * 블록 본문이 `return` 문 하나뿐일 때 그 식이다. 앞에 다른 문장이 있으면(`if (…) return a; return b;`) 먼저 끝나는
+ * 갈래가 있을 수 있어 마지막 `return`만으로 이름을 확정하지 않는다.
  *
  * @param body 함수 본문
  * @returns return 식 또는 undefined
  */
 function returnedExpression(body: ts.Block): ts.Expression | undefined {
-  const statement = body.statements.find((candidate) => ts.isReturnStatement(candidate));
-  return statement !== undefined && ts.isReturnStatement(statement) ? statement.expression : undefined;
+  const [statement] = body.statements;
+  return body.statements.length === 1 && statement !== undefined && ts.isReturnStatement(statement) ? statement.expression : undefined;
 }
 
 /**

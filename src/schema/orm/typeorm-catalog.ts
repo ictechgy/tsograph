@@ -20,7 +20,7 @@ import type { SourceModule } from '../source-module.ts';
 import { dynamicChannel } from '../relation-facts.ts';
 import { bump, type OrmCounts, unwrap, walk } from './orm-facts.ts';
 import { type OrmColumn, qualifiedChannel, type TableName, type TypeormEntity, type TypeormRelation } from './orm-model.ts';
-import { objectMember, type OrmEvaluator, type OrmValue, type OrmValueRules, propertyNameText } from './orm-values.ts';
+import { type OrmEvaluator, type OrmValue, type OrmValueRules, propertyNameText } from './orm-values.ts';
 
 /** 표면 이름이다. */
 export const TYPEORM = 'typeorm';
@@ -50,6 +50,9 @@ interface NamingOptions {
   readonly schema: string | undefined;
 }
 
+/** 임베디드를 펼치는 깊이 상한이다. 순환하지 않는 긴 임베드 사슬은 이 깊이까지 따라간다. */
+const MAX_EMBEDDED_DEPTH = 16;
+
 /** 스키마 이름을 받는 드라이버(`buildTableName`이 스키마를 붙인다)다. */
 const schemaDrivers: ReadonlySet<string> = new Set(['postgres', 'cockroachdb', 'mssql', 'sap', 'oracle', 'aurora-postgres']);
 
@@ -63,6 +66,8 @@ export class TypeormCatalog {
   private readonly entities = new Map<ts.ClassLikeDeclaration, TypeormEntity>();
   /** 엔터티 클래스 → 선언 데코레이터 이름이다. */
   private readonly pending = new Map<ts.ClassLikeDeclaration, { readonly kind: string; readonly call: ts.CallExpression }>();
+  /** 데코레이터 호출 → 옵션 객체 메모다(읽지 못한 인자를 한 번만 센다). */
+  private readonly optionsMemo = new Map<ts.CallExpression, ts.ObjectLiteralExpression | undefined | null>();
   /** DataSource 이름 옵션이다. */
   private naming: NamingOptions = { custom: false, prefix: '', schema: undefined };
   /**
@@ -143,12 +148,66 @@ export class TypeormCatalog {
   joinColumns(entity: TypeormEntity, property: string): string[] {
     const relation = entity.relations.get(property);
     if (relation === undefined || !ownsJoinColumn(relation)) return [];
-    const configured = joinColumnOptions(relation.joinColumn);
+    const configured = this.joinColumnOptions(relation.joinColumn);
+    if (configured === null) return [];
     if (configured.length === 0) return this.derivedJoinColumns(relation, property, undefined);
-    return configured.flatMap((options) => {
-      const explicit = this.stringOption(options, 'name');
-      return explicit === undefined ? this.derivedJoinColumns(relation, property, this.stringOption(options, 'referencedColumnName')) : [explicit];
-    });
+    return configured.flatMap((options) => this.joinColumnNames(relation, property, options));
+  }
+
+  /**
+   * `@JoinColumn` 옵션 하나의 컬럼 이름들이다. 명시 이름·참조 속성을 읽지 못하면 기본 이름으로 넘어가지 않고 비운다.
+   *
+   * @param relation 관계
+   * @param property 관계 속성 이름
+   * @param options 옵션 객체
+   * @returns 컬럼 이름들(확정하지 못하면 빈 목록)
+   */
+  private joinColumnNames(relation: TypeormRelation, property: string, options: ts.ObjectLiteralExpression): string[] {
+    const explicit = this.stringOption(options, 'name');
+    if (explicit === null) return [];
+    if (explicit !== undefined) return [explicit];
+    const referenced = this.stringOption(options, 'referencedColumnName');
+    return referenced === null ? [] : this.derivedJoinColumns(relation, property, referenced);
+  }
+
+  /**
+   * `@JoinColumn` 옵션 객체들이다(객체 하나 또는 객체 배열, 옵션을 담은 변수도 따라간다).
+   *
+   * @param call 데코레이터 호출 또는 undefined
+   * @returns 옵션 객체 목록, 읽지 못한 인자가 있으면 null
+   */
+  private joinColumnOptions(call: ts.CallExpression | undefined): ts.ObjectLiteralExpression[] | null {
+    const [first] = call?.arguments ?? [];
+    if (first === undefined) return [];
+    const inner = unwrap(first);
+    const items = ts.isArrayLiteralExpression(inner) ? inner.elements : [inner];
+    const objects = items.map((item) => this.optionObject(item));
+    return objects.every((object) => object !== undefined) ? objects as ts.ObjectLiteralExpression[] : this.unread();
+  }
+
+  /**
+   * 식이 가리키는 옵션 객체 리터럴이다(리터럴 또는 그것을 담은 변수·반환값).
+   *
+   * @param expression 식
+   * @returns 객체 리터럴 또는 undefined
+   */
+  private optionObject(expression: ts.Expression): ts.ObjectLiteralExpression | undefined {
+    const inner = unwrap(expression);
+    if (ts.isObjectLiteralExpression(inner)) return inner;
+    if (ts.isSpreadElement(inner) || ts.isOmittedExpression(inner)) return undefined;
+    const value = this.evaluator.valueOf(inner);
+    return value.kind === 'object' ? value.node : undefined;
+  }
+
+  /**
+   * 읽지 못한 선언 부분 하나를 세고 null을 돌려준다. 읽지 못한 이름은 기본 이름으로 추측하지 않는다.
+   *
+   * @returns null
+   */
+  private unread(): null {
+    bump(this.counts.unreadableDeclarations, TYPEORM);
+    this.counts.namingUnverified.add(`${TYPEORM}: some table, column, or join names are set by options that could not be read statically; those names are not emitted and the affected table names are dynamic`);
+    return null;
   }
 
   /**
@@ -177,15 +236,17 @@ export class TypeormCatalog {
     const relation = entity.relations.get(property);
     if (relation?.kind !== 'many-to-many' || relation.joinTable === undefined) return undefined;
     const target = this.targetOf(relation);
-    const options = decoratorOptions(relation.joinTable);
-    const explicit = options === undefined ? undefined : this.stringOption(options, 'name');
-    const schema = (options === undefined ? undefined : this.stringOption(options, 'schema')) ?? entity.schema;
+    const options = this.decoratorOptions(relation.joinTable);
+    const explicit = options === undefined || options === null ? options : this.stringOption(options, 'name');
+    const ownSchema = options === undefined || options === null ? options : this.stringOption(options, 'schema');
     const derived = target?.baseTable === undefined || entity.baseTable === undefined || this.naming.custom
       ? undefined
       : snakeCase(`${entity.baseTable}_${property}_${target.baseTable}`);
     const name = explicit ?? derived;
-    if (name === undefined || this.naming.prefix === undefined) return { table: { channel: dynamicChannel(relation.joinTable.getText()), dynamic: true }, columns: [] };
-    return { table: { channel: qualifiedChannel(schema, this.naming.prefix + name), dynamic: false }, columns: this.joinTableColumns(entity, target, options) };
+    if (options === null || explicit === null || ownSchema === null || name === undefined || this.naming.prefix === undefined) {
+      return { table: { channel: dynamicChannel(relation.joinTable.getText()), dynamic: true }, columns: [] };
+    }
+    return { table: { channel: qualifiedChannel(ownSchema ?? entity.schema, this.naming.prefix + name), dynamic: false }, columns: this.joinTableColumns(entity, target, options) };
   }
 
   /**
@@ -370,16 +431,16 @@ export class TypeormCatalog {
     const strategy = this.evaluator.propertyOf(object, 'namingStrategy');
     const prefixExpression = this.evaluator.propertyOf(object, 'entityPrefix');
     if (strategy === null || prefixExpression === null) {
-      this.counts.namingUnverified.add(`${TYPEORM}: DataSource options spread a value that could not be read; the default naming strategy without entityPrefix is assumed`);
+      this.counts.namingUnverified.add(`${TYPEORM}: DataSource options set namingStrategy or entityPrefix through a spread or a later property write that could not be read; only explicitly named columns are emitted and table names are dynamic`);
     }
     const prefixValue = prefixExpression === undefined || prefixExpression === null ? undefined : this.evaluator.valueOf(prefixExpression);
     if (prefixValue !== undefined && prefixValue.kind !== 'string') {
       this.counts.namingUnverified.add(`${TYPEORM}: entityPrefix is not a string literal; table names are dynamic`);
     }
-    const prefix = prefixValue === undefined ? '' : prefixValue.kind === 'string' ? prefixValue.value : undefined;
+    const prefix = prefixExpression === null ? undefined : prefixValue === undefined ? '' : prefixValue.kind === 'string' ? prefixValue.value : undefined;
     const driver = this.stringOption(object, 'type', true);
-    const schema = driver !== undefined && schemaDrivers.has(driver) ? this.stringOption(object, 'schema') : undefined;
-    return { custom: strategy !== undefined && strategy !== null, prefix, schema };
+    const schema = typeof driver === 'string' && schemaDrivers.has(driver) ? this.stringOption(object, 'schema') ?? undefined : undefined;
+    return { custom: strategy !== undefined, prefix, schema };
   }
 
   /**
@@ -393,11 +454,11 @@ export class TypeormCatalog {
   private buildEntity(declaration: ts.ClassLikeDeclaration, kind: string, call: ts.CallExpression): TypeormEntity {
     const className = declaration.name?.text ?? 'default';
     const parent = kind === 'ChildEntity' ? this.parentEntity(declaration) : undefined;
-    const options = kind === 'ChildEntity' ? undefined : entityOptions(call);
     const given = parent !== undefined ? undefined : this.givenName(call);
-    const schema = parent?.schema ?? (options === undefined ? undefined : this.stringOption(options, 'schema')) ?? this.naming.schema;
+    const ownSchema = parent !== undefined ? undefined : this.entitySchema(call);
+    const schema = parent?.schema ?? ownSchema ?? this.naming.schema;
     const baseTable = parent?.baseTable ?? (given === null ? undefined : given ?? (this.naming.custom ? undefined : snakeCase(className)));
-    const table: TableName = parent?.table ?? (baseTable === undefined || this.naming.prefix === undefined
+    const table: TableName = parent?.table ?? (baseTable === undefined || ownSchema === null || this.naming.prefix === undefined
       ? { channel: dynamicChannel(`${call.getText()} class ${className}`), dynamic: true }
       : { channel: qualifiedChannel(schema, this.naming.prefix + baseTable), dynamic: false });
     const columns = new Map<string, OrmColumn>();
@@ -419,13 +480,22 @@ export class TypeormCatalog {
     if (first === undefined) return undefined;
     const value = this.evaluator.valueOf(first);
     if (value.kind === 'string') return value.value.length > 0 ? value.value : undefined;
-    const options = entityOptions(call);
-    const name = options === undefined ? null : this.evaluator.propertyOf(options, 'name');
-    const named = name === undefined || name === null ? undefined : this.evaluator.valueOf(name);
-    if (name === undefined) return undefined;
-    if (named?.kind === 'string') return named.value.length > 0 ? named.value : undefined;
-    bump(this.counts.unreadableDeclarations, TYPEORM);
-    return null;
+    const options = this.decoratorOptions(call);
+    if (options === null) return null;
+    if (options === undefined) return this.unread();
+    const name = this.stringOption(options, 'name');
+    return name === null ? null : name === undefined || name.length === 0 ? undefined : name;
+  }
+
+  /**
+   * `@Entity` 옵션의 `schema`다.
+   *
+   * @param call 데코레이터 호출
+   * @returns 스키마, 없으면 undefined, 읽지 못하면 null(한정하지 않은 이름으로 추측하지 않고 dynamic으로 낸다)
+   */
+  private entitySchema(call: ts.CallExpression): string | undefined | null {
+    const options = this.decoratorOptions(call);
+    return options === undefined || options === null ? options : this.stringOption(options, 'schema');
   }
 
   /**
@@ -500,14 +570,14 @@ export class TypeormCatalog {
    */
   private readColumn(property: string, member: ts.PropertyDeclaration, decorator: NamedDecorator, columns: Map<string, OrmColumn>, primaryKeys: string[]): void {
     const [first] = decorator.call.arguments;
-    const options = decoratorOptions(decorator.call);
+    const options = this.decoratorOptions(decorator.call);
     if (first !== undefined && isFunctionExpression(first)) {
-      this.readEmbedded(property, member, first, options, columns, []);
+      this.readEmbedded(property, member, first, options, columns, [], new Set());
       return;
     }
-    const explicit = options === undefined ? undefined : this.stringOption(options, 'name');
-    columns.set(property, { key: property, column: explicit ?? (this.naming.custom ? undefined : property), node: member.name });
-    const primary = primaryDecorators.has(decorator.name) || (options !== undefined && isTrue(objectMember(options, 'primary')));
+    const explicit = options === undefined || options === null ? options : this.stringOption(options, 'name');
+    columns.set(property, { key: property, column: explicit === null ? undefined : explicit ?? (this.naming.custom ? undefined : property), node: member.name });
+    const primary = primaryDecorators.has(decorator.name) || (options !== undefined && options !== null && isTrue(this.evaluator.propertyOf(options, 'primary')));
     if (primary && !primaryKeys.includes(property)) primaryKeys.push(property);
   }
 
@@ -519,31 +589,35 @@ export class TypeormCatalog {
    * @param factory `() => Name`
    * @param options 임베디드 옵션
    * @param columns 속성 경로 → 컬럼(추가된다)
-   * @param outerPrefixes 바깥 임베디드 접두사
+   * @param outerPrefixes 바깥 임베디드 접두사(읽지 못한 접두사가 있으면 undefined)
+   * @param active 지금 펼치는 중인 임베디드 클래스들(자기 자신을 다시 임베드하는 순환을 끊는다)
    */
   private readEmbedded(
-    property: string, member: ts.PropertyDeclaration, factory: ts.Expression, options: ts.ObjectLiteralExpression | undefined,
-    columns: Map<string, OrmColumn>, outerPrefixes: readonly string[],
+    property: string, member: ts.PropertyDeclaration, factory: ts.Expression, options: ts.ObjectLiteralExpression | undefined | null,
+    columns: Map<string, OrmColumn>, outerPrefixes: readonly string[] | undefined, active: ReadonlySet<ts.ClassLikeDeclaration>,
   ): void {
     const target = embeddedClass(factory, this.evaluator);
-    const prefixes = [...outerPrefixes, ...this.embeddedPrefix(property, options)];
-    if (target === undefined || outerPrefixes.length > 4) {
+    // 접두사 수가 아니라 펼치는 중인 클래스로 끊는다: `prefix: false`는 접두사를 늘리지 않아 순환이 끝나지 않는다.
+    if (target === undefined || active.has(target) || active.size >= MAX_EMBEDDED_DEPTH) {
       bump(this.counts.unreadableDeclarations, TYPEORM);
       return;
     }
+    const ownPrefix = this.embeddedPrefix(property, options);
+    const prefixes = outerPrefixes === undefined || ownPrefix === undefined ? undefined : [...outerPrefixes, ...ownPrefix];
+    const nested = new Set([...active, target]);
     for (const inner of target.members) {
       if (!ts.isPropertyDeclaration(inner)) continue;
       const name = propertyNameText(inner.name);
       const decorator = name === undefined ? undefined : this.memberDecorators(inner).find((entry) => columnDecorators.has(entry.name));
       if (name === undefined || decorator === undefined) continue;
       const [first] = decorator.call.arguments;
-      const innerOptions = decoratorOptions(decorator.call);
+      const innerOptions = this.decoratorOptions(decorator.call);
       if (first !== undefined && isFunctionExpression(first)) {
-        this.readEmbedded(`${property}.${name}`, member, first, innerOptions, columns, prefixes);
+        this.readEmbedded(`${property}.${name}`, member, first, innerOptions, columns, prefixes, nested);
         continue;
       }
-      const explicit = innerOptions === undefined ? undefined : this.stringOption(innerOptions, 'name');
-      const column = this.naming.custom ? undefined : embeddedColumnName(explicit ?? name, prefixes);
+      const explicit = innerOptions === undefined || innerOptions === null ? innerOptions : this.stringOption(innerOptions, 'name');
+      const column = this.naming.custom || explicit === null || prefixes === undefined ? undefined : embeddedColumnName(explicit ?? name, prefixes);
       columns.set(`${property}.${name}`, { key: `${property}.${name}`, column, node: member.name });
     }
   }
@@ -553,16 +627,17 @@ export class TypeormCatalog {
    *
    * @param property 속성 이름
    * @param options 임베디드 옵션
-   * @returns 접두사 목록(비었으면 접두사 없음)
+   * @returns 접두사 목록(비었으면 접두사 없음), 읽지 못하면 undefined(속성 이름으로 추측하지 않는다)
    */
-  private embeddedPrefix(property: string, options: ts.ObjectLiteralExpression | undefined): string[] {
-    const expression = options === undefined ? undefined : objectMember(options, 'prefix');
-    if (expression === undefined || expression.kind === ts.SyntaxKind.TrueKeyword) return [property];
-    if (expression.kind === ts.SyntaxKind.FalseKeyword) return [];
-    const value = this.evaluator.valueOf(expression);
-    if (value.kind === 'string') return value.value.length === 0 ? [] : [value.value];
-    bump(this.counts.unreadableDeclarations, TYPEORM);
-    return [property];
+  private embeddedPrefix(property: string, options: ts.ObjectLiteralExpression | undefined | null): string[] | undefined {
+    if (options === null) return undefined;
+    const expression = options === undefined ? undefined : this.evaluator.propertyOf(options, 'prefix');
+    if (expression === undefined || expression?.kind === ts.SyntaxKind.TrueKeyword) return [property];
+    if (expression?.kind === ts.SyntaxKind.FalseKeyword) return [];
+    const value = expression === null ? undefined : this.evaluator.valueOf(expression);
+    if (value?.kind === 'string') return value.value.length === 0 ? [] : [value.value];
+    this.unread();
+    return undefined;
   }
 
   /**
@@ -594,11 +669,25 @@ export class TypeormCatalog {
   private addDiscriminator(declaration: ts.ClassLikeDeclaration, columns: Map<string, OrmColumn>): void {
     const decorator = (ts.getDecorators(declaration) ?? []).find((entry) => this.typeormDecorator(entry) === 'TableInheritance');
     if (decorator === undefined || !ts.isCallExpression(decorator.expression)) return;
-    const options = decoratorOptions(decorator.expression);
-    const column = options === undefined ? undefined : objectMember(options, 'column');
-    const value = column === undefined ? undefined : this.evaluator.valueOf(column);
-    const name = value?.kind === 'string' ? value.value : value?.kind === 'object' ? this.stringOption(value.node, 'name') ?? 'type' : 'type';
-    if (!columns.has(name)) columns.set(name, { key: name, column: name, node: decorator.expression });
+    const name = this.discriminatorName(this.decoratorOptions(decorator.expression));
+    if (name !== null && !columns.has(name)) columns.set(name, { key: name, column: name, node: decorator.expression });
+  }
+
+  /**
+   * `@TableInheritance` 옵션이 정한 판별 컬럼 이름이다.
+   *
+   * @param options 데코레이터 옵션
+   * @returns 이름(옵션이 없으면 `type`), 읽지 못하면 null
+   */
+  private discriminatorName(options: ts.ObjectLiteralExpression | undefined | null): string | null {
+    if (options === null) return null;
+    const column = options === undefined ? undefined : this.evaluator.propertyOf(options, 'column');
+    if (column === undefined) return 'type';
+    const value = column === null ? undefined : this.evaluator.valueOf(column);
+    if (value?.kind === 'string') return value.value;
+    if (value?.kind !== 'object') return this.unread();
+    const name = this.stringOption(value.node, 'name');
+    return name === null ? null : name ?? 'type';
   }
 
   /**
@@ -612,6 +701,7 @@ export class TypeormCatalog {
   private joinTableColumns(entity: TypeormEntity, target: TypeormEntity | undefined, options: ts.ObjectLiteralExpression | undefined): string[] {
     const own = this.junctionSide(entity, options, 'joinColumn');
     const inverse = target === undefined ? [] : this.junctionSide(target, options, 'inverseJoinColumn');
+    if (own === null || inverse === null) return [...(own ?? []), ...(inverse ?? [])];
     if (own.length === 1 && inverse.length === 1 && own[0] === inverse[0]) return [`${own[0]}_1`, `${inverse[0]}_2`];
     return [...own, ...inverse];
   }
@@ -621,16 +711,56 @@ export class TypeormCatalog {
    *
    * @param side 그쪽 엔터티
    * @param options `@JoinTable` 옵션
-   * @param key `joinColumn`·`inverseJoinColumn`
-   * @returns 컬럼 이름 목록
+   * @param key `joinColumn`·`inverseJoinColumn`(복수형 `joinColumns`·`inverseJoinColumns`도 읽는다)
+   * @returns 컬럼 이름 목록, 명시 이름을 읽지 못하면 null
    */
-  private junctionSide(side: TypeormEntity, options: ts.ObjectLiteralExpression | undefined, key: string): string[] {
-    const configured = options === undefined ? undefined : objectMember(options, key);
-    const value = configured === undefined ? undefined : this.evaluator.valueOf(configured);
-    const explicit = value?.kind === 'object' ? this.stringOption(value.node, 'name') : undefined;
-    if (explicit !== undefined) return [explicit];
+  private junctionSide(side: TypeormEntity, options: ts.ObjectLiteralExpression | undefined, key: 'joinColumn' | 'inverseJoinColumn'): string[] | null {
+    const explicit = options === undefined ? undefined : this.junctionNames(options, key);
+    if (explicit !== undefined) return explicit;
     if (side.baseTable === undefined || this.naming.custom) return [];
     return side.primaryKeys.map((property) => camelCase(`${side.baseTable}_${side.columns.get(property)?.column ?? property}`));
+  }
+
+  /**
+   * `@JoinTable` 옵션이 한쪽에 준 명시 컬럼 이름들이다. TypeORM은 단수형(`joinColumn`)이 있으면 그것을, 없으면 복수형
+   * (`joinColumns: [{ name }, …]`)을 쓴다.
+   *
+   * @param options `@JoinTable` 옵션
+   * @param key 단수형 키
+   * @returns 이름 목록, 옵션이 없으면 undefined, 읽지 못하면 null
+   */
+  private junctionNames(options: ts.ObjectLiteralExpression, key: 'joinColumn' | 'inverseJoinColumn'): string[] | undefined | null {
+    const single = this.evaluator.propertyOf(options, key);
+    const plural = this.evaluator.propertyOf(options, `${key}s`);
+    if (single === null || plural === null) return this.unread();
+    if (single !== undefined) return this.junctionColumnName(single, true);
+    if (plural === undefined) return undefined;
+    const list = unwrap(plural);
+    if (!ts.isArrayLiteralExpression(list)) return this.unread();
+    const names: string[] = [];
+    for (const element of list.elements) {
+      const name = this.junctionColumnName(element, false);
+      if (name === undefined || name === null) return name === null ? null : this.unread();
+      names.push(...name);
+    }
+    return names;
+  }
+
+  /**
+   * 조인 테이블 컬럼 옵션 하나(`{ name, referencedColumnName }`)의 명시 이름이다.
+   *
+   * @param expression 옵션 식
+   * @param allowDefault 이름도 참조 컬럼도 없는 옵션을 "옵션 없음"으로 볼지 여부(단수형만: 주 키로 만든 기본 이름)
+   * @returns 이름 하나를 담은 목록, 기본 이름을 쓰면 undefined, 읽지 못하면 null
+   */
+  private junctionColumnName(expression: ts.Expression, allowDefault: boolean): string[] | undefined | null {
+    const object = this.optionObject(expression);
+    if (object === undefined) return this.unread();
+    const name = this.stringOption(object, 'name');
+    if (name === null) return null;
+    if (name !== undefined) return [name];
+    // 이름 없이 참조 컬럼만 준 옵션은 그 컬럼으로 이름을 만든다: 주 키 기본 이름으로 넘기지 않는다.
+    return allowDefault && this.evaluator.propertyOf(object, 'referencedColumnName') === undefined ? undefined : this.unread();
   }
 
   /**
@@ -673,23 +803,50 @@ export class TypeormCatalog {
   }
 
   /**
-   * 옵션 객체의 문자열 속성이다.
+   * 옵션 객체의 문자열 속성이다. "없음"과 "읽지 못함"을 구분한다: 읽지 못한 명시 이름을 기본 이름으로 대체하면 없는
+   * 테이블·컬럼을 정적 사실로 내게 된다.
    *
    * @param object 옵션 객체
    * @param key 속성 이름
-   * @param quiet 비리터럴이어도 계수하지 않을지 여부(드라이버 종류처럼 이름과 무관한 옵션)
-   * @returns 문자열 또는 undefined(없거나 비리터럴)
+   * @param quiet 읽지 못해도 계수하지 않을지 여부(드라이버 종류처럼 이름과 무관한 옵션)
+   * @returns 문자열, 속성이 없으면 undefined, 읽지 못하면(비리터럴·가려진 스프레드·바뀌는 객체) null
    */
-  private stringOption(object: ts.ObjectLiteralExpression, key: string, quiet = false): string | undefined {
+  private stringOption(object: ts.ObjectLiteralExpression, key: string, quiet = false): string | undefined | null {
     const member = this.evaluator.propertyOf(object, key);
     if (member === undefined) return undefined;
-    if (member === null) {
-      if (!quiet) bump(this.counts.unreadableDeclarations, TYPEORM);
-      return undefined;
+    const value = member === null ? undefined : this.evaluator.valueOf(member);
+    if (value?.kind === 'string') return value.value;
+    return quiet ? null : this.unread();
+  }
+
+  /**
+   * 데코레이터 인자 중 옵션 객체다. 객체 리터럴뿐 아니라 옵션을 담은 변수(`@Column(opts)`)도 따라간다. 타입 문자열·
+   * 대상 팩토리·배열처럼 옵션이 아닌 인자는 건너뛴다.
+   *
+   * @param call 데코레이터 호출 또는 undefined
+   * @returns 객체 리터럴, 옵션 인자가 없으면 undefined, 옵션일 수 있는 인자를 읽지 못하면 null
+   */
+  private decoratorOptions(call: ts.CallExpression | undefined): ts.ObjectLiteralExpression | undefined | null {
+    if (call === undefined) return undefined;
+    if (!this.optionsMemo.has(call)) this.optionsMemo.set(call, this.readDecoratorOptions(call));
+    return this.optionsMemo.get(call);
+  }
+
+  /**
+   * 데코레이터 호출의 옵션 인자를 읽는다(`decoratorOptions`가 호출마다 한 번만 부른다).
+   *
+   * @param call 데코레이터 호출
+   * @returns 객체 리터럴, 옵션 인자가 없으면 undefined, 읽지 못하면 null
+   */
+  private readDecoratorOptions(call: ts.CallExpression): ts.ObjectLiteralExpression | undefined | null {
+    for (const argument of call.arguments) {
+      const inner = unwrap(argument);
+      if (ts.isObjectLiteralExpression(inner)) return inner;
+      if (isNonOptionArgument(inner)) continue;
+      const value = this.evaluator.valueOf(inner);
+      if (value.kind === 'object') return value.node;
+      if (value.kind !== 'string' && value.kind !== 'function' && value.kind !== 'typeorm-entity') return this.unread();
     }
-    const value = this.evaluator.valueOf(member);
-    if (value.kind === 'string') return value.value;
-    if (!quiet) bump(this.counts.unreadableDeclarations, TYPEORM);
     return undefined;
   }
 }
@@ -748,41 +905,14 @@ function factoryFunction(object: ts.ObjectLiteralExpression): ts.SignatureDeclar
 }
 
 /**
- * `@JoinColumn` 옵션 객체들이다(객체 하나 또는 객체 배열).
+ * 데코레이터 인자가 구문만으로 옵션 객체가 아닌지 본다(문자열·숫자 리터럴, 함수 식, 배열).
  *
- * @param call 데코레이터 호출 또는 undefined
- * @returns 옵션 객체 목록
+ * @param expression 래퍼를 벗긴 인자
+ * @returns 옵션이 아니면 true
  */
-function joinColumnOptions(call: ts.CallExpression | undefined): ts.ObjectLiteralExpression[] {
-  const [first] = call?.arguments ?? [];
-  const inner = first === undefined ? undefined : unwrap(first);
-  if (inner === undefined) return [];
-  const items = ts.isArrayLiteralExpression(inner) ? inner.elements.map(unwrap) : [inner];
-  return items.filter((item): item is ts.ObjectLiteralExpression => ts.isObjectLiteralExpression(item));
-}
-
-/**
- * `@Entity` 옵션 객체다(첫 인자 객체 또는 둘째 인자).
- *
- * @param call 데코레이터 호출
- * @returns 옵션 객체 또는 undefined
- */
-function entityOptions(call: ts.CallExpression): ts.ObjectLiteralExpression | undefined {
-  return decoratorOptions(call);
-}
-
-/**
- * 데코레이터 인자 중 첫 객체 리터럴이다.
- *
- * @param call 데코레이터 호출 또는 undefined
- * @returns 객체 리터럴 또는 undefined
- */
-function decoratorOptions(call: ts.CallExpression | undefined): ts.ObjectLiteralExpression | undefined {
-  for (const argument of call?.arguments ?? []) {
-    const inner = unwrap(argument);
-    if (ts.isObjectLiteralExpression(inner)) return inner;
-  }
-  return undefined;
+function isNonOptionArgument(expression: ts.Expression): boolean {
+  return ts.isStringLiteralLike(expression) || ts.isNumericLiteral(expression) || ts.isArrowFunction(expression) || ts.isFunctionExpression(expression)
+    || ts.isArrayLiteralExpression(expression);
 }
 
 /**
@@ -829,7 +959,7 @@ function embeddedClass(factory: ts.Expression, evaluator: OrmEvaluator): ts.Clas
  * @param expression 식 또는 undefined
  * @returns true면 true
  */
-function isTrue(expression: ts.Expression | undefined): boolean {
+function isTrue(expression: ts.Expression | undefined | null): boolean {
   return expression?.kind === ts.SyntaxKind.TrueKeyword;
 }
 

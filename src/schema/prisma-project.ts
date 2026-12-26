@@ -9,8 +9,8 @@ import { readdirSync } from 'node:fs';
 
 import { compareStrings } from '../exchange/sorted-json.ts';
 import { isWithinDirectory } from './module-resolver.ts';
-import { buildPrismaCatalog, type LoadedSchemaFile, type PrismaCatalog, stringProperty } from './prisma-catalog.ts';
-import { locatePrismaSchemas, readManifest, type SchemaLocation } from './prisma-locate.ts';
+import { buildPrismaCatalog, type LoadedSchemaFile, mergePrismaCatalogs, type PrismaCatalog, stringProperty } from './prisma-catalog.ts';
+import { locatePrismaSchemas, readManifest, type SchemaLocation, type SchemaRoot } from './prisma-locate.ts';
 import { parsePrismaSchema, type PrismaBlock } from './prisma-schema.ts';
 import {
   decideNamingRules,
@@ -83,9 +83,10 @@ export function loadPrismaProject(root: string, reader: ProjectReader): PrismaPr
     schemasOutsideProject: 0, unresolvedGeneratorOutputs: 0, generatorOutputsContainingProject: 0, unresolvedTypedSql: 0, skippedSymlinks: 0,
   };
   const schemaFiles = loadSchemaFiles(root, location, reader, counts);
-  const catalog = schemaFiles.length === 0 ? undefined : buildPrismaCatalog(schemaFiles, naming.rules);
+  const bySchema = filesBySchemaRoot(root, location, schemaFiles);
+  const catalog = mergePrismaCatalogs([...bySchema.values()].filter((files) => files.length > 0).map((files) => buildPrismaCatalog(files, naming.rules)));
   const generators = generatorBlocks(root, schemaFiles);
-  const sqlFiles = typedSqlFiles(root, location, generators, counts, paths);
+  const sqlFiles = typedSqlFiles(root, bySchema, counts, paths);
   counts.skippedSymlinks = [...paths.skippedLinks].filter((link) => !walk.skippedSymlinkPaths.has(link)).length;
   return {
     walk,
@@ -206,6 +207,32 @@ function loadSchemaFiles(root: string, location: SchemaLocation, reader: Project
   return files;
 }
 
+/**
+ * 읽은 스키마 파일을 스키마 루트별로 나눈다. 서로 다른 패키지의 스키마는 provider·generator·TypedSQL 설정이 독립이라
+ * 루트마다 따로 판정한다(여러 파일로 된 한 스키마는 한 루트로 함께 둔다). 두 루트가 같은 파일을 가리키면 앞 루트에만 둔다.
+ *
+ * @param root 프로젝트 realpath
+ * @param location 스키마 탐색 결과
+ * @param files 읽은 스키마 파일
+ * @returns 스키마 루트 → 그 루트의 파일(읽지 못한 루트는 빈 목록)
+ */
+function filesBySchemaRoot(root: string, location: SchemaLocation, files: readonly LoadedSchemaFile[]): Map<SchemaRoot, LoadedSchemaFile[]> {
+  const unclaimed = new Map(files.map((file) => [file.path, file]));
+  const result = new Map<SchemaRoot, LoadedSchemaFile[]>();
+  for (const schemaRoot of location.roots) {
+    const own: LoadedSchemaFile[] = [];
+    for (const path of schemaRoot.files) {
+      const relative = toPosixRelative(root, path);
+      const file = unclaimed.get(relative);
+      if (file === undefined) continue;
+      unclaimed.delete(relative);
+      own.push(file);
+    }
+    result.set(schemaRoot, own);
+  }
+  return result;
+}
+
 /** generator 블록과 그 파일의 절대 디렉터리다. */
 interface GeneratorBlock {
   readonly block: PrismaBlock;
@@ -250,29 +277,24 @@ function outputDirectories(root: string, generators: readonly GeneratorBlock[], 
 }
 
 /**
- * TypedSQL이 켜진 경우의 `.sql` 파일을 모은다(설정 `typedSql.path` 또는 `<스키마 루트>/sql`, 최상위만).
+ * TypedSQL이 켜진 스키마의 `.sql` 파일을 모은다(설정 `typedSql.path` 또는 `<스키마 루트>/sql`, 최상위만). 미리보기
+ * 기능은 스키마(루트)마다 본다: 한 패키지의 generator가 `typedSql`을 켰다고 다른 패키지의 `sql/` 폴더를 읽지 않는다.
  *
  * @param root 프로젝트 realpath
- * @param location 스키마 탐색 결과
- * @param generators generator 블록
+ * @param bySchema 스키마 루트 → 그 루트의 스키마 파일
  * @param counts 계수(갱신된다)
  * @param paths 링크를 따라가지 않는 경로 판정기
  * @returns `.sql` 파일 절대 경로(정렬)
  */
 function typedSqlFiles(
   root: string,
-  location: SchemaLocation,
-  generators: readonly GeneratorBlock[],
+  bySchema: ReadonlyMap<SchemaRoot, readonly LoadedSchemaFile[]>,
   counts: PrismaProjectCounts,
   paths: LinkFreePaths,
 ): string[] {
-  const enabled = generators.some(({ block }) => {
-    const features = block.properties.get('previewFeatures');
-    return features?.kind === 'list' && features.items.some((item) => item.kind === 'string' && item.value === 'typedSql');
-  });
-  if (!enabled) return [];
   const files = new Set<string>();
-  for (const schemaRoot of location.roots) {
+  for (const [schemaRoot, schemaFiles] of bySchema) {
+    if (!enablesTypedSql(generatorBlocks(root, schemaFiles))) continue;
     if (schemaRoot.typedSqlDirectory === 'unresolved') {
       counts.unresolvedTypedSql++;
       continue;
@@ -281,6 +303,19 @@ function typedSqlFiles(
     for (const file of sqlFilesIn(directory, paths)) if (!toPosixRelative(root, file).startsWith('..')) files.add(file);
   }
   return [...files].sort(compareStrings);
+}
+
+/**
+ * generator 가운데 `previewFeatures`에 `typedSql`을 켠 것이 있는지 본다.
+ *
+ * @param generators 한 스키마의 generator 블록
+ * @returns 켰으면 true
+ */
+function enablesTypedSql(generators: readonly GeneratorBlock[]): boolean {
+  return generators.some(({ block }) => {
+    const features = block.properties.get('previewFeatures');
+    return features?.kind === 'list' && features.items.some((item) => item.kind === 'string' && item.value === 'typedSql');
+  });
 }
 
 /**

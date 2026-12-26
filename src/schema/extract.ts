@@ -349,13 +349,14 @@ function scanEntries(entries: readonly SourceEntry[], usage: UsageStage, consume
 }
 
 /**
- * datasource가 관계형인지 본다. MongoDB 스키마는 SQL 관계가 아니다.
+ * 관계형 Prisma 스키마가 하나라도 있는지 본다. MongoDB 스키마는 SQL 관계가 아니다. 판정은 스키마(루트)마다 한다:
+ * 관계형과 MongoDB 스키마가 함께 있으면 관계형 스키마의 사실은 그대로 내고 MongoDB 쪽만 뺀다.
  *
  * @param catalog 이름 표
  * @returns 관계형이면 true(스키마가 없으면 true — 원시 SQL은 여전히 읽는다)
  */
 function isRelational(catalog: PrismaCatalog | undefined): boolean {
-  return catalog === undefined || !catalog.providers.includes('mongodb');
+  return catalog === undefined || catalog.schemas.relational > 0 || catalog.schemas.nonRelational === 0;
 }
 
 /**
@@ -479,7 +480,7 @@ function prismaLimitations({ project, relational }: LimitationInput): string[] {
     result.push('prisma-schema-not-found: Prisma is a dependency but no schema was found at the configured or default locations; Prisma models are not emitted');
   }
   if (location.unresolvedConfigs > 0) {
-    result.push(`unresolved-prisma-config: ${location.unresolvedConfigs} prisma.config file(s) set schema to a value that is not a string literal; their schemas were not read`);
+    result.push(`unresolved-prisma-config: ${location.unresolvedConfigs} prisma.config file(s) do not give schema as a string literal tsograph can prove (a computed value, a wrapper other than defineConfig from prisma/config, or a config object changed after it is declared); their schemas were not read`);
   }
   if (location.missingSchemas > 0) {
     result.push(`missing-prisma-schemas: ${location.missingSchemas} configured Prisma schema path(s) do not exist`);
@@ -489,6 +490,8 @@ function prismaLimitations({ project, relational }: LimitationInput): string[] {
   }
   if (!relational) {
     result.push('non-relational-stores: the Prisma datasource provider is mongodb; collections are outside the relation join and are not emitted');
+  } else if (catalog !== undefined && catalog.schemas.nonRelational > 0) {
+    result.push(`non-relational-stores: ${catalog.schemas.nonRelational} of ${catalog.schemas.relational + catalog.schemas.nonRelational} Prisma schema(s) use the mongodb datasource provider; their collections are outside the relation join and are not emitted`);
   }
   if (catalog !== undefined && naming.unverifiedReason !== undefined) {
     const dynamic = catalog.counts.dynamicTables + catalog.counts.dynamicJoinTables;

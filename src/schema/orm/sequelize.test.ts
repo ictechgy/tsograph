@@ -176,7 +176,7 @@ test('GLM 지적: 읽지 못한 @Entity 이름은 dynamic, forRootAsync 메서�
     'src/s.js:12:65 fixed_rows.mail @src/s.js#use',
   ]);
   assert.deepEqual(result.limitations, [
-    'orm-naming-unverified: sequelize: global define options differ across Sequelize instances or are not literals; derived table and column names are dynamic or omitted',
+    'orm-naming-unverified: sequelize: global define options differ across Sequelize instances or are not literals; derived table and column names are dynamic or omitted; typeorm: some table, column, or join names are set by options that could not be read statically; those names are not emitted and the affected table names are dynamic',
     'unreadable-orm-declarations: 2 ORM declaration part(s) (spreads, computed keys, non-literal names or options) could not be read statically and were not emitted: typeorm (2)',
     'dynamic-relation-names: 3 SQL argument(s), relation operand(s), or delegate access(es) were not statically readable; they are emitted as dynamic facts',
   ]);

@@ -256,3 +256,39 @@ test('리터럴이 아닌 generator output은 limitation으로 알린다', () =>
   });
   assert.ok(result.limitations.some((line) => line.startsWith('unresolved-generator-outputs: 1 ')));
 });
+
+test('서로 다른 패키지의 스키마는 provider와 TypedSQL 활성화를 따로 판정한다', () => {
+  const generator = (features: string): string => `generator client {\n  provider = "prisma-client-js"\n  previewFeatures = [${features}]\n}\n`;
+  const manifest = (version: string): string => JSON.stringify({ dependencies: { prisma: version, '@prisma/client': version } });
+  const sqlPackage = {
+    'package.json': '{}',
+    'packages/sql/package.json': manifest('6.5.0'),
+    'packages/sql/prisma/schema.prisma': 'datasource db {\n  provider = "postgresql"\n}\n' + oneModel('Order'),
+    'packages/sql/src/a.ts': "import { PrismaClient } from '@prisma/client';\nconst prisma = new PrismaClient();\nexport async function run() { await prisma.order.findMany(); await prisma.doc.findMany(); }\n",
+  };
+  const alone = extractProject(sqlPackage);
+  // 예전에는 MongoDB 패키지 하나를 더하면 SQL 패키지의 `Order`·`id`와 사용 사실이 모두 사라졌다.
+  const mixed = extractProject({
+    ...sqlPackage,
+    'packages/doc/package.json': manifest('6.5.0'),
+    'packages/doc/prisma/schema.prisma': 'datasource db {\n  provider = "mongodb"\n}\n' + oneModel('Doc'),
+  });
+  const orderFacts = (lines: readonly string[]): string[] => lines.filter((line) => line.includes(' Order'));
+  assert.equal(orderFacts(factLines(alone)).length, 3);
+  assert.deepEqual(orderFacts(factLines(mixed)), orderFacts(factLines(alone)));
+  // MongoDB 스키마의 모델·delegate는 사실이 아니다(dynamic으로도 내지 않는다).
+  assert.deepEqual(factLines(mixed).filter((line) => /Doc|doc/u.test(line)), []);
+  assert.ok(mixed.limitations.includes('non-relational-stores: 1 of 2 Prisma schema(s) use the mongodb datasource provider; their collections are outside the relation join and are not emitted'));
+  // TypedSQL: A 패키지만 켜면 A의 sql 폴더만 읽는다. 예전에는 어느 generator든 켜면 B의 `Other`도 사실이 됐다.
+  const typed = (aFeatures: string): string[] => factLines(extractProject({
+    'package.json': '{}',
+    'packages/a/package.json': manifest('7.8.0'),
+    'packages/a/prisma/schema.prisma': generator(aFeatures) + oneModel('A'),
+    'packages/a/prisma/sql/q.sql': 'SELECT * FROM "Mine"\n',
+    'packages/b/package.json': manifest('7.8.0'),
+    'packages/b/prisma/schema.prisma': generator('') + oneModel('B'),
+    'packages/b/prisma/sql/q.sql': 'SELECT * FROM "Other"\n',
+  })).filter((line) => line.includes('.sql'));
+  assert.deepEqual(typed('"typedSql"').map((line) => line.split(' ')[1]), ['Mine']);
+  assert.deepEqual(typed(''), []);
+});

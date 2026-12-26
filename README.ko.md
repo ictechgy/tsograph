@@ -583,7 +583,12 @@ package.json이 있는 패키지마다:
 3. package.json `"prisma": { "schema" }`는 설치된 Prisma가 6.x 이하일 때만 쓴다(7.x는 읽지 않는다).
 
 리터럴이 아닌 설정 값(`path.join(...)`, 환경 변수)은 추측하지 않는다: `unresolved-prisma-config:`.
+`prisma/config`(또는 `@prisma/config`)에서 가져온 `defineConfig`가 아닌 호출을 거친 설정과, 선언 뒤에
+바뀌거나(`c.schema = …`, `Object.assign(c, …)`) 다른 코드로 넘어간 설정 객체도 마찬가지다.
 설정한 경로가 없으면 `missing-prisma-schemas:`.
+
+스키마 루트마다 따로 판정한다. 한 패키지의 `mongodb` 스키마가 다른 패키지의 SQL 스키마 사실을 지우지 않고,
+한 스키마의 `previewFeatures = ["typedSql"]`이 다른 스키마의 `sql/` 폴더를 읽게 하지 않는다.
 
 ### Prisma 이름 규칙
 
@@ -602,7 +607,7 @@ package.json이 있는 패키지마다:
   스키마는 모델 `A`의 스키마다. 63자를 넘는 이름은 잘림 규칙을 추측하지 않고 dynamic으로 낸다.
   Prisma 8 네이티브 PSL에는 암시적 다대다가 없다.
 - **내지 않는 것**: 관계 필드, `@ignore` 필드, `@@ignore` 모델(클라이언트에 없다), composite `type`,
-  datasource provider가 `mongodb`인 모든 모델(`non-relational-stores:`). `Unsupported("…")` 필드는
+  datasource provider가 `mongodb`인 스키마의 모든 모델(`non-relational-stores:`). `Unsupported("…")` 필드는
   컬럼이라 낸다.
 - **클라이언트 delegate**: 모델 이름의 첫 글자만 소문자(`uncapitalize`). 런타임이 모델 이름 그대로의
   키도 받으므로 그것도 인정한다.
@@ -690,6 +695,12 @@ SQL은 가족 공유 어휘 추출기(dartograph `sql_relations.dart`·cartograp
   쓴다. 아무것도 실행하지 않고 추론한 타입도 쓰지 않는다. 패키지 값은 import 지정자와 이름으로 식별한다. 수신자는
   출처(초기값, 반환 값, 타입 표기와 그 멤버, 데코레이터, 콜백 매개변수, import·CommonJS `require`·`module.exports`)를
   증명했을 때만 인정한다. 지원 패키지를 import하거나 `D1Database`를 언급하는 소스가 없으면 이 단계를 건너뛴다.
+- **값이 하나일 때만 확정한다.** 이름은 모든 갈래가 같은 값일 때만 정적이다: 조건식의 두 갈래, 모든 `return`, `let`의
+  초기값과 모든 대입(`a ? 'x_archive' : 'x_live'`, `let t = 'one'; t = 'two'`는 dynamic, `sql += ' JOIN …'`이 있으면
+  호출 인자가 dynamic). 선언 뒤에 바꾼 객체의 속성(`T.u = 'b'`, `Object.assign(T, …)`)은 리터럴에서 읽지 않는다.
+  `env.TABLE ?? 'defaults'`는 왼쪽을 몰라 dynamic이다. TypeORM·Sequelize의 이름 옵션이 있지만 읽지 못하면
+  (`{ name: process.env.COL }`, `{ tableName: process.env.T }`, 바뀐 옵션 객체) 기본 이름으로 대체하지 않는다: 테이블은
+  dynamic, 컬럼은 생략하고 `orm-naming-unverified:`·`unreadable-orm-declarations:`로 알린다.
 - **Drizzle**(drizzle-orm 0.45.3): 테이블은 쓴 그대로(`pgTable`·`sqliteTable`·`mysqlTable`·뷰·`pgSchema().table`·
   정적으로 계산되는 `pgTableCreator`). 컬럼은 빌더 이름, 없으면 객체 키 — 모든 `drizzle()` 호출과 `drizzle.config.*`의
   `casing`(`snake_case`·`camelCase`)이 같을 때만 변환한다. 사용: 테이블 인자의 `from`·`insert`·`update`·`delete`·조인·

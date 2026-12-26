@@ -12,6 +12,7 @@ import { extname, resolve } from 'node:path';
 
 import ts from 'typescript';
 
+import { createWriteIndex, type WriteIndex } from '../../scan/write-index.ts';
 import type { ModuleResolver } from '../module-resolver.ts';
 import type { SourceModule } from '../source-module.ts';
 
@@ -67,6 +68,11 @@ const extensions: ReadonlyMap<string, ts.Extension> = new Map([
 export class OrmBinder {
   /** 심볼 해석에만 쓰는 checker다. */
   private readonly checker: ts.TypeChecker;
+  /**
+   * 프로젝트 소스 전체의 쓰기 색인이다. 평가기가 초기값을 그 바인딩의 값으로 읽기 전에, 다시 대입되거나 속성이 바뀌는지
+   * 묻는다(서버 라우트 값 해석기와 같은 규칙).
+   */
+  readonly writes: WriteIndex;
   /** 절대 경로 → 소스 모듈이다. */
   private readonly modulesByPath: ReadonlyMap<string, SourceModule>;
   /** 모듈 해석기다. */
@@ -100,6 +106,24 @@ export class OrmBinder {
       host: this.compilerHost(),
     });
     this.checker = program.getTypeChecker();
+    this.writes = createWriteIndex(this.checker, () => program.getSourceFiles().filter((file) => this.modulesByPath.has(resolve(file.fileName))));
+  }
+
+  /**
+   * 선언(변수·매개변수 등)의 이름이 가리키는 심볼이다. 쓰기 색인에 그 바인딩의 재대입·변형을 묻는 데 쓴다.
+   *
+   * @param declaration 이름이 식별자인 선언
+   * @returns 심볼 또는 undefined(이름이 식별자가 아니거나 checker가 풀지 못함)
+   */
+  declaredSymbol(declaration: ts.NamedDeclaration): ts.Symbol | undefined {
+    const name = declaration.name;
+    if (name === undefined || !ts.isIdentifier(name)) return undefined;
+    try {
+      return this.checker.getSymbolAtLocation(name);
+    } catch {
+      // 구문 오류가 있는 파일에서 checker가 던지면 모르는 것으로 둔다.
+      return undefined;
+    }
   }
 
   /**

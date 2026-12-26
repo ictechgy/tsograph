@@ -27,6 +27,40 @@
 
 ### Fixed
 
+- `schema`: the ORM value evaluator no longer picks one branch when values differ. Strings are
+  compared by text, objects and functions by literal, tables, entities and models by declaration,
+  so `db(a ? 'x_archive' : 'x_live')`, a function with two different `return` strings, and
+  `const T = a ? { t: 'v1_t' } : { t: 'v2_t' }` are dynamic instead of the first branch.
+  `process.env.TABLE ?? 'defaults'` is dynamic (an unknown left side is not the same as `null`);
+  a client fallback such as `globalThis.pool ?? new Pool()` is still read.
+- `schema`: a reassigned `let`/`var` (`let t = 'one'; t = 'two'`, `sql += ' JOIN audit'`) and a
+  property of an object changed after its declaration (`names.c = 'renamed'`,
+  `Object.assign(opts, …)`, a write through an alias) are no longer read from the initial value.
+  The ORM evaluator shares the write index used by the server route resolver.
+- `schema`: TypeORM and Sequelize option lookups distinguish absent, read, and unreadable.
+  `@Column(opts)` and `@JoinColumn(opts)` follow the options variable, `@JoinTable` reads the
+  plural `joinColumns`/`inverseJoinColumns`, and an unreadable name (`{ name: process.env.COL }`,
+  `{ tableName: process.env.T }`, `{ schema: env }`, an unreadable embedded `prefix`, a changed
+  options object) is not replaced by the default name: the table is dynamic, the column is
+  omitted, and `orm-naming-unverified:` reports it. DataSource options whose `namingStrategy` or
+  `entityPrefix` may be set by an unread spread or a later property write no longer assume the
+  default strategy.
+- `schema`: a TypeORM embedded class that embeds itself with `prefix: false` no longer overflows
+  the call stack; the recursion is cut on the classes being expanded, and long acyclic chains
+  without a prefix are still expanded.
+- `schema`: a project that reaches an ORM package only through `import x = require('pkg')` or a
+  re-export now opens the ORM phase instead of producing no facts and no limitation.
+- `schema`: Drizzle `pgTableCreator` computes the rename only for an expression body or a block
+  that is a single `return`; a body with an earlier conditional `return` is dynamic. The
+  `schema` option of `drizzle()` is read in override order, so a later spread wins.
+- `schema`: `prisma.config` is unwrapped only through `defineConfig` imported from
+  `prisma/config` (or `@prisma/config`). A project function such as `adjust({ schema })`, a config
+  object changed after its declaration, a second `module.exports =`, and `module.exports.schema =`
+  count under `unresolved-prisma-config:` instead of selecting the literal schema.
+- `schema`: the Prisma datasource provider and the `typedSql` preview feature are judged per
+  schema root. A `mongodb` schema in one package no longer removes the facts of a SQL schema in
+  another package, and one schema enabling `typedSql` no longer reads another schema's `sql/`
+  folder.
 - `routes --role client`가 `axios.defaults.baseURL = …`·`axios.interceptors.request.use(…)` 같은 전역 변경을 놓쳐 거짓 root
   경로를 내던 문제를 고쳤다. `node_modules/axios`가 설치돼 있으면 변경을 전혀 기록하지 못했고, 설치돼 있지 않으면 다른 파일의
   변경이 전해지지 않았다. 이제 패키지 이름으로 맞춰 모든 파일의 axios 호출과 `axios.create()` 인스턴스에 전한다.

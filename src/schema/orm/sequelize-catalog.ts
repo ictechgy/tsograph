@@ -49,6 +49,8 @@ export class SequelizeCatalog {
   readonly foreignKeys: { readonly model: SequelizeModel; readonly key: string; readonly column: string; readonly node: ts.Node }[] = [];
   /** 전역 define 옵션이다. */
   private define: GlobalDefine = {};
+  /** 이름 옵션을 확정하지 못한 모델이다(기본 컬럼 이름·조인 테이블을 만들지 않는다). */
+  private readonly unverifiedModels = new WeakSet<SequelizeModel>();
 
   /**
    * @param evaluator 평가기
@@ -159,9 +161,9 @@ export class SequelizeCatalog {
     for (const node of constructions) {
       if (!isSequelizeClass(this.evaluator.valueOf(node.expression))) continue;
       const options = lastObjectArgument(node.arguments ?? [], this.evaluator);
-      const define = options === undefined ? undefined : objectMember(options, 'define');
-      const value = define === undefined ? undefined : this.evaluator.valueOf(define);
-      const read = value?.kind === 'object' ? this.readOptions(value.node) : define === undefined ? {} : undefined;
+      const define = options === undefined ? undefined : this.evaluator.propertyOf(options, 'define');
+      const value = define === undefined || define === null ? undefined : this.evaluator.valueOf(define);
+      const read = value?.kind === 'object' ? this.readOptions(value.node).verified : define === undefined ? {} : undefined;
       if (read === undefined) return this.unverifiedDefine();
       seen.set(JSON.stringify(read), read);
     }
@@ -223,8 +225,8 @@ export class SequelizeCatalog {
     const [attributes, options] = call.arguments;
     if (declaration === undefined || attributes === undefined || !this.extendsModel(declaration, 0)) return;
     const object = options === undefined ? undefined : this.objectOf(options);
-    const modelNameExpression = object === undefined ? undefined : objectMember(object, 'modelName');
-    const modelNameValue = modelNameExpression === undefined ? undefined : this.evaluator.valueOf(modelNameExpression);
+    const modelNameExpression = object === undefined ? undefined : this.evaluator.propertyOf(object, 'modelName');
+    const modelNameValue = modelNameExpression === undefined || modelNameExpression === null ? undefined : this.evaluator.valueOf(modelNameExpression);
     const className = declaration.name?.text;
     const modelName = modelNameExpression === undefined ? className : modelNameValue?.kind === 'string' ? modelNameValue.value : undefined;
     const model = this.buildModel(modelName, modelName ?? className ?? 'default', attributes, options, declaration.name ?? call);
@@ -295,11 +297,12 @@ export class SequelizeCatalog {
     modelName: string | undefined, symbol: string, attributes: ts.Expression, optionsExpression: ts.Expression | undefined, node: ts.Node,
   ): SequelizeModel {
     const object = optionsExpression === undefined ? undefined : this.objectOf(optionsExpression);
-    const own = object === undefined ? (optionsExpression === undefined ? {} : undefined) : this.readOptions(object);
+    const read = object === undefined ? undefined : this.readOptions(object);
+    const own = read === undefined ? (optionsExpression === undefined ? {} : undefined) : read.verified;
     const options = own === undefined || this.define === undefined ? undefined : mergeOptions(this.define, own);
     const name = modelName ?? symbol;
     const underscored = options?.underscored ?? false;
-    const table = this.tableName(modelName, options ?? explicitNaming(own), node);
+    const table = this.tableName(modelName, options ?? explicitNaming(read === undefined ? own : read.naming), node);
     const model: SequelizeModel = {
       symbol, node, name, table, underscored, options: options ?? {},
       attributes: new Map(), primaryKey: 'id',
@@ -307,7 +310,9 @@ export class SequelizeCatalog {
     };
     const primary = this.readAttributes(attributes, model, options !== undefined);
     if (options !== undefined) addDefaultAttributes(model, options, primary, node);
-    return { ...model, primaryKey: primary ?? 'id' };
+    const built = { ...model, primaryKey: primary ?? 'id' };
+    if (options === undefined) this.unverifiedModels.add(built);
+    return built;
   }
 
   /**
@@ -367,33 +372,46 @@ export class SequelizeCatalog {
     const definition = this.objectOf(property.initializer);
     if (isVirtual(definition ?? property.initializer)) return undefined;
     const field = definition === undefined ? undefined : this.stringOption(definition, 'field');
-    model.attributes.set(key, { key, column: field ?? (namesKnown ? underscoredIf(key, model.underscored) : undefined), node: property.name });
-    return definition !== undefined && objectMember(definition, 'primaryKey')?.kind === ts.SyntaxKind.TrueKeyword ? key : undefined;
+    // 읽지 못한 `field`는 속성 이름으로 대체하지 않는다(컬럼을 내지 않는다).
+    const column = field === null ? undefined : field ?? (namesKnown ? underscoredIf(key, model.underscored) : undefined);
+    model.attributes.set(key, { key, column, node: property.name });
+    return definition !== undefined && this.evaluator.propertyOf(definition, 'primaryKey')?.kind === ts.SyntaxKind.TrueKeyword ? key : undefined;
   }
 
   /**
-   * 옵션 객체의 이름 관련 옵션을 읽는다. 비리터럴 값은 계수하고 지정하지 않은 것으로 본다.
+   * 옵션 객체의 이름 관련 옵션을 읽는다. 읽지 못한 옵션(비리터럴·가려진 스프레드·선언 뒤에 바뀌는 속성)이 하나라도
+   * 있으면 그 옵션을 "지정하지 않음"으로 보고 기본 이름을 내지 않도록 전체를 확정하지 못한 것으로 돌려준다.
    *
    * @param object 옵션 객체
-   * @returns 옵션
+   * @returns 읽은 옵션
    */
-  private readOptions(object: ts.ObjectLiteralExpression): SequelizeModelOptions {
-    const name = objectMember(object, 'name');
-    const names = name === undefined ? undefined : this.objectOf(name);
-    return {
-      tableName: this.stringOption(object, 'tableName'),
-      freezeTableName: this.booleanOption(object, 'freezeTableName'),
-      underscored: this.booleanOption(object, 'underscored'),
-      timestamps: this.booleanOption(object, 'timestamps'),
-      paranoid: this.booleanOption(object, 'paranoid'),
-      createdAt: this.nameOrFalse(object, 'createdAt'),
-      updatedAt: this.nameOrFalse(object, 'updatedAt'),
-      deletedAt: this.nameOrFalse(object, 'deletedAt'),
-      version: this.versionOption(object),
-      schema: this.stringOption(object, 'schema'),
-      singular: names === undefined ? undefined : this.stringOption(names, 'singular'),
-      plural: names === undefined ? undefined : this.stringOption(names, 'plural'),
+  private readOptions(object: ts.ObjectLiteralExpression): ReadOptions {
+    const unread = new Set<string>();
+    const text = (source: ts.ObjectLiteralExpression, key: string): string | undefined => known(this.stringOption(source, key), key, unread);
+    const flag = (key: string): boolean | undefined => known(this.booleanOption(object, key), key, unread);
+    const named = (key: string): string | false | undefined => known(this.nameOrFalse(object, key), key, unread);
+    const name = this.evaluator.propertyOf(object, 'name');
+    const names = name === undefined || name === null ? undefined : this.objectOf(name);
+    if (name !== undefined && names === undefined) unread.add('name');
+    const options: SequelizeModelOptions = {
+      tableName: text(object, 'tableName'),
+      freezeTableName: flag('freezeTableName'),
+      underscored: flag('underscored'),
+      timestamps: flag('timestamps'),
+      paranoid: flag('paranoid'),
+      createdAt: named('createdAt'),
+      updatedAt: named('updatedAt'),
+      deletedAt: named('deletedAt'),
+      version: known(this.versionOption(object), 'version', unread),
+      schema: text(object, 'schema'),
+      singular: names === undefined ? undefined : text(names, 'singular'),
+      plural: names === undefined ? undefined : text(names, 'plural'),
     };
+    if (unread.size > 0) {
+      this.counts.namingUnverified.add(`${SEQUELIZE}: some model or define options that set table or column names could not be read statically; those tables are dynamic unless tableName is explicit, and derived column names are omitted`);
+    }
+    const namingRead = !unread.has('tableName') && !unread.has('schema');
+    return { verified: unread.size === 0 ? options : undefined, naming: namingRead ? options : undefined };
   }
 
   /**
@@ -401,15 +419,16 @@ export class SequelizeCatalog {
    *
    * @param object 옵션 객체
    * @param key 옵션 이름
-   * @returns true·false·undefined(없거나 비리터럴)
+   * @returns true·false, 없으면 undefined, 읽지 못하면 null
    */
-  private booleanOption(object: ts.ObjectLiteralExpression, key: string): boolean | undefined {
+  private booleanOption(object: ts.ObjectLiteralExpression, key: string): boolean | undefined | null {
     const member = this.evaluator.propertyOf(object, key);
-    if (member === null || (member !== undefined && member.kind !== ts.SyntaxKind.TrueKeyword && member.kind !== ts.SyntaxKind.FalseKeyword)) {
+    if (member === undefined) return undefined;
+    if (member === null || (member.kind !== ts.SyntaxKind.TrueKeyword && member.kind !== ts.SyntaxKind.FalseKeyword)) {
       bump(this.counts.unreadableDeclarations, SEQUELIZE);
-      return undefined;
+      return null;
     }
-    return member === undefined ? undefined : member.kind === ts.SyntaxKind.TrueKeyword;
+    return member.kind === ts.SyntaxKind.TrueKeyword;
   }
 
   /**
@@ -417,12 +436,12 @@ export class SequelizeCatalog {
    *
    * @param object 옵션 객체
    * @param key 옵션 이름
-   * @returns 문자열·false·undefined
+   * @returns 문자열·false, 없거나 true면 undefined, 읽지 못하면 null
    */
-  private nameOrFalse(object: ts.ObjectLiteralExpression, key: string): string | false | undefined {
+  private nameOrFalse(object: ts.ObjectLiteralExpression, key: string): string | false | undefined | null {
     const member = this.evaluator.propertyOf(object, key);
-    if (member === undefined || member === null || member.kind === ts.SyntaxKind.TrueKeyword) return undefined;
-    if (member.kind === ts.SyntaxKind.FalseKeyword) return false;
+    if (member === undefined || member?.kind === ts.SyntaxKind.TrueKeyword) return undefined;
+    if (member?.kind === ts.SyntaxKind.FalseKeyword) return false;
     return this.stringOption(object, key);
   }
 
@@ -430,9 +449,9 @@ export class SequelizeCatalog {
    * `version` 옵션이다(문자열 이름 또는 true).
    *
    * @param object 옵션 객체
-   * @returns 이름·true·false·undefined
+   * @returns 이름·true·false, 없으면 undefined, 읽지 못하면 null
    */
-  private versionOption(object: ts.ObjectLiteralExpression): string | boolean | undefined {
+  private versionOption(object: ts.ObjectLiteralExpression): string | boolean | undefined | null {
     const member = this.evaluator.propertyOf(object, 'version');
     if (member?.kind === ts.SyntaxKind.TrueKeyword) return true;
     return this.nameOrFalse(object, 'version');
@@ -450,11 +469,14 @@ export class SequelizeCatalog {
     const target = targetExpression === undefined ? undefined : this.modelOf(targetExpression);
     if (source === undefined || target === undefined) return;
     const options = optionsExpression === undefined ? undefined : this.objectOf(optionsExpression);
-    const association = { call, source, target, options, as: options === undefined ? undefined : this.stringOption(options, 'as') };
+    const as = options === undefined ? undefined : this.stringOption(options, 'as');
+    const association = { call, source, target, options, as };
+    // 읽지 못한 `as`로는 기본 외래 키 이름을 만들지 않는다.
+    const aliased = (fallback: (alias: string | undefined) => string) => (): string | undefined => (as === null ? undefined : fallback(as));
     switch (callee.name.text) {
-      case 'belongsTo': this.addForeignKey(source, this.foreignKeyName(options, () => camelize(`${association.as ?? target.singular}_${target.primaryKey}`)), options, callee.name); break;
+      case 'belongsTo': this.addForeignKey(source, this.foreignKeyName(options, aliased((alias) => camelize(`${alias ?? target.singular}_${target.primaryKey}`))), options, callee.name); break;
       case 'hasMany': this.addForeignKey(target, this.foreignKeyName(options, () => camelize(`${source.singular}_${source.primaryKey}`)), options, callee.name); break;
-      case 'hasOne': this.addForeignKey(target, this.foreignKeyName(options, () => camelize(`${singularize(association.as ?? source.name)}_${source.primaryKey}`)), options, callee.name); break;
+      case 'hasOne': this.addForeignKey(target, this.foreignKeyName(options, aliased((alias) => camelize(`${singularize(alias ?? source.name)}_${source.primaryKey}`))), options, callee.name); break;
       default: this.addJunction(association, callee.name);
     }
   }
@@ -466,12 +488,15 @@ export class SequelizeCatalog {
    * @param fallback 기본 이름 계산
    * @returns 속성 이름 또는 undefined(비리터럴)
    */
-  private foreignKeyName(options: ts.ObjectLiteralExpression | undefined, fallback: () => string): string | undefined {
-    const member = options === undefined ? undefined : objectMember(options, 'foreignKey');
+  private foreignKeyName(options: ts.ObjectLiteralExpression | undefined, fallback: () => string | undefined): string | undefined {
+    const member = options === undefined ? undefined : this.evaluator.propertyOf(options, 'foreignKey');
     if (member === undefined) return fallback();
-    const value = this.evaluator.valueOf(member);
-    if (value.kind === 'string') return value.value;
-    if (value.kind === 'object') return this.stringOption(value.node, 'name') ?? this.stringOption(value.node, 'fieldName');
+    const value = member === null ? undefined : this.evaluator.valueOf(member);
+    if (value?.kind === 'string') return value.value;
+    if (value?.kind === 'object') {
+      const name = this.stringOption(value.node, 'name');
+      return name === undefined ? this.stringOption(value.node, 'fieldName') ?? undefined : name ?? undefined;
+    }
     bump(this.counts.unreadableDeclarations, SEQUELIZE);
     return undefined;
   }
@@ -487,8 +512,11 @@ export class SequelizeCatalog {
   private addForeignKey(owner: SequelizeModel, key: string | undefined, options: ts.ObjectLiteralExpression | undefined, node: ts.Node): void {
     if (key === undefined || owner.table.dynamic) return;
     const existing = owner.attributes.get(key);
-    const derived = this.define === undefined ? undefined : underscoredIf(key, owner.underscored);
-    const column = existing?.column ?? this.foreignKeyField(options, 'foreignKey') ?? derived;
+    // 이미 있는 속성의 컬럼을 확정하지 못했으면 연관 옵션·기본 이름으로 대체하지 않는다.
+    if (existing !== undefined && existing.column === undefined) return;
+    const derived = this.define === undefined || this.unverifiedModels.has(owner) ? undefined : underscoredIf(key, owner.underscored);
+    const field = existing === undefined ? this.foreignKeyField(options, 'foreignKey') : undefined;
+    const column = existing?.column ?? (field === null ? undefined : field ?? derived);
     if (column === undefined) return;
     if (existing === undefined) owner.attributes.set(key, { key, column, node });
     this.foreignKeys.push({ model: owner, key, column, node });
@@ -499,10 +527,11 @@ export class SequelizeCatalog {
    *
    * @param options 연관 옵션
    * @param key `foreignKey`·`otherKey`
-   * @returns 컬럼 이름 또는 undefined
+   * @returns 컬럼 이름, 없으면 undefined, 읽지 못하면 null
    */
-  private foreignKeyField(options: ts.ObjectLiteralExpression | undefined, key: string): string | undefined {
-    const member = options === undefined ? undefined : objectMember(options, key);
+  private foreignKeyField(options: ts.ObjectLiteralExpression | undefined, key: string): string | undefined | null {
+    const member = options === undefined ? undefined : this.evaluator.propertyOf(options, key);
+    if (member === null) return null;
     const value = member === undefined ? undefined : this.evaluator.valueOf(member);
     return value?.kind === 'object' ? this.stringOption(value.node, 'field') : undefined;
   }
@@ -515,20 +544,20 @@ export class SequelizeCatalog {
    */
   private addJunction(association: Association, node: ts.Node): void {
     const { source, target, options, as } = association;
-    const through = options === undefined ? undefined : objectMember(options, 'through');
+    const through = (options === undefined ? undefined : this.evaluator.propertyOf(options, 'through')) ?? undefined;
     const throughValue = through === undefined ? undefined : this.evaluator.valueOf(through);
     const throughName = throughValue?.kind === 'string' ? throughValue.value
-      : throughValue?.kind === 'object' ? this.stringOption(throughValue.node, 'model') : undefined;
+      : throughValue?.kind === 'object' ? this.stringOption(throughValue.node, 'model') ?? undefined : undefined;
     const isSelf = source === target;
     const foreignKey = this.foreignKeyName(options, () => camelize(`${source.singular}_${source.primaryKey}`));
-    const otherKey = this.otherKeyName(options, () => camelize(`${isSelf && as !== undefined ? singularize(as) : target.singular}_${target.primaryKey}`));
+    const otherKey = this.otherKeyName(options, () => (isSelf && as === null ? undefined : camelize(`${isSelf && typeof as === 'string' ? singularize(as) : target.singular}_${target.primaryKey}`)));
     const throughModel = throughName === undefined && through !== undefined ? this.modelOf(through) : undefined;
     if (throughModel !== undefined) {
       this.addForeignKey(throughModel, foreignKey, options, node);
       this.addForeignKey(throughModel, otherKey, undefined, node);
       return;
     }
-    if (throughName === undefined || this.define === undefined) {
+    if (throughName === undefined || this.define === undefined || this.unverifiedModels.has(source)) {
       bump(this.counts.unreadableDeclarations, SEQUELIZE);
       return;
     }
@@ -542,12 +571,12 @@ export class SequelizeCatalog {
    * @param fallback 기본 이름 계산
    * @returns 속성 이름 또는 undefined
    */
-  private otherKeyName(options: ts.ObjectLiteralExpression | undefined, fallback: () => string): string | undefined {
-    const member = options === undefined ? undefined : objectMember(options, 'otherKey');
+  private otherKeyName(options: ts.ObjectLiteralExpression | undefined, fallback: () => string | undefined): string | undefined {
+    const member = options === undefined ? undefined : this.evaluator.propertyOf(options, 'otherKey');
     if (member === undefined) return fallback();
-    const value = this.evaluator.valueOf(member);
-    if (value.kind === 'string') return value.value;
-    return value.kind === 'object' ? this.stringOption(value.node, 'name') : undefined;
+    const value = member === null ? undefined : this.evaluator.valueOf(member);
+    if (value?.kind === 'string') return value.value;
+    return value?.kind === 'object' ? this.stringOption(value.node, 'name') ?? undefined : undefined;
   }
 
   /**
@@ -563,7 +592,9 @@ export class SequelizeCatalog {
   private junctionDeclaration(association: Association, table: string, keys: readonly (string | undefined)[], node: ts.Node): ExtraDeclaration {
     const { source, options } = association;
     const inherited = source.options;
-    const timestamps = (options === undefined ? undefined : this.booleanOption(options, 'timestamps')) ?? this.define?.timestamps ?? true;
+    const ownTimestamps = options === undefined ? undefined : this.booleanOption(options, 'timestamps');
+    // 읽지 못한 `timestamps`는 켜진 것으로 추측하지 않는다(타임스탬프 컬럼을 내지 않는다).
+    const timestamps = ownTimestamps === null ? false : ownTimestamps ?? this.define?.timestamps ?? true;
     const junction: SequelizeModelOptions = { ...inherited, paranoid: false, timestamps, tableName: table };
     const columns = keys.filter((key): key is string => key !== undefined).map((key) => underscoredIf(key, junction.underscored));
     for (const [attribute] of timestampAttributes(junction)) columns.push(underscoredIf(attribute, junction.underscored));
@@ -584,23 +615,20 @@ export class SequelizeCatalog {
   }
 
   /**
-   * 옵션 객체의 문자열 속성이다. 비리터럴이면 계수한다.
+   * 옵션 객체의 문자열 속성이다. "없음"과 "읽지 못함"을 구분한다: 읽지 못한 명시 이름을 기본 이름으로 대체하면 없는
+   * 테이블·컬럼을 정적 사실로 내게 된다.
    *
    * @param object 옵션 객체
    * @param key 속성 이름
-   * @returns 문자열 또는 undefined
+   * @returns 문자열, 속성이 없으면 undefined, 읽지 못하면(비리터럴·가려진 스프레드·바뀌는 객체) null(계수한다)
    */
-  private stringOption(object: ts.ObjectLiteralExpression, key: string): string | undefined {
+  private stringOption(object: ts.ObjectLiteralExpression, key: string): string | undefined | null {
     const member = this.evaluator.propertyOf(object, key);
     if (member === undefined) return undefined;
     const value = member === null ? undefined : this.evaluator.valueOf(member);
-    if (value === undefined) {
-      bump(this.counts.unreadableDeclarations, SEQUELIZE);
-      return undefined;
-    }
-    if (value.kind === 'string') return value.value;
+    if (value?.kind === 'string') return value.value;
     bump(this.counts.unreadableDeclarations, SEQUELIZE);
-    return undefined;
+    return null;
   }
 }
 
@@ -610,7 +638,29 @@ interface Association {
   readonly source: SequelizeModel;
   readonly target: SequelizeModel;
   readonly options: ts.ObjectLiteralExpression | undefined;
-  readonly as: string | undefined;
+  /** 별칭(`as`)이다. 읽지 못하면 null이다. */
+  readonly as: string | undefined | null;
+}
+
+/** 옵션 객체 하나를 읽은 결과다. */
+interface ReadOptions {
+  /** 모든 이름 옵션을 읽었을 때의 옵션이다. 하나라도 읽지 못했으면 undefined다. */
+  readonly verified: SequelizeModelOptions | undefined;
+  /** `tableName`·`schema`를 읽었을 때의 옵션이다(명시 테이블 이름만 정하는 데 쓴다). 읽지 못했으면 undefined다. */
+  readonly naming: SequelizeModelOptions | undefined;
+}
+
+/**
+ * 읽은 옵션 값에서 "읽지 못함"(null)을 걸러 내고 그 키를 적는다.
+ *
+ * @param value 옵션 값(읽지 못하면 null)
+ * @param key 옵션 이름
+ * @param unread 읽지 못한 옵션 이름(추가된다)
+ * @returns 값 또는 undefined
+ */
+function known<T>(value: T | undefined | null, key: string, unread: Set<string>): T | undefined {
+  if (value === null) unread.add(key);
+  return value ?? undefined;
 }
 
 /**

@@ -749,7 +749,14 @@ For the project root, every directory with a `prisma.config.*` file, and every p
    older; Prisma 7 no longer reads it.
 
 A non-literal config value (`path.join(...)`, environment variables) is not guessed:
-`unresolved-prisma-config:`. A configured path that does not exist: `missing-prisma-schemas:`.
+`unresolved-prisma-config:`. The same holds for a config passed through any call other than
+`defineConfig` imported from `prisma/config` (or `@prisma/config`), and for a config object
+that is changed after its declaration (`c.schema = …`, `Object.assign(c, …)`) or handed to other
+code. A configured path that does not exist: `missing-prisma-schemas:`.
+
+Each schema root is judged on its own. A `mongodb` schema in one package does not remove the
+facts of a SQL schema in another, and `previewFeatures = ["typedSql"]` in one schema does not
+make tsograph read another schema's `sql/` folder.
 
 ### Prisma naming rules
 
@@ -771,7 +778,7 @@ Verified against Prisma's source for the pinned versions (prisma-engines at the 
   schema of model `A`. Names longer than 63 characters are emitted as dynamic (identifier
   truncation is not guessed). Native Prisma 8 PSL has no implicit many-to-many.
 - **Not emitted**: relation fields, `@ignore` fields, `@@ignore` models (absent from the client),
-  composite `type` blocks, and every model when the datasource provider is `mongodb`
+  composite `type` blocks, and every model of a schema whose datasource provider is `mongodb`
   (`non-relational-stores:`). `Unsupported("…")` fields are columns and are emitted.
 - **Client delegate**: the model name with its first character lowercased (`uncapitalize`);
   the exact model name is accepted too, as the runtime also exposes it.
@@ -875,6 +882,15 @@ Naming rules, sources, and the naming oracle are documented in Korean in
   annotations and their members, decorators, callback parameters, imports and CommonJS
   `require`/`module.exports`). The phase is skipped when no source imports a supported package or
   mentions `D1Database`.
+- **One value or dynamic.** A name is static only when every path gives the same value: both
+  branches of a condition, every `return`, and the initializer plus every assignment of a `let`
+  (`a ? 'x_archive' : 'x_live'` and `let t = 'one'; t = 'two'` are dynamic; `sql += ' JOIN …'`
+  makes the call argument dynamic). A property of an object changed after its declaration
+  (`T.u = 'b'`, `Object.assign(T, …)`) is not read from the literal. `env.TABLE ?? 'defaults'`
+  is dynamic because the left side is unknown. A TypeORM or Sequelize name option that is present
+  but unreadable (`{ name: process.env.COL }`, `{ tableName: process.env.T }`, a changed options
+  object) is never replaced by the default name: the table becomes dynamic, the column is omitted,
+  and `orm-naming-unverified:` and `unreadable-orm-declarations:` report it.
 - **Drizzle** (drizzle-orm 0.45.3): table names as written (`pgTable`, `sqliteTable`, `mysqlTable`,
   views, `pgSchema().table`, statically computable `pgTableCreator`); column = builder name, else
   the object key converted by the `casing` option (`snake_case`/`camelCase`) only when every
