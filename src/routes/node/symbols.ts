@@ -228,12 +228,13 @@ function isLocalRequire(identifier: ts.Identifier): boolean {
 }
 
 /**
- * 문장이 `require`라는 이름의 지역 바인딩을 선언하는지 본다(`createRequire()`로 만든 로더는 제외).
+ * 문장이 `require`라는 이름의 지역 바인딩을 선언하는지 본다(`createRequire()`로 만든 로더와 `declare` 선언은 제외).
  *
  * @param statement 문장
  * @returns 선언하면 true
  */
 function declaresLocalRequire(statement: ts.Statement): boolean {
+  if (isAmbient(statement)) return false;
   if ((ts.isFunctionDeclaration(statement) || ts.isClassDeclaration(statement)) && statement.name?.text === 'require') return true;
   if (ts.isImportDeclaration(statement)) {
     const clause = statement.importClause;
@@ -242,6 +243,17 @@ function declaresLocalRequire(statement: ts.Statement): boolean {
   }
   if (!ts.isVariableStatement(statement)) return false;
   return statement.declarationList.declarations.some((declaration) => bindsName(declaration.name, 'require') && !isCreateRequireCall(declaration.initializer));
+}
+
+/**
+ * 문장이 `declare`로 타입만 알리는 선언인지 본다. `declare const require: any`는 값을 만들지 않고 런타임의 CommonJS 로더에
+ * 타입을 붙일 뿐이라 지역 바인딩이 아니다.
+ *
+ * @param statement 문장
+ * @returns ambient 선언이면 true
+ */
+function isAmbient(statement: ts.Statement): boolean {
+  return ts.canHaveModifiers(statement) && ts.getModifiers(statement)?.some((modifier) => modifier.kind === ts.SyntaxKind.DeclareKeyword) === true;
 }
 
 /**

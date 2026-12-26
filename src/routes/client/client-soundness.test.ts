@@ -123,6 +123,8 @@ test('매개변수·지역 선언으로 가린 require는 패키지 로더로 �
   // 진짜 CommonJS 로더와 `createRequire()`로 만든 로더는 그대로 알아본다.
   assert.deepEqual(await scanCalls({ 'src/a.cjs': "const axios = require('axios');\naxios.get('/real');\n" }), [['/real', 'GET', 'root']]);
   assert.deepEqual(await scanCalls({ 'src/a.mjs': "import { createRequire } from 'node:module';\nconst require = createRequire(import.meta.url);\nconst axios = require('axios');\naxios.get('/created');\n" }), [['/created', 'GET', 'root']]);
+  // `declare const require`는 값을 만들지 않고 런타임 로더에 타입만 붙인다.
+  assert.deepEqual(await scanCalls({ 'src/a.ts': "declare const require: any;\nconst axios = require('axios');\naxios.get('/ambient');\nexport {};\n" }), [['/ambient', 'GET', 'root']]);
 });
 
 test('fetch 옵션이 __proto__로 물려받을 수 있으면 method를 GET으로 확정하지 않는다', async () => {
