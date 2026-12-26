@@ -78,3 +78,44 @@ test('선언 뒤에 바뀌거나 다른 곳으로 넘어간 설정 객체는 리
     "module.exports = { schema: 'old.prisma' };\ndelete module.exports.schema;\n",
   ]) assert.deepEqual(readPrismaConfig('prisma.config.cjs', text).schema, unresolved, text);
 });
+
+test('파일이 선언한 require는 설정 모듈의 로더로 보지 않는다', () => {
+  const unresolved = { kind: 'unresolved' };
+  const literal = { kind: 'literal', value: 'old.prisma' };
+  const use = "const { defineConfig } = require('prisma/config');\nexport default defineConfig({ schema: 'old.prisma' });\n";
+  // 실제 모듈의 export는 `live.prisma`다(재검토 H10). 예전에는 `require('prisma/config')`라는 글자만 보고 `old.prisma`를 골랐다.
+  for (const shadow of [
+    "const require = () => ({ defineConfig: (c) => ({ ...c, schema: 'live.prisma' }) });",
+    "function require() { return { defineConfig: (c) => ({ ...c, schema: 'live.prisma' }) }; }",
+    "import require from './loader.js';",
+    "import { load as require } from './loader.js';",
+    // 이름만 같은 프로젝트 함수가 만든 `require`도 로더가 아니다.
+    "function createRequire() { return () => ({ defineConfig: (c) => ({ ...c, schema: 'live.prisma' }) }); }\nconst require = createRequire();",
+    "import { createRequire } from './loader.js';\nconst require = createRequire(import.meta.url);",
+    // 로더로 만든 뒤 다시 대입한 `require`와 선언 없이 덮어쓴 전역 `require`도 로더가 아니다.
+    "import { createRequire } from 'node:module';\nlet require = createRequire(import.meta.url);\nrequire = () => ({ defineConfig: (c) => ({ ...c, schema: 'live.prisma' }) });",
+    "require = () => ({ defineConfig: (c) => ({ ...c, schema: 'live.prisma' }) });",
+    "({ require } = { require: () => ({ defineConfig: (c) => ({ ...c, schema: 'live.prisma' }) }) });",
+  ]) assert.deepEqual(readPrismaConfig('prisma.config.mjs', `${shadow}\n${use}`), { schema: unresolved, typedSqlPath: unresolved }, shadow);
+  assert.deepEqual(readPrismaConfig('prisma.config.mjs', `const require = () => ({ defineConfig: (c) => ({ schema: 'live.prisma' }) });\nexport default require('prisma/config').defineConfig({ schema: 'old.prisma' });\n`).schema, unresolved);
+  // Node의 `createRequire()`로 만든 로더와 선언하지 않은 CommonJS `require`는 그대로 읽는다.
+  for (const loader of ["import { createRequire } from 'node:module';\nconst require = createRequire(import.meta.url);", "import { createRequire } from 'module';\nconst require = createRequire(import.meta.url);", '']) {
+    assert.deepEqual(readPrismaConfig('prisma.config.mjs', `${loader}\n${use}`).schema, literal, loader);
+  }
+});
+
+test('구조 분해 대입의 대상으로 쓴 설정 속성은 쓰기다', () => {
+  const unresolved = { kind: 'unresolved' };
+  // 실제 모듈의 export는 `live.prisma`다(재검토 H10). 예전에는 `c.schema`를 속성 읽기로 세어 `old.prisma`를 골랐다.
+  for (const write of [
+    "({ schema: c.schema } = { schema: 'live.prisma' });",
+    "[c.schema] = ['live.prisma'];",
+    "({ nested: { schema: c.schema } } = { nested: { schema: 'live.prisma' } });",
+    "({ schema: c.schema = 'live.prisma' } = {});",
+    "({ ...c.typedSql } = { path: 'live' });",
+    "for (c.schema of ['live.prisma']) {}",
+  ]) assert.deepEqual(readPrismaConfig('prisma.config.mjs', `const c = { schema: 'old.prisma', typedSql: { path: 'sql' } };\n${write}\nexport default c;\n`), { schema: unresolved, typedSqlPath: unresolved }, write);
+  assert.deepEqual(readPrismaConfig('prisma.config.cjs', "module.exports = { schema: 'old.prisma' };\n({ schema: module.exports.schema } = { schema: 'live.prisma' });\n").schema, unresolved);
+  // 대입의 오른쪽에서 읽기만 하는 속성은 그대로다.
+  assert.deepEqual(readPrismaConfig('prisma.config.mjs', "const c = { schema: 'old.prisma' };\nconst copy = {};\n({ schema: copy.schema } = { schema: c.schema });\nexport default c;\n").schema, { kind: 'literal', value: 'old.prisma' });
+});

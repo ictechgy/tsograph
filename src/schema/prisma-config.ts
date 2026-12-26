@@ -8,7 +8,9 @@
  *
  * 인자를 그대로 돌려주는 호출은 `prisma/config`(또는 그것이 다시 내보내는 `@prisma/config`)에서 가져온
  * `defineConfig`뿐이다. 프로젝트 함수(`adjust({...})`)는 다른 객체를 돌려줄 수 있어 풀지 않는다. 설정 객체를 담은
- * const의 속성을 뒤에서 바꾸거나(`c.schema = …`) 다른 곳에 넘기면 리터럴의 값을 믿지 않는다.
+ * const의 속성을 뒤에서 바꾸거나(`c.schema = …`, 구조 분해 대입 `({ schema: c.schema } = …)`) 다른 곳에 넘기면 리터럴의 값을
+ * 믿지 않는다. `require('prisma/config')`는 파일이 `require`라는 이름을 따로 선언하지 않을 때만(Node의 `createRequire()`로 만든
+ * 로더 제외) 설정 모듈이다.
  */
 
 import ts from 'typescript';
@@ -197,7 +199,100 @@ function requiredNames(declaration: ts.VariableDeclaration, name: string): strin
 function requiredConfigModule(call: ts.CallExpression): boolean {
   const [argument] = call.arguments;
   return ts.isIdentifier(call.expression) && call.expression.text === 'require' && call.arguments.length === 1
-    && argument !== undefined && ts.isStringLiteralLike(argument) && CONFIG_MODULES.has(argument.text);
+    && argument !== undefined && ts.isStringLiteralLike(argument) && CONFIG_MODULES.has(argument.text)
+    && requireIsLoader(call.getSourceFile());
+}
+
+/** 파일 → 그 파일의 `require`가 CommonJS 로더인지 메모다. */
+const requireLoaderMemo = new WeakMap<ts.SourceFile, boolean>();
+
+/** Node의 `createRequire`를 내보내는 모듈 지정자다. */
+const NODE_MODULE_SPECIFIERS: ReadonlySet<string> = new Set(['module', 'node:module']);
+
+/**
+ * 파일 안의 `require`가 CommonJS 로더인지 본다. 파일이 `require`라는 이름을 선언하면(변수·함수·매개변수·import, 어느 스코프든)
+ * `require('prisma/config')`가 설정 모듈을 준다고 증명하지 못한다 — `const require = () => ({ defineConfig: (c) => ({ ...c,
+ * schema: 'live.prisma' }) })` 같은 지역 함수일 수 있다. `module`·`node:module`의 `createRequire(…)`로 만든 것만 로더로 둔다.
+ *
+ * @param sourceFile 소스 파일
+ * @returns 로더면 true
+ */
+function requireIsLoader(sourceFile: ts.SourceFile): boolean {
+  const known = requireLoaderMemo.get(sourceFile);
+  if (known !== undefined) return known;
+  const loader = bindingNames(sourceFile, 'require').every((name) => isCreateRequireBinding(name, sourceFile))
+    && !isReassignedName(sourceFile, 'require');
+  requireLoaderMemo.set(sourceFile, loader);
+  return loader;
+}
+
+/**
+ * 파일에서 그 이름을 선언하는 식별자를 모은다(변수·구조 분해·매개변수·함수·클래스·import, 모든 스코프).
+ *
+ * @param sourceFile 소스 파일
+ * @param text 이름
+ * @returns 선언 이름 식별자
+ */
+function bindingNames(sourceFile: ts.SourceFile, text: string): ts.Identifier[] {
+  const found: ts.Identifier[] = [];
+  const visit = (node: ts.Node): void => {
+    if (ts.isIdentifier(node) && node.text === text && isBindingName(node)) found.push(node);
+    ts.forEachChild(node, visit);
+  };
+  visit(sourceFile);
+  return found;
+}
+
+/**
+ * 파일이 그 이름에 다시 대입하는지 본다(`require = …`, `({ require } = …)`, `for (require of …)`). 선언이 없는 전역
+ * `require`도 대입하면 로더가 아닐 수 있다.
+ *
+ * @param sourceFile 소스 파일
+ * @param text 이름
+ * @returns 대입하면 true
+ */
+function isReassignedName(sourceFile: ts.SourceFile, text: string): boolean {
+  let found = false;
+  const visit = (node: ts.Node): void => {
+    if (found) return;
+    if (ts.isIdentifier(node) && node.text === text) {
+      found = ts.isShorthandPropertyAssignment(node.parent) ? isAssignmentTarget(node.parent.parent) : isAssignmentTarget(node);
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sourceFile);
+  return found;
+}
+
+/**
+ * 식별자가 이름을 선언하는 자리인지 본다.
+ *
+ * @param node 식별자
+ * @returns 선언 이름이면 true
+ */
+function isBindingName(node: ts.Identifier): boolean {
+  const parent = node.parent;
+  if (ts.isVariableDeclaration(parent) || ts.isParameter(parent) || ts.isBindingElement(parent)) return parent.name === node;
+  if (ts.isFunctionDeclaration(parent) || ts.isFunctionExpression(parent) || ts.isClassDeclaration(parent) || ts.isClassExpression(parent)) return parent.name === node;
+  return (ts.isImportClause(parent) || ts.isImportSpecifier(parent) || ts.isNamespaceImport(parent) || ts.isImportEqualsDeclaration(parent)) && parent.name === node;
+}
+
+/**
+ * `require` 선언이 `const require = createRequire(…)`이고 그 `createRequire`가 `module`·`node:module`에서 가져온 유일한
+ * 바인딩인지 본다.
+ *
+ * @param name `require` 선언 이름
+ * @param sourceFile 소스 파일
+ * @returns 맞으면 true
+ */
+function isCreateRequireBinding(name: ts.Identifier, sourceFile: ts.SourceFile): boolean {
+  const declaration = name.parent;
+  const initializer = ts.isVariableDeclaration(declaration) && declaration.initializer !== undefined ? unwrap(declaration.initializer) : undefined;
+  if (initializer === undefined || !ts.isCallExpression(initializer) || !ts.isIdentifier(initializer.expression) || initializer.expression.text !== 'createRequire') return false;
+  const [only, ...others] = bindingNames(sourceFile, 'createRequire');
+  if (only === undefined || others.length > 0 || !ts.isImportSpecifier(only.parent)) return false;
+  const specifier = only.parent.parent.parent.parent.moduleSpecifier;
+  return (only.parent.propertyName ?? only.parent.name).text === 'createRequire' && ts.isStringLiteralLike(specifier) && NODE_MODULE_SPECIFIERS.has(specifier.text);
 }
 
 /**
@@ -243,11 +338,31 @@ function isValueUse(node: ts.Identifier): boolean {
 function isPlainRead(node: ts.Identifier): boolean {
   let top: ts.Expression = node;
   while ((ts.isPropertyAccessExpression(top.parent) || ts.isElementAccessExpression(top.parent)) && top.parent.expression === top) top = top.parent;
-  if (top === node) return false;
+  if (top === node || isAssignmentTarget(top)) return false;
   const parent = top.parent;
-  if (ts.isBinaryExpression(parent) && parent.left === top && parent.operatorToken.kind >= ts.SyntaxKind.FirstAssignment && parent.operatorToken.kind <= ts.SyntaxKind.LastAssignment) return false;
   if (ts.isDeleteExpression(parent) || ts.isPrefixUnaryExpression(parent) || ts.isPostfixUnaryExpression(parent)) return false;
   return !(ts.isCallExpression(parent) && parent.expression === top);
+}
+
+/**
+ * 식이 대입의 왼쪽인지 본다: `x.a = …`·복합 대입의 왼쪽, `for (x.a of …)`의 대상, 그리고 구조 분해 대입 패턴 안의 대상
+ * (`({ schema: x.a } = …)`, `[x.a] = …`, 기본값 `{ k: x.a = 1 }`, 나머지 `...x.a`)이다.
+ *
+ * @param expression 식
+ * @returns 대입 대상이면 true
+ */
+function isAssignmentTarget(expression: ts.Node): boolean {
+  for (let current = expression; ; ) {
+    const parent = current.parent;
+    if (ts.isBinaryExpression(parent)) {
+      const operator = parent.operatorToken.kind;
+      return parent.left === current && operator >= ts.SyntaxKind.FirstAssignment && operator <= ts.SyntaxKind.LastAssignment;
+    }
+    if (ts.isForOfStatement(parent) || ts.isForInStatement(parent)) return parent.initializer === current;
+    if (ts.isParenthesizedExpression(parent) || ts.isNonNullExpression(parent) || ts.isArrayLiteralExpression(parent) || ts.isSpreadElement(parent)) current = parent;
+    else if ((ts.isPropertyAssignment(parent) && parent.initializer === current) || ts.isSpreadAssignment(parent)) current = parent.parent;
+    else return false;
+  }
 }
 
 /**
@@ -264,6 +379,8 @@ function hasExportMemberWrites(sourceFile: ts.SourceFile): boolean {
     if (ts.isBinaryExpression(node) && node.operatorToken.kind >= ts.SyntaxKind.FirstAssignment && node.operatorToken.kind <= ts.SyntaxKind.LastAssignment) {
       found = isExportMember(node.left);
     } else if (ts.isDeleteExpression(node)) found = isExportMember(node.expression);
+    // 구조 분해 대입의 대상으로 쓴 멤버(`({ schema: module.exports.schema } = …)`)도 쓰기다.
+    else if ((ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) && isAssignmentTarget(node)) found = isExportMember(node);
     else if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) && OBJECT_MUTATORS.has(node.expression.name.text)) {
       const [first] = node.arguments;
       found = first !== undefined && isExportsObject(unwrap(first));

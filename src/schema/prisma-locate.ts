@@ -30,7 +30,12 @@ export interface SchemaRoot {
   readonly rootDirectory: string;
   /** 설정의 TypedSQL 경로(절대) 또는 기본값을 쓰라는 undefined, 읽지 못하면 'unresolved'다. */
   readonly typedSqlDirectory: string | 'unresolved' | undefined;
+  /** 이 스키마를 찾은 기준 디렉터리(프로젝트 루트·설정·Prisma에 의존하는 package.json의 디렉터리, 정렬됨)다. */
+  readonly baseDirectories: readonly string[];
 }
+
+/** 기준 디렉터리 하나에서 찾은 스키마다(어느 기준에서 찾았는지는 모은 뒤에 붙인다). */
+type LocatedSchema = Omit<SchemaRoot, 'baseDirectories'>;
 
 /** 스키마 탐색 결과와 공백 계수다. */
 export interface SchemaLocation {
@@ -61,14 +66,17 @@ export interface LocateInput {
  */
 export function locatePrismaSchemas(input: LocateInput): SchemaLocation {
   const state = { unresolvedConfigs: 0, missingSchemas: 0 };
-  const roots = new Map<string, SchemaRoot>();
+  const roots = new Map<string, { readonly schema: LocatedSchema; readonly bases: string[] }>();
   for (const base of baseDirectories(input)) {
-    const root = locateInBase(base, input, state);
-    if (root !== undefined && !roots.has(root.rootDirectory + '\u0000' + root.files.join('\u0000'))) {
-      roots.set(root.rootDirectory + '\u0000' + root.files.join('\u0000'), root);
-    }
+    const schema = locateInBase(base, input, state);
+    if (schema === undefined) continue;
+    const key = schema.rootDirectory + '\u0000' + schema.files.join('\u0000');
+    const known = roots.get(key);
+    // 같은 스키마를 여러 기준에서 찾으면(루트 설정과 패키지 의존) 그 기준을 모두 적는다: 소유 범위 판정에 쓴다.
+    if (known === undefined) roots.set(key, { schema, bases: [base] });
+    else known.bases.push(base);
   }
-  return { roots: [...roots.values()], ...state };
+  return { roots: [...roots.values()].map(({ schema, bases }) => ({ ...schema, baseDirectories: bases })), ...state };
 }
 
 /** 탐색 중 누적하는 계수다. */
@@ -118,7 +126,7 @@ function dependsOnPrisma(path: string, reader: ProjectReader): boolean {
  * @param state 계수(갱신된다)
  * @returns 스키마 루트 또는 undefined
  */
-function locateInBase(base: string, input: LocateInput, state: LocateState): SchemaRoot | undefined {
+function locateInBase(base: string, input: LocateInput, state: LocateState): LocatedSchema | undefined {
   const configPath = PRISMA_CONFIG_CANDIDATES.map((candidate) => join(base, candidate))
     .find((candidate) => input.paths.kind(candidate) === 'file');
   if (configPath !== undefined) {
@@ -163,7 +171,7 @@ function defaultSchema(
   typedSql: string | 'unresolved' | undefined,
   input: LocateInput,
   state: LocateState,
-): SchemaRoot | undefined {
+): LocatedSchema | undefined {
   const manifestSchema = legacyManifestSchema(base, input);
   if (manifestSchema !== undefined) return schemaAt(resolve(base, manifestSchema), typedSql, state, input.paths);
   for (const candidate of [join(base, 'schema.prisma'), join(base, 'prisma', 'schema.prisma')]) {
@@ -207,7 +215,7 @@ function schemaAt(
   typedSql: string | 'unresolved' | undefined,
   state: LocateState,
   paths: LinkFreePaths,
-): SchemaRoot | undefined {
+): LocatedSchema | undefined {
   const kind = schemaPathKind(path, paths);
   if (kind === 'symlink') return undefined;
   if (kind === 'file') return { files: [path], rootDirectory: dirname(path), typedSqlDirectory: typedSql };

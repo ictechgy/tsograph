@@ -63,6 +63,8 @@ export interface UsageRecordOptions {
   readonly preconsumed?: ReadonlySet<ts.Node> | undefined;
   /** 스캔이 읽을 출처 표다. 기본은 고정점 표(`provenance.knowledge`)다. */
   readonly knowledge?: ProjectKnowledge;
+  /** 이 파일이 속한 패키지의 스키마 이름 표다. 합친 표에서 delegate 이름이 여러 스키마에 걸릴 때만 쓴다. */
+  readonly ownCatalog?: PrismaCatalog | undefined;
 }
 
 /**
@@ -85,7 +87,7 @@ export function recordUsage(
   const target: FactTarget = { add: (input) => { facts.push(input); } };
   const knowledge = options.knowledge ?? provenance.knowledge;
   const { reads } = knowledge.record(() => {
-    new ClientUsageScanner(module, provenance.analyze(module, knowledge), catalog, target, counts, options.preconsumed).scan();
+    new ClientUsageScanner(module, provenance.analyze(module, knowledge), catalog, target, counts, options.preconsumed, options.ownCatalog).scan();
   });
   return { facts, counts, reads };
 }
@@ -136,6 +138,8 @@ export class ClientUsageScanner {
   private readonly builder: ScopeBuilder;
   /** 스키마 이름 표(없으면 모든 delegate가 미해석)다. */
   private readonly catalog: PrismaCatalog | undefined;
+  /** 이 파일이 속한 패키지의 스키마 이름 표다(없으면 합친 표만 본다). */
+  private readonly ownCatalog: PrismaCatalog | undefined;
   /** delegate 접근을 사실로 낼지 여부다. 비관계(MongoDB) 스키마면 끈다. */
   private readonly emitsDelegates: boolean;
   /** 사실 수집기(또는 스캔 기록)다. */
@@ -163,6 +167,7 @@ export class ClientUsageScanner {
    * @param sink 사실 수집기(또는 스캔 기록)
    * @param counts 계수
    * @param preconsumed ORM·드라이버 게이트가 먼저 읽은 노드
+   * @param ownCatalog 이 파일이 속한 패키지의 스키마 이름 표
    */
   constructor(
     module: SourceModule,
@@ -171,12 +176,14 @@ export class ClientUsageScanner {
     sink: FactTarget,
     counts: UsageCounts,
     preconsumed: ReadonlySet<ts.Node> = new Set(),
+    ownCatalog?: PrismaCatalog,
   ) {
     this.module = module;
     this.moduleScope = analysis.scope;
     this.evaluator = analysis.evaluator;
     this.builder = analysis.builder;
     this.catalog = catalog === 'non-relational' ? undefined : catalog;
+    this.ownCatalog = ownCatalog;
     this.emitsDelegates = catalog !== 'non-relational';
     this.sink = sink;
     this.counts = counts;
@@ -355,7 +362,24 @@ export class ClientUsageScanner {
       this.emitDelegate(access, name, nameNode);
       return;
     }
-    if (this.catalog?.delegates.get(name) !== undefined && isOperationCall(access)) this.counts.unresolvedReceivers++;
+    if (isCatalogModel(this.delegateOf(name)) && isOperationCall(access)) this.counts.unresolvedReceivers++;
+  }
+
+  /**
+   * delegate 이름의 모델을 찾는다. 합친 표에서 그 이름이 여러 스키마에 걸려 정해지지 않으면, 이 파일이 속한 패키지의
+   * 스키마로 좁힌다(다른 패키지의 클라이언트가 이 파일에 닿지 않을 때만 그 표가 주어진다). 예전에는 PostgreSQL 패키지와
+   * MongoDB 패키지가 같은 모델 이름을 쓰면 SQL 쪽 사용 사실이 dynamic 하나로 줄었다.
+   *
+   * @param name delegate 이름
+   * @returns 모델, 모르면 undefined, SQL 관계가 아닌 스키마의 delegate면 `'non-relational'`
+   */
+  private delegateOf(name: string): CatalogModel | undefined | 'non-relational' {
+    const merged = this.catalog?.delegates.get(name);
+    if (merged !== undefined) return merged;
+    if (this.catalog?.delegates.has(name) === true && this.ownCatalog !== undefined) {
+      return this.ownCatalog.schemas.nonRelational > 0 ? 'non-relational' : this.ownCatalog.delegates.get(name);
+    }
+    return this.catalog?.nonRelationalDelegates.has(name) === true ? 'non-relational' : undefined;
   }
 
   /**
@@ -366,9 +390,9 @@ export class ClientUsageScanner {
    * @param nameNode 위치 노드
    */
   private emitDelegate(access: ts.Expression, name: string, nameNode: ts.Node): void {
-    const model = this.catalog?.delegates.get(name);
-    // 다른 패키지의 MongoDB 스키마 모델이다: SQL 관계가 아니라 사실로 내지 않는다(limitation이 스키마 수로 알린다).
-    if (model === undefined && this.catalog?.nonRelationalDelegates.has(name) === true) return;
+    const model = this.delegateOf(name);
+    // MongoDB 스키마의 모델이다: SQL 관계가 아니라 사실로 내지 않는다(limitation이 스키마 수로 알린다).
+    if (model === 'non-relational') return;
     if (model === undefined) {
       this.counts.unknownDelegates++;
       this.emitDynamic(access, nameNode);
@@ -547,7 +571,8 @@ export class ClientUsageScanner {
     if (!ts.isPropertyAccessExpression(inner) && !ts.isElementAccessExpression(inner)) return undefined;
     const name = ts.isPropertyAccessExpression(inner) ? inner.name.text : staticElementName(inner);
     if (name === undefined || this.kindOf(inner.expression, context).kind !== 'client') return undefined;
-    return this.catalog?.delegates.get(name);
+    const model = this.delegateOf(name);
+    return isCatalogModel(model) ? model : undefined;
   }
 
   /**
@@ -772,4 +797,14 @@ function isModuleSpecifier(node: ts.Node): boolean {
   if (ts.isLiteralTypeNode(parent)) return true;
   return ts.isCallExpression(parent) && (parent.expression.kind === ts.SyntaxKind.ImportKeyword
     || (ts.isIdentifier(parent.expression) && parent.expression.text === 'require'));
+}
+
+/**
+ * delegate 조회 결과가 모델인지 본다.
+ *
+ * @param value 조회 결과
+ * @returns 모델이면 true
+ */
+function isCatalogModel(value: CatalogModel | undefined | 'non-relational'): value is CatalogModel {
+  return value !== undefined && value !== 'non-relational';
 }

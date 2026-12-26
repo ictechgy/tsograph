@@ -79,6 +79,18 @@
   `orm-naming-unverified:`를 남긴다. 바뀌는 동작: `new DataSource(loadOptions())`·`new Sequelize(config)`처럼 옵션 자리의 값을
   객체로 읽지 못하는 프로젝트는 기본 이름을 정적 사실로 내지 않는다(`process.env.X`·문자열 리터럴 같은 연결 문자열 인자와 옵션이
   없는 생성자는 그대로다).
+- schema(Prisma): `prisma.config`에서 가려진 `require`와 구조 분해 대입 쓰기를 놓쳐 실제와 다른 스키마를 읽던 문제를 고쳤다
+  (재검토 H10). `const require = () => ({ defineConfig: (c) => ({ ...c, schema: 'live.prisma' }) }); const { defineConfig } =
+  require('prisma/config'); export default defineConfig({ schema: 'old.prisma' })`와 `const c = { schema: 'old.prisma' };
+  ({ schema: c.schema } = { schema: 'live.prisma' }); export default c`가 `old.prisma`를 읽었다. 이제 파일이 `require`를
+  선언하면(변수·함수·매개변수·import, `module`·`node:module`의 `createRequire`로 만든 것은 제외) `require('prisma/config')`를
+  설정 모듈로 보지 않고, 구조 분해 대입·`for…of`/`for…in`의 대상인 속성 접근을 쓰기로 센다. 둘 다 `unresolved-prisma-config:`다.
+- schema(Prisma): 두 패키지의 스키마가 같은 모델 이름을 쓰면 SQL 쪽 delegate 사용이 dynamic 하나로 줄던 문제를 고쳤다
+  (재검토 H11). PostgreSQL 패키지와 MongoDB 패키지가 모두 `Order`를 가지면 SQL 패키지의
+  `prisma.order.findMany({ select: { id: true } })`가 `Order`·`Order.id` 대신 dynamic `prisma.order`였다. 이제 합친 이름 표에서
+  delegate 이름이 여러 스키마에 걸리면 파일이 속한 패키지(스키마를 찾은 디렉터리 중 가장 깊은 곳)의 스키마로 정한다. 다른
+  패키지 밖의 소스가 그 패키지 안을 가져오거나(상대·`paths` import, package.json 이름, generator output) 다른 스키마의
+  generator output을 읽지 못하면 좁히지 않고 dynamic으로 둔다. MongoDB 패키지 안의 같은 호출은 사실로 내지 않는다.
 - routes(Fastify): 최상위 `await` 뒤에 쓴 skip-override를 그보다 앞선 등록에 소급해 접두사 없는 경로로 확정하던 문제를 고쳤다
   (재검토 H4). `app.register(routes, { prefix: '/v1' }); await app.ready(); fp(routes);`는 `ready()`에서 플러그인이 캡슐화된 채
   실행돼 `/v1/x`인데 `/x`를 냈다(`routes[Symbol.for('skip-override')] = true`도 같다). 이제 `await` 뒤의 쓰기는 같은 파일의 모듈

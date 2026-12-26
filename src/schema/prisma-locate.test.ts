@@ -292,3 +292,53 @@ test('서로 다른 패키지의 스키마는 provider와 TypedSQL 활성화를 
   assert.deepEqual(typed('"typedSql"').map((line) => line.split(' ')[1]), ['Mine']);
   assert.deepEqual(typed(''), []);
 });
+
+test('두 패키지의 스키마가 같은 모델 이름을 쓰면 파일이 속한 패키지의 스키마로 delegate를 정한다', () => {
+  const manifest = (name: string): string => JSON.stringify({ name, dependencies: { prisma: '6.5.0', '@prisma/client': '6.5.0' } });
+  const datasource = (provider: string): string => `datasource db {\n  provider = "${provider}"\n}\n`;
+  const usage = (specifier: string): string =>
+    `import { PrismaClient } from '${specifier}';\nconst prisma = new PrismaClient();\nexport async function run() { await prisma.order.findMany({ select: { id: true } }); }\n`;
+  const sqlPackage = {
+    'package.json': '{}',
+    'packages/sql/package.json': manifest('@fixture/sql'),
+    'packages/sql/prisma/schema.prisma': datasource('postgresql') + oneModel('Order'),
+    'packages/sql/src/a.ts': usage('@prisma/client'),
+  };
+  const docPackage = {
+    'packages/doc/package.json': manifest('@fixture/doc'),
+    'packages/doc/prisma/schema.prisma': datasource('mongodb') + oneModel('Order'),
+    'packages/doc/src/b.ts': usage('@prisma/client'),
+  };
+  const usageLines = (files: Record<string, string>): string[] => factLines(extractProject(files)).filter((line) => line.includes('/src/'));
+  const alone = usageLines(sqlPackage);
+  assert.equal(alone.length, 2);
+  assert.ok(alone.every((line) => line.includes(' Order') && !line.includes(' dyn')));
+  // 재검토 H11: 예전에는 MongoDB 패키지가 같은 이름의 모델을 가지면 SQL 쪽 `Order`·`Order.id`가 dynamic 하나로 줄었다.
+  // MongoDB 패키지의 같은 호출은 SQL 관계가 아니라 사실로 내지 않는다.
+  assert.deepEqual(usageLines({ ...sqlPackage, ...docPackage }), alone);
+  // 관계형 스키마 둘이 같은 이름을 써도 각 패키지의 테이블로 정한다.
+  const second = {
+    'packages/pg/package.json': manifest('@fixture/pg'),
+    'packages/pg/prisma/schema.prisma': `${datasource('postgresql')}model Order {\n  id Int @id\n  @@map("orders2")\n}\n`,
+    'packages/pg/src/b.ts': usage('@prisma/client'),
+  };
+  const both = usageLines({ ...sqlPackage, ...second });
+  assert.equal(both.filter((line) => line.includes(' orders2') && line.includes('packages/pg/src/b.ts')).length, 2);
+  assert.deepEqual(both.filter((line) => line.includes('packages/sql/src/a.ts')), alone);
+  // 다른 패키지의 클라이언트가 건너올 길(상대 import·패키지 이름 import·밖에 둔 generator output·읽지 못한 output)이
+  // 있으면 이름만으로 스키마를 정하지 않는다.
+  const crossings: Record<string, string>[] = [
+    { 'packages/sql/src/c.ts': "export { run } from '../../doc/src/b';\n" },
+    { 'packages/sql/src/c.ts': "export { run } from '@fixture/doc/src/b';\n" },
+    {
+      'packages/doc/prisma/schema.prisma': `${datasource('mongodb')}generator client {\n  provider = "prisma-client"\n  output = "../../../generated/doc"\n}\n${oneModel('Order')}`,
+      'packages/sql/src/a.ts': usage('../../../generated/doc/client'),
+    },
+    { 'packages/doc/prisma/schema.prisma': `${datasource('mongodb')}generator client {\n  provider = "prisma-client"\n  output = env("OUT")\n}\n${oneModel('Order')}` },
+  ];
+  for (const crossing of crossings) {
+    const lines = usageLines({ ...sqlPackage, ...docPackage, ...crossing }).filter((line) => line.includes('packages/sql/src/a.ts'));
+    assert.equal(lines.length, 1);
+    assert.ok(lines[0]!.includes(' prisma.order dyn'));
+  }
+});

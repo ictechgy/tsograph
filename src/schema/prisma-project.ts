@@ -12,6 +12,7 @@ import { isWithinDirectory } from './module-resolver.ts';
 import { buildPrismaCatalog, type LoadedSchemaFile, mergePrismaCatalogs, type PrismaCatalog, stringProperty } from './prisma-catalog.ts';
 import { locatePrismaSchemas, readManifest, type SchemaLocation, type SchemaRoot } from './prisma-locate.ts';
 import { parsePrismaSchema, type PrismaBlock } from './prisma-schema.ts';
+import type { NamedPackage, SchemaScope } from './prisma-scope.ts';
 import {
   decideNamingRules,
   LOCKFILE_NAMES,
@@ -36,6 +37,10 @@ export interface PrismaProject {
   readonly location: SchemaLocation;
   readonly schemaFiles: readonly LoadedSchemaFile[];
   readonly catalog: PrismaCatalog | undefined;
+  /** 스키마 루트마다의 소유 범위와 그 스키마만의 이름 표다(스키마 파일이 있는 루트만). */
+  readonly scopes: readonly SchemaScope[];
+  /** 이름이 있는 package.json이다(다른 패키지의 스키마를 이름으로 가져오는 import를 알아보는 데 쓴다). */
+  readonly packages: readonly NamedPackage[];
   /** generator output 절대 디렉터리다(소스 스캔에서 제외하고 import 출처로 쓴다). */
   readonly outputDirectories: readonly string[];
   /** TypedSQL `.sql` 파일 절대 경로다. */
@@ -84,7 +89,8 @@ export function loadPrismaProject(root: string, reader: ProjectReader): PrismaPr
   };
   const schemaFiles = loadSchemaFiles(root, location, reader, counts);
   const bySchema = filesBySchemaRoot(root, location, schemaFiles);
-  const catalog = mergePrismaCatalogs([...bySchema.values()].filter((files) => files.length > 0).map((files) => buildPrismaCatalog(files, naming.rules)));
+  const scopes = schemaScopes(root, bySchema, naming);
+  const catalog = mergePrismaCatalogs(scopes.map((scope) => scope.catalog));
   const generators = generatorBlocks(root, schemaFiles);
   const sqlFiles = typedSqlFiles(root, bySchema, counts, paths);
   counts.skippedSymlinks = [...paths.skippedLinks].filter((link) => !walk.skippedSymlinkPaths.has(link)).length;
@@ -94,11 +100,56 @@ export function loadPrismaProject(root: string, reader: ProjectReader): PrismaPr
     location,
     schemaFiles,
     catalog,
+    scopes,
+    packages: namedPackages(packageFiles, reader),
     outputDirectories: outputDirectories(root, generators, counts),
     typedSqlFiles: sqlFiles,
     usesPrisma: observed.length > 0 || packageFiles.some((path) => manifestUsesPrisma(path, reader)),
     counts,
   };
+}
+
+/**
+ * 스키마 루트마다 그 스키마만의 이름 표와 소유 범위를 만든다. 스키마 파일이 없는 루트(다른 루트가 먼저 가져간 파일뿐인
+ * 루트)는 뺀다. output 계수는 프로젝트 전체 계수와 겹치지 않게 따로 센다.
+ *
+ * @param root 프로젝트 realpath
+ * @param bySchema 스키마 루트 → 그 루트의 스키마 파일
+ * @param naming 이름 규칙 판정
+ * @returns 범위 목록(루트 순)
+ */
+function schemaScopes(root: string, bySchema: ReadonlyMap<SchemaRoot, readonly LoadedSchemaFile[]>, naming: NamingDecision): SchemaScope[] {
+  const scopes: SchemaScope[] = [];
+  for (const [schemaRoot, files] of bySchema) {
+    if (files.length === 0) continue;
+    const own: PrismaProjectCounts = {
+      schemasOutsideProject: 0, unresolvedGeneratorOutputs: 0, generatorOutputsContainingProject: 0, unresolvedTypedSql: 0, skippedSymlinks: 0,
+    };
+    const outputs = outputDirectories(root, generatorBlocks(root, files), own);
+    scopes.push({
+      baseDirectories: schemaRoot.baseDirectories,
+      catalog: buildPrismaCatalog(files, naming.rules),
+      outputDirectories: outputs,
+      outputsResolved: own.unresolvedGeneratorOutputs === 0 && own.generatorOutputsContainingProject === 0,
+    });
+  }
+  return scopes;
+}
+
+/**
+ * 이름이 있는 package.json을 모은다.
+ *
+ * @param packageFiles package.json 절대 경로
+ * @param reader 파일 읽기 도우미
+ * @returns 이름과 디렉터리
+ */
+function namedPackages(packageFiles: readonly string[], reader: ProjectReader): NamedPackage[] {
+  const packages: NamedPackage[] = [];
+  for (const path of packageFiles) {
+    const name = readManifest(path, reader)?.name;
+    if (typeof name === 'string' && name !== '') packages.push({ name, directory: dirname(path) });
+  }
+  return packages;
 }
 
 /**

@@ -589,11 +589,19 @@ package.json이 있는 패키지마다:
 
 리터럴이 아닌 설정 값(`path.join(...)`, 환경 변수)은 추측하지 않는다: `unresolved-prisma-config:`.
 `prisma/config`(또는 `@prisma/config`)에서 가져온 `defineConfig`가 아닌 호출을 거친 설정과, 선언 뒤에
-바뀌거나(`c.schema = …`, `Object.assign(c, …)`) 다른 코드로 넘어간 설정 객체도 마찬가지다.
+바뀌거나(`c.schema = …`, `Object.assign(c, …)`, `({ schema: c.schema } = …)` 같은 구조 분해 대입) 다른 코드로
+넘어간 설정 객체도 마찬가지다. `require('prisma/config')`는 파일이 `require`를 따로 선언하지 않았을 때만
+인정한다(`module`·`node:module`의 `createRequire`로 만든 `require`는 그대로 로더다).
 설정한 경로가 없으면 `missing-prisma-schemas:`.
 
 스키마 루트마다 따로 판정한다. 한 패키지의 `mongodb` 스키마가 다른 패키지의 SQL 스키마 사실을 지우지 않고,
 한 스키마의 `previewFeatures = ["typedSql"]`이 다른 스키마의 `sql/` 폴더를 읽게 하지 않는다.
+
+두 패키지의 스키마가 같은 모델 이름을 쓰면(PostgreSQL 패키지와 MongoDB 패키지의 `Order`) `prisma.order`는 파일이
+속한 패키지의 스키마로 정한다. 속한 패키지는 스키마를 찾은 디렉터리 중 그 파일을 품는 가장 깊은 디렉터리다. 다른
+패키지 밖의 소스가 그 패키지 안을 가져오지 않고(상대·`paths` import, `package.json` 이름, generator `output`),
+다른 스키마의 generator `output`이 모두 문자열 리터럴일 때만 그렇게 한다. 아니면 이름만으로 스키마를 고르지 않고
+`dynamic`으로 둔다. `mongodb` 패키지 안의 사용은 사실로 내지 않는다.
 
 ### Prisma 이름 규칙
 

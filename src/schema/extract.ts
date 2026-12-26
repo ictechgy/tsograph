@@ -24,6 +24,7 @@ import { commitUsage, recordUsage, type UsageCounts, type UsageRecord } from './
 import { formatBreakdown, modulePackages, observeDbPackages, type PackageObservations } from './db-packages.ts';
 import { ModuleResolver, isWithinDirectory } from './module-resolver.ts';
 import type { PrismaCatalog } from './prisma-catalog.ts';
+import { ScopeIsolation } from './prisma-scope.ts';
 import {
   extractOrmFacts, likelyOrmText, type OrmExtractionInput, ormModulePackages, type OrmModulePackages, projectPackages,
 } from './orm/orm-extract.ts';
@@ -78,7 +79,9 @@ export function extractPersistenceFacts(root: string): ExtractionResult {
   const resolver = new ModuleResolver(root, new Set(candidates.map((source) => source.absolutePath)), ownership);
   const sources = persistenceSourceClosure(candidates, ownership.entries, resolver);
   const provenance = new ClientProvenance(resolver, new PrismaModuleMatcher(project.outputDirectories, resolver));
-  const usage: UsageStage = { provenance, catalog: relational ? project.catalog : 'non-relational' };
+  const usage: UsageStage = {
+    provenance, catalog: relational ? project.catalog : 'non-relational', ownCatalogOf: ownCatalogResolver(project, candidates, resolver),
+  };
   const entries = parseSources(sources, usage, counts);
   const orm = ormStage(entries, { resolver, sink, declarationFiles: () => declarationFiles(root, project, reader) });
   counts.dynamicRelations += orm.counts.dynamicRelations;
@@ -96,6 +99,31 @@ export function extractPersistenceFacts(root: string): ExtractionResult {
     ...(sources.length < candidates.length ? { excludedSourceRoots: candidates.length - sources.length, importedOutsideRoots: sources.filter(source => !ownership.entries.has(source.absolutePath)).length } : {}) }, 'persistence uses');
   if (ownership.status.configUnreadable) scopeLimits.push('compiler config could not be read; persistence aliases may be unresolved');
   return { facts, limitations: [...limitations, ...scopeLimits.map(line => 'persistence-config: ' + line)], sourceModifiedAt: reader.newestModifiedAt };
+}
+
+/**
+ * 파일이 속한 패키지의 스키마 이름 표를 돌려주는 함수를 만든다.
+ *
+ * 스키마가 둘 이상이고 합친 표에 정해지지 않은 delegate 이름이 있을 때만 import를 훑는다(그 밖에는 좁힐 것이 없다).
+ * 스캔에서 빠진 소스의 import도 본다: 다른 패키지의 클라이언트가 건너올 길이 하나라도 있으면 좁히지 않기 위해서다.
+ *
+ * @param project Prisma 입력
+ * @param candidates 읽은 소스 전체
+ * @param resolver 지정자 해석기
+ * @returns 절대 경로 → 스키마 이름 표(좁힐 근거가 없으면 undefined)
+ */
+function ownCatalogResolver(
+  project: PrismaProject,
+  candidates: readonly SourceInput[],
+  resolver: ModuleResolver,
+): (absolutePath: string) => PrismaCatalog | undefined {
+  const ambiguous = project.catalog !== undefined && [...project.catalog.delegates.values()].includes(undefined);
+  if (!ambiguous || project.scopes.length < 2) return () => undefined;
+  const isolation = new ScopeIsolation(project.scopes, project.packages, resolver);
+  for (const source of candidates) {
+    for (const imported of ts.preProcessFile(source.text, true, true).importedFiles) isolation.observe(source.absolutePath, imported.fileName);
+  }
+  return (absolutePath) => isolation.ownCatalog(absolutePath);
 }
 
 /** 진입점과 정적 import/require 의존성만 고른다. 제외된 파일을 실행하거나 디스크에서 다시 읽지 않는다. */
@@ -132,6 +160,8 @@ interface UsageStage {
   readonly provenance: ClientProvenance;
   /** 스키마 이름 표. `'non-relational'`이면 delegate 접근을 사실로 내지 않는다. */
   readonly catalog: PrismaCatalog | undefined | 'non-relational';
+  /** 파일(절대 경로)이 속한 패키지의 스키마 이름 표다. 좁힐 근거가 없으면 undefined다. */
+  readonly ownCatalogOf: (absolutePath: string) => PrismaCatalog | undefined;
 }
 
 /** 사용 스캔 결과를 넣는 곳이다. */
@@ -252,7 +282,7 @@ function parseSources(sources: readonly SourceInput[], usage: UsageStage, counts
     gated ||= entry.orm.isOrmModule;
     usage.provenance.observe(module);
     if (gated) entry.retain(module);
-    else entry.usage = recordUsage(module, usage.provenance, usage.catalog, { knowledge: usage.provenance.guesses });
+    else entry.usage = recordUsage(module, usage.provenance, usage.catalog, { knowledge: usage.provenance.guesses, ownCatalog: usage.ownCatalogOf(source.absolutePath) });
     entries[index] = entry;
   }
   return entries.filter((entry) => entry !== undefined);
@@ -341,7 +371,7 @@ function scanEntries(entries: readonly SourceEntry[], usage: UsageStage, consume
     const recorded = entry.usage;
     const record = recorded !== undefined && nodes === undefined && usage.provenance.knowledge.unchanged(recorded.reads)
       ? recorded
-      : recordUsage(entry.load(), usage.provenance, usage.catalog, { preconsumed: nodes });
+      : recordUsage(entry.load(), usage.provenance, usage.catalog, { preconsumed: nodes, ownCatalog: usage.ownCatalogOf(entry.absolutePath) });
     commitUsage(record, output.sink, output.counts);
     consumed.delete(entry.absolutePath);
     entry.release();

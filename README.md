@@ -758,12 +758,23 @@ For the project root, every directory with a `prisma.config.*` file, and every p
 A non-literal config value (`path.join(...)`, environment variables) is not guessed:
 `unresolved-prisma-config:`. The same holds for a config passed through any call other than
 `defineConfig` imported from `prisma/config` (or `@prisma/config`), and for a config object
-that is changed after its declaration (`c.schema = …`, `Object.assign(c, …)`) or handed to other
-code. A configured path that does not exist: `missing-prisma-schemas:`.
+that is changed after its declaration (`c.schema = …`, `Object.assign(c, …)`, a destructuring
+assignment such as `({ schema: c.schema } = …)`) or handed to other code. `require('prisma/config')`
+counts only when the file does not declare its own `require` (a `require` made by `createRequire`
+from `module`/`node:module` is still the loader). A configured path that does not exist:
+`missing-prisma-schemas:`.
 
 Each schema root is judged on its own. A `mongodb` schema in one package does not remove the
 facts of a SQL schema in another, and `previewFeatures = ["typedSql"]` in one schema does not
 make tsograph read another schema's `sql/` folder.
+
+When two packages' schemas use the same model name (`Order` in a PostgreSQL package and in a
+MongoDB package), `prisma.order` is resolved with the schema of the package the file is in: the
+deepest directory among those where a schema was found. This is done only when no source file
+outside another package reaches into it — by a relative or `paths` import, by its `package.json`
+name, or through its generator `output` — and every generator `output` of the other schemas is a
+string literal. Otherwise the name alone does not pick a schema and the use stays `dynamic`. A
+`mongodb` package's own uses are not emitted.
 
 ### Prisma naming rules
 
