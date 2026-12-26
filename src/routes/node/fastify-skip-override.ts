@@ -9,6 +9,10 @@
  *   `fastify-plugin`에 넘기면 건너뛴다(`'yes'`). `fastify-plugin`은 받은 함수에 그 심볼을 직접 쓰고 같은 함수를 돌려준다. 4.3.0 이상
  *   배포본에 `encapsulate: true`를 주면 거짓을 쓴다(`'off'`, {@link fastifyPluginEffect}): 그 근거만 있으면 건너뛰지 않고, 참을 쓰는
  *   근거와 함께 있으면 마지막 쓰기를 몰라 모른다.
+ * - 참을 쓰는 자리가 그 파일의 최상위 `await` 뒤에 있으면 "늦은 쓰기"다. Fastify는 `ready()`·`listen()`에서 플러그인을 실행하며 그때
+ *   심볼을 읽으므로, `app.register(routes, { prefix }); await app.ready(); fp(routes);`의 `routes`는 이미 캡슐화돼 `prefix`가 붙었다.
+ *   늦은 쓰기는 같은 파일의 최상위 등록 호출보다 앞에 있을 때와, 등록이 다른 파일에 있고 쓰기가 플러그인·바인딩을 선언한 파일에 있을
+ *   때(등록하는 쪽이 그 모듈을 먼저 불러온다)만 참을 쓴 것으로 본다. 그 밖에는 모른다.
  * - 같은 쓰기가 함수 안·조건 아래에 있거나, 값·키를 모르거나, 바인딩이 다른 곳으로 흘러가면 건너뛰는지 모른다(`'unknown'`). 흘러가지
  *   않는 자리: `register()` 첫 인자, 호출 대상, 점 접근, 읽기 원소 접근, 내보내기, 비교·`typeof`·조건 판정, `console.*` 인자, `const`
  *   별칭(그 별칭의 사용도 함께 본다), 대상이 정적으로 하나인 프로젝트 함수(다시 대입하지 않는 함수 선언·`const` 함수)의 매개변수
@@ -39,7 +43,13 @@ export type SkipOverride = 'no' | 'yes' | 'unknown';
  * 쓰는지 모르는 자리다. 쓰지 않은 심볼은 거짓으로 읽히므로 `'off'`만 있으면 건너뛰지 않고, `'yes'`와 `'off'`가 함께 있으면 마지막에
  * 쓴 쪽을 몰라 모른다. `'unknown'`이 가장 강하다.
  */
-type Level = 'yes' | 'off' | 'unknown';
+type Level = 'yes' | 'off' | 'unknown' | LateYes;
+
+/**
+ * 참을 쓰지만 그 파일의 최상위 `await` 뒤에 있는 자리다. 숫자는 그런 자리 중 가장 앞의 시작 위치다. 등록한 플러그인이 이미 실행된
+ * 뒤일 수 있어, 등록 호출과의 순서를 알아야 참을 쓴 것으로 볼 수 있다({@link settleLate}).
+ */
+type LateYes = `late:${number}`;
 
 /** 파일별 가장 강한 근거다. */
 type Evidence = Map<ts.SourceFile, Level>;
@@ -139,8 +149,9 @@ export function skipOverrideOf(context: InterpreterContext, chain: ReadonlySet<t
   mergeInto(merged, globalEvidence(census, context));
   const declarations = [fn, ...[...tracked].flatMap((symbol) => symbol.declarations ?? [])];
   mergeEscapedExports(merged, escapedExports(census, context), tracked, declarations);
-  const privileged = new Set([...declarations.map((declaration) => declaration.getSourceFile()), call.getSourceFile()]);
-  return verdictOf(census, context, merged, privileged, call.getSourceFile());
+  const declarationFiles = new Set(declarations.map((declaration) => declaration.getSourceFile()));
+  const privileged = new Set([...declarationFiles, call.getSourceFile()]);
+  return verdictOf(census, context, merged, privileged, call, declarationFiles);
 }
 
 /**
@@ -171,14 +182,17 @@ function mergeEscapedExports(merged: Evidence, escaped: EscapedExports, tracked:
  * @param context 해석기 문맥
  * @param evidence 파일별 근거
  * @param privileged 늘 보는 파일
- * @param registrationFile 등록 호출이 있는 파일
+ * @param call 등록 호출
+ * @param declarationFiles 플러그인 함수와 바인딩을 선언한 파일
  * @returns 판정
  */
-function verdictOf(census: SkipCensus, context: InterpreterContext, evidence: Evidence, privileged: ReadonlySet<ts.SourceFile>, registrationFile: ts.SourceFile): SkipOverride {
+function verdictOf(census: SkipCensus, context: InterpreterContext, evidence: Evidence, privileged: ReadonlySet<ts.SourceFile>, call: ts.Node, declarationFiles: ReadonlySet<ts.SourceFile>): SkipOverride {
+  const registrationFile = call.getSourceFile();
   const registrationInTests = isTestSource(context, registrationFile);
   const importedExcluded = importedExcludedFiles(census, context);
-  const seen = new Set<Level>();
-  for (const [file, level] of evidence) {
+  const seen = new Set<'yes' | 'off' | 'unknown'>();
+  for (const [file, recorded] of evidence) {
+    const level = settleLate(recorded, file, call, declarationFiles);
     if (!privileged.has(file)) {
       const path = context.project.pathOf(file);
       if (path === undefined || (!context.includesFile(path) && !importedExcluded.has(file))) continue;
@@ -195,6 +209,74 @@ function verdictOf(census: SkipCensus, context: InterpreterContext, evidence: Ev
 }
 
 /**
+ * 늦은 쓰기(최상위 `await` 뒤에서 참을 쓰는 자리)를 등록 하나에 대해 참을 씀·모름으로 정한다.
+ *
+ * - 등록 호출과 같은 파일이면, 등록이 모듈 최상위에서 조건 없이 실행되고 그 쓰기보다 뒤에 있을 때만 참을 쓴 것이다. 등록이 쓰기보다
+ *   앞이면 사이의 `await`에서 플러그인이 이미 실행됐을 수 있고, 등록이 함수 안이면 언제 불리는지 모른다.
+ * - 등록이 다른 파일에 있고 쓰기가 플러그인·바인딩을 선언한 파일에 있으면, 등록하는 쪽이 그 모듈을 불러와 끝까지 평가한 뒤다.
+ * - 그 밖의 파일(등록 모듈을 불러온 뒤 `await app.ready()`를 하고 쓰는 진입 파일)은 순서를 모른다.
+ *
+ * @param level 근거
+ * @param file 근거가 있는 파일
+ * @param call 등록 호출
+ * @param declarationFiles 플러그인 함수와 바인딩을 선언한 파일
+ * @returns 늦은 쓰기가 아니면 그대로, 늦은 쓰기면 참을 씀 또는 모름
+ */
+function settleLate(level: Level, file: ts.SourceFile, call: ts.Node, declarationFiles: ReadonlySet<ts.SourceFile>): 'yes' | 'off' | 'unknown' {
+  const position = latePosition(level);
+  if (position === undefined) return level as 'yes' | 'off' | 'unknown';
+  if (file === call.getSourceFile()) return runsOnceAtTopLevel(call) && call.pos >= position ? 'yes' : 'unknown';
+  return declarationFiles.has(file) ? 'yes' : 'unknown';
+}
+
+/**
+ * 늦은 쓰기 근거의 위치다.
+ *
+ * @param level 근거
+ * @returns 위치, 늦은 쓰기가 아니면 undefined
+ */
+function latePosition(level: Level | 'no'): number | undefined {
+  return level.startsWith('late:') ? Number(level.slice('late:'.length)) : undefined;
+}
+
+/**
+ * 참을 쓰는 자리의 근거다. 그 파일의 최상위 `await`보다 뒤에 있으면 늦은 쓰기다.
+ *
+ * @param site 참을 쓰는 자리(모듈 최상위에서 조건 없이 실행된다)
+ * @returns `'yes'` 또는 늦은 쓰기
+ */
+function truthyWriteLevel(site: ts.Node): 'yes' | LateYes {
+  const awaited = firstTopLevelAwaitEnd(site.getSourceFile());
+  return awaited !== undefined && awaited <= site.getStart() ? `late:${site.getStart()}` : 'yes';
+}
+
+/** 파일 → 첫 최상위 `await`가 끝나는 위치(없으면 null) 메모다. */
+const topLevelAwaitMemo = new WeakMap<ts.SourceFile, number | null>();
+
+/**
+ * 파일의 모듈 최상위(함수 밖)에서 가장 먼저 끝나는 `await`·`for await`의 끝 위치다. 그 뒤의 문장은 다른 비동기 작업
+ * (`ready()`가 시작한 플러그인 실행)이 끼어든 뒤에 실행될 수 있다.
+ *
+ * @param sourceFile 파일
+ * @returns 끝 위치, 최상위 `await`가 없으면 undefined
+ */
+function firstTopLevelAwaitEnd(sourceFile: ts.SourceFile): number | undefined {
+  const memo = topLevelAwaitMemo.get(sourceFile);
+  if (memo !== undefined) return memo ?? undefined;
+  let first: number | undefined;
+  const visit = (node: ts.Node): void => {
+    if (ts.isFunctionLike(node) || ts.isClassLike(node)) return;
+    // `for await (…)`는 머리(반복 대상 식)를 평가한 뒤 본문 앞에서 기다린다.
+    const end = ts.isAwaitExpression(node) ? node.end : ts.isForOfStatement(node) && node.awaitModifier !== undefined ? node.expression.end : undefined;
+    if (end !== undefined && (first === undefined || end < first)) first = end;
+    ts.forEachChild(node, visit);
+  };
+  visit(sourceFile);
+  topLevelAwaitMemo.set(sourceFile, first ?? null);
+  return first;
+}
+
+/**
  * 파일이 테스트 소스인지 본다.
  *
  * @param context 해석기 문맥
@@ -207,7 +289,8 @@ function isTestSource(context: InterpreterContext, file: ts.SourceFile): boolean
 }
 
 /**
- * 근거에 한 파일의 근거를 더한다(`'unknown'`이 이기고, 같은 파일의 `'yes'`와 `'off'`는 `'unknown'`이 된다).
+ * 근거에 한 파일의 근거를 더한다(`'unknown'`이 이기고, 같은 파일의 `'yes'`와 `'off'`는 `'unknown'`이 된다). 같은 파일에 `await`보다
+ * 앞선 참 쓰기와 늦은 쓰기가 함께 있으면 앞선 쓰기가 이미 참을 썼고, 늦은 쓰기끼리는 가장 앞의 것만 남긴다.
  *
  * @param evidence 근거
  * @param file 파일
@@ -217,7 +300,22 @@ function addLevel(evidence: Evidence, file: ts.SourceFile, level: Level | 'no'):
   if (level === 'no') return;
   const previous = evidence.get(file);
   if (previous === 'unknown') return;
-  evidence.set(file, previous === undefined || previous === level ? level : 'unknown');
+  evidence.set(file, previous === undefined || previous === level ? level : combinedLevel(previous, level));
+}
+
+/**
+ * 한 파일의 서로 다른 두 근거를 합친다.
+ *
+ * @param left 근거
+ * @param right 근거
+ * @returns 합친 근거
+ */
+function combinedLevel(left: Level, right: Level): Level {
+  const leftLate = latePosition(left);
+  const rightLate = latePosition(right);
+  if (leftLate !== undefined && rightLate !== undefined) return `late:${Math.min(leftLate, rightLate)}`;
+  const [late, other] = leftLate !== undefined ? [left, right] : [right, left];
+  return latePosition(late) !== undefined && other === 'yes' ? 'yes' : 'unknown';
 }
 
 /**
@@ -867,7 +965,7 @@ function classifyArgument(census: SkipCensus, context: InterpreterContext, call:
   if (calleeFromPackage(checker, call.expression, ['fastify-plugin'], ['default', '*', 'fastifyPlugin']) !== undefined) {
     if (call.arguments[0] !== argument || !runsOnceAtTopLevel(call)) return 'unknown';
     const effect = fastifyPluginEffect(context, call, census.pluginEncapsulate);
-    return effect === 'skip' ? 'yes' : effect === 'encapsulate' ? 'off' : 'unknown';
+    return effect === 'skip' ? truthyWriteLevel(call) : effect === 'encapsulate' ? 'off' : 'unknown';
   }
   if (isConsoleCall(context, call)) return 'no';
   const parameter = parameterReceiving(census, context, call, argument);
@@ -1057,13 +1155,13 @@ const argumentsMemo = new WeakMap<ts.SignatureDeclaration, boolean>();
  * @param write 원소 쓰기
  * @returns 근거
  */
-function classifyWrite(checker: ts.TypeChecker, write: ts.ElementAccessExpression): SkipOverride {
+function classifyWrite(checker: ts.TypeChecker, write: ts.ElementAccessExpression): Level | 'no' {
   const key = keyKind(checker, write.argumentExpression);
   if (key === 'other') return 'no';
   if (key === 'unknown') return 'unknown';
   const parent = outermostWrapper(write).parent;
   const assigned = ts.isBinaryExpression(parent) && parent.operatorToken.kind === ts.SyntaxKind.EqualsToken ? unwrap(parent.right) : undefined;
-  return assigned !== undefined && isTruthyLiteral(assigned) && runsOnceAtTopLevel(parent) ? 'yes' : 'unknown';
+  return assigned !== undefined && isTruthyLiteral(assigned) && runsOnceAtTopLevel(parent) ? truthyWriteLevel(parent) : 'unknown';
 }
 
 /**

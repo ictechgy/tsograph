@@ -939,6 +939,48 @@ test('감싼 뒤에 같은 함수에 거짓을 쓰는 fastify-plugin 호출·직
   assert.deepEqual(factLines(await scanNodeProject(plain)), ['GET root /x strict']);
 });
 
+/**
+ * 최상위 `await`를 쓰는 ESM Fastify 앱을 만든다(재검토 H4에서 재현한 모양).
+ *
+ * @param body `app`과 `routes`를 만든 뒤에 오는 줄
+ * @param extra 더 넣을 파일
+ * @returns 파일
+ */
+function moduleApp(body: readonly string[], extra: Record<string, string> = {}): Record<string, string> {
+  const head = ["import fastify from 'fastify';", "import fp from 'fastify-plugin';", 'export const app = fastify();', "export async function routes(a) { a.get('/x', async () => 'x'); }"];
+  return { 'package.json': JSON.stringify({ type: 'module', dependencies: { fastify: '5.2.0', 'fastify-plugin': '5.0.0' } }), 'src/app.js': [...head, ...body].join('\n'), ...extra };
+}
+
+test('최상위 await 뒤에 쓴 skip-override는 그보다 앞선 등록의 접두사를 없는 것으로 확정하지 않는다', async () => {
+  const unproven = 'GET root {dynamic} - dynamic{"templatePrefixes":["/"]}';
+  const register = "app.register(routes, { prefix: '/v1' });";
+  // 실제 fastify 5: `ready()`에서 플러그인이 캡슐화된 채 실행돼 `/v1/x`다. 예전에는 뒤늦은 쓰기를 등록 시점의 값으로 읽어 `/x`를 냈다.
+  assert.deepEqual(factLines(await scanNodeProject(moduleApp([register, 'await app.ready();', 'fp(routes);']))), [unproven]);
+  assert.deepEqual(factLines(await scanNodeProject(moduleApp([register, 'await app.ready();', "routes[Symbol.for('skip-override')] = true;"]))), [unproven]);
+  assert.deepEqual(factLines(await scanNodeProject(moduleApp([register, 'for await (const _ of [app.ready()]) {}', 'fp(routes);']))), [unproven]);
+  // `await`가 없으면 등록 뒤의 쓰기도 플러그인이 실행되기 전이라 접두사가 붙지 않는다.
+  assert.deepEqual(factLines(await scanNodeProject(moduleApp([register, 'fp(routes);']))), ['GET root /x strict']);
+  // `await`가 쓰기와 등록보다 모두 앞이면 순서가 정해져 있고, 앞선 참 쓰기가 있으면 뒤늦은 쓰기는 보탤 것이 없다.
+  assert.deepEqual(factLines(await scanNodeProject(moduleApp(['await app.ready();', 'fp(routes);', register]))), ['GET root /x strict']);
+  assert.deepEqual(factLines(await scanNodeProject(moduleApp(['fp(routes);', register, 'await app.ready();', 'fp(routes);']))), ['GET root /x strict']);
+  // 함수 안의 `await`는 모듈 최상위의 순서를 바꾸지 않는다.
+  assert.deepEqual(factLines(await scanNodeProject(moduleApp(['async function warm() { await app.ready(); }', register, 'fp(routes);']))), ['GET root /x strict']);
+  // 뒤늦은 쓰기가 등록 뒤에 실행되는 함수 안의 등록보다 앞에 있어도, 그 함수가 언제 불리는지 몰라 확정하지 않는다.
+  assert.deepEqual(factLines(await scanNodeProject(moduleApp(['export function mount() { ' + register + ' }', 'await app.ready();', 'fp(routes);', 'mount();']))), [unproven]);
+});
+
+test('다른 파일의 뒤늦은 skip-override 쓰기는 플러그인을 선언한 파일의 것만 등록보다 먼저 끝난 것으로 본다', async () => {
+  const plugin = ["import fp from 'fastify-plugin';", "export async function routes(a) { a.get('/x', async () => 'x'); }", 'await Promise.resolve();', 'fp(routes);'].join('\n');
+  const main = ["import fastify from 'fastify';", "import { routes } from './plugin.js';", 'export const app = fastify();', "app.register(routes, { prefix: '/v1' });"].join('\n');
+  const manifest = JSON.stringify({ type: 'module', dependencies: { fastify: '5.2.0', 'fastify-plugin': '5.0.0' } });
+  // 등록하는 모듈은 플러그인 모듈의 평가(최상위 `await` 포함)가 끝난 뒤에 실행된다.
+  assert.deepEqual(factLines(await scanNodeProject({ 'package.json': manifest, 'src/plugin.js': plugin, 'src/main.js': main })), ['GET root /x strict']);
+  // 진입 파일이 앱을 불러와 `ready()`를 기다린 뒤에 쓰면 플러그인은 이미 `/v1` 아래에서 실행됐다.
+  const entry = ["import fp from 'fastify-plugin';", "import { app } from './main.js';", "import { routes } from './plugin.js';", 'await app.ready();', 'fp(routes);'].join('\n');
+  const bare = ["export async function routes(a) { a.get('/x', async () => 'x'); }"].join('\n');
+  assert.deepEqual(factLines(await scanNodeProject({ 'package.json': manifest, 'src/plugin.js': bare, 'src/main.js': main, 'src/entry.js': entry })), ['GET root {dynamic} - dynamic{"templatePrefixes":["/"]}']);
+});
+
 test('풀지 못한 플러그인의 route-coverage 범위를 등록 접두사 아래로 좁히지 않는다', async () => {
   // `fp(routes)` 쪽이면 캡슐화가 꺼져 `/x`가 루트에 등록된다. 접두사 `/tenant` 아래만 가리키면 `/x`를 "없는 경로"로 읽게 된다.
   const document = await scanNodeProject(pluginApp(["async function routes(a) { a.get('/x', async () => 'x'); }", 'const plugin = process.env.SHARED ? fp(routes) : routes;', "app.register(plugin, { prefix: '/tenant' });"]));
