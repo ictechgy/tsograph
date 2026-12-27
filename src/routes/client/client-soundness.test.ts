@@ -286,3 +286,27 @@ test('타입 표기로 넓힌 상수 키와 값을 모르는 키로 꺼낸 defau
     assert.deepEqual((await scan(['declare const method: string;', "axios[method]('/computed');", "axios('/users');"], installed)).filter((fact) => fact[0] === '/users'), [['/users', 'GET', 'root']], label);
   }
 });
+
+test('문자열 색인 타입으로 넓힌 수신 객체와 초기값을 못 읽는 리터럴 타입 키로 꺼낸 defaults 별칭도 axios 호출을 확정하지 않는다', async () => {
+  // 실제 axios 1.20.0(재검토 5차 H7): `const bag: Record<string, any> = axios; const key: 'defaults' = JSON.parse('"defaults"');
+  // const d = bag[key]; d.method = 'post'; axios('/users')`는 POST다. 수신 객체의 타입에 `defaults` 속성이 보이지 않고 키의
+  // 초기값도 읽지 못해 defaults를 꺼낸 것으로 알아보지 못하고 GET을 확정했다.
+  const config = { 'tsconfig.json': '{"compilerOptions":{"module":"commonjs","esModuleInterop":true,"target":"ES2022","strict":false}}' };
+  const scan = (lines: readonly string[], installed: Record<string, string>): Promise<[string | null, string, string][]> => scanCalls({ ...installed, ...config, 'src/api.ts': ["import axios from 'axios';", ...lines, ''].join('\n') });
+  const parsed = "const key: 'defaults' = JSON.parse('\"defaults\"');";
+  for (const installed of [{}, INSTALLED_AXIOS]) {
+    const label = Object.keys(installed).length === 0 ? 'not installed' : 'installed';
+    for (const lines of [
+      ['const bag: Record<string, any> = axios;', parsed, 'const d = bag[key];', "d.method = 'post';"],
+      ['const bag: Record<string, any> = axios;', 'declare const key: string;', 'const d = bag[key];', "d.method = 'post';"],
+      ['const bag: { [name: string]: any } = axios;', parsed, "bag[key].method = 'post';"],
+      ['const bag: any = axios;', parsed, 'const d = bag[key];', "d.method = 'post';"],
+      [parsed, 'const d = axios[key];', "d.method = 'post';"],
+      ["declare const key: 'defaults' | 'interceptors';", 'const d = (axios as any)[key];', "d.method = 'post';"],
+    ]) assert.deepEqual(await scan([...lines, "axios('/users');"], installed), [[null, 'dynamic', 'base']], `${label}: ${lines.join(' ')}`);
+    // 리터럴 타입이 `defaults`가 아닌 키와, 색인 타입 객체에서 문자열 키로 메서드를 꺼내는 자리는 defaults가 아니다(과잉 보수 방지).
+    assert.deepEqual(await scan(["const key: 'get' = JSON.parse('\"get\"');", 'const read = axios[key];', "axios('/users');"], installed), [['/users', 'GET', 'root']], label);
+    assert.deepEqual(await scan(['const bag: Record<string, any> = axios;', "const read = bag['get'];", "axios('/users');"], installed), [['/users', 'GET', 'root']], label);
+    assert.deepEqual((await scan(['const bag: Record<string, any> = axios;', 'declare const method: string;', "bag[method]('/computed');", "axios('/users');"], installed)).filter((fact) => fact[0] === '/users'), [['/users', 'GET', 'root']], label);
+  }
+});

@@ -2202,13 +2202,16 @@ function keyMayBe(checker: ts.TypeChecker, key: ts.Expression, name: string, rec
   if (keys !== undefined) return keys.includes(name);
   if (receiver === undefined) return true;
   const type = checker.getTypeAtLocation(receiver);
-  return (type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0 || type.getProperty(name) !== undefined;
+  if ((type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0 || type.getProperty(name) !== undefined) return true;
+  // 문자열 인덱스 시그니처로 넓힌 수신자(`const bag: Record<string, any> = axios`)는 어떤 이름이든 가질 수 있다. 예전에는 선언된
+  // 속성만 보아 이 별칭으로 꺼낸 `bag[key]`를 놓쳤다(재검토 5차 H7).
+  return type.getStringIndexType() !== undefined;
 }
 
 /**
  * 키 식이 가질 수 있는 문자열 값이다(리터럴·리터럴 타입·그 유니언). 숫자 타입은 속성 이름이 아니라 빈 목록이다. 타입 표기로
  * 넓힌 상수(`const key: string = 'defaults'`)는 타입이 `string`이어도 값은 초기값 하나라서 초기값을 읽는다 — 예전에는 타입만 봐서
- * 이 키로 꺼낸 `axios[key]`를 `defaults`로 알아보지 못했다(재검토 4차 H7).
+ * 이 키로 꺼낸 `axios[key]`를 `defaults`로 알아보지 못했다(재검토 4차 H7). 초기값으로 정하지 못하면 타입으로 정한다.
  *
  * @param checker 타입 검사기
  * @param key 키 식
@@ -2220,7 +2223,10 @@ function literalKeys(checker: ts.TypeChecker, key: ts.Expression, depth = 0): re
   if (ts.isStringLiteralLike(node)) return [node.text];
   if (ts.isNumericLiteral(node)) return [];
   const initializer = ts.isIdentifier(node) && depth < 8 ? constInitializerOf(checker, node) : undefined;
-  if (initializer !== undefined) return literalKeys(checker, initializer, depth + 1);
+  // 초기값을 읽지 못한 상수(`const key: 'defaults' = JSON.parse(…)`)는 선언한 타입으로 본다. 예전에는 초기값만 보고 포기해
+  // 리터럴 타입 `'defaults'`인 키를 모르는 키로 넘겼다(재검토 5차 H7).
+  const initial = initializer === undefined ? undefined : literalKeys(checker, initializer, depth + 1);
+  if (initial !== undefined) return initial;
   const type = checker.getTypeAtLocation(node);
   const keys: string[] = [];
   for (const part of type.isUnion() ? type.types : [type]) {
