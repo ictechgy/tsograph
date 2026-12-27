@@ -40,6 +40,10 @@ const OTHER = 4;
 const PENDING = UNSET | NOT_FOUND | OTHER;
 /** 헤더를 보낸 뒤의 상태는 같은 비트를 이만큼 올려 둔다(뒤의 상태 쓰기가 바꾸지 못한다). */
 const SENT_SHIFT = 3;
+/** 나중에 보내는 호출(`sendFile()`·`download()`·콜백 없는 `render()`)이 시작됐고 아직 헤더는 나가지 않았을 수 있다. */
+const LATER = 64;
+/** 나중에 보내는 호출 뒤에 제어가 이벤트 루프로 돌아갔다(`await`, 안쪽 함수): 헤더가 이미 나갔는지 모른다. */
+const UNTIMED = 128;
 
 /** 인자로 상태를 정하는 멤버다. */
 const STATUS_CALLS: ReadonlySet<string> = new Set(['status', 'sendStatus', 'writeHead', 'throw']);
@@ -61,14 +65,18 @@ const VALUE_CALLS: ReadonlySet<string> = new Set([
   'get', 'getHeader', 'getHeaders', 'getHeaderNames', 'hasHeader', 'write', 'emit', 'listenerCount', 'listeners', 'eventNames', 'is',
 ]);
 /**
- * 헤더를 보내는 메서드다. 실행되면 그때의 상태가 전송되고, 뒤에 이은 `status()`·`statusCode =`는 보낸 상태를 바꾸지 못한다
- * (Express 5 `response.js`와 Node `ServerResponse`: `write`·`flushHeaders`도 암묵 헤더를 보낸다). 예전에는 체인 바깥쪽의
- * 상태 쓰기를 마지막 상태로 봐서 `res.status(404).end().status(200)`을 정상 응답으로, `res.end().status(404)`를 404로 봤다
- * (재검토 4차 H1).
+ * 헤더를 **호출하는 그 자리에서** 보내는 메서드다. 실행되면 그때의 상태가 전송되고, 뒤에 이은 `status()`·`statusCode =`는 보낸
+ * 상태를 바꾸지 못한다(Express 5 `response.js`와 Node `ServerResponse`: `write`·`flushHeaders`도 암묵 헤더를 보낸다). 예전에는
+ * 체인 바깥쪽의 상태 쓰기를 마지막 상태로 봐서 `res.status(404).end().status(200)`을 정상 응답으로, `res.end().status(404)`를
+ * 404로 봤다(재검토 4차 H1).
  */
-const SENDING_CALLS: ReadonlySet<string> = new Set([
-  'end', 'send', 'json', 'jsonp', 'sendStatus', 'sendFile', 'download', 'render', 'writeHead', 'write', 'flushHeaders',
-]);
+const SENDING_CALLS: ReadonlySet<string> = new Set(['end', 'send', 'json', 'jsonp', 'sendStatus', 'writeHead', 'write', 'flushHeaders']);
+/**
+ * 헤더를 **나중에** 보내는 메서드다. Express의 `sendFile()`·`download()`는 파일을 비동기로 열고, `render()`는 뷰 엔진이 끝난 뒤에
+ * 보낸다. 그래서 같은 동기 흐름에서 바로 뒤에 쓴 상태가 보낸 상태다(`res.sendFile(p); res.status(404)`는 404로 파일을 보낸다).
+ * 예전에는 이 호출도 그 자리에서 상태를 고정한다고 보아 그 처리기를 정상 응답으로 읽었다(재검토 5차 H1).
+ */
+const DEFERRED_SENDING_CALLS: ReadonlySet<string> = new Set(['sendFile', 'sendfile', 'download', 'render']);
 /** 응답 객체에서 또 다른 응답 객체로 가는 속성이다(Koa `ctx.response`, 그 아래 Node 응답 `ctx.res`). */
 const RESPONSE_PROPERTIES: ReadonlySet<string> = new Set(['response', 'res']);
 
@@ -245,15 +253,16 @@ interface StatusWrite {
  * 같다. 계산한 키(`res[k](404)`)와 `res.status.call(out, 404)`는 어느 멤버가 누구에게 쓰는지 확정하지 못한 쓰기다.
  *
  * @param node 노드
+ * @param redirectTakesStatus `redirect()`가 상태 코드 인자를 받는 프레임워크면 true(Express). Koa의 둘째 인자는 대체 URL이다
  * @returns 상태 쓰기, 아니면 undefined
  */
-function statusArgument(node: ts.Node): StatusWrite | undefined {
+function statusArgument(node: ts.Node, redirectTakesStatus = true): StatusWrite | undefined {
   if (ts.isCallExpression(node)) {
     const callee = memberOf(unwrap(node.expression));
     if (callee === undefined) return undefined;
     if (callee.name === undefined) return { receiver: callee.object, value: node.arguments[0], proven: false };
     if (STATUS_CALLS.has(callee.name)) return { receiver: callee.object, value: node.arguments[0], proven: true };
-    if (callee.name === 'redirect') return { receiver: callee.object, value: undefined, proven: true };
+    if (callee.name === 'redirect') return { receiver: callee.object, value: redirectTakesStatus ? redirectStatus(node.arguments) : undefined, proven: true };
     return node.arguments[0] === undefined ? undefined : reboundStatusCall(callee, node.arguments);
   }
   if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
@@ -263,6 +272,21 @@ function statusArgument(node: ts.Node): StatusWrite | undefined {
     if (STATUS_PROPERTIES.has(target.name)) return { receiver: target.object, value: node.right, proven: true };
   }
   return undefined;
+}
+
+/**
+ * Express `res.redirect()`가 보내는 상태 값 식이다. 인자가 하나면 기본 302이고, 둘이면 상태 코드가 앞이다
+ * (`res.redirect(404, '/gone')`은 404를 보낸다). Express 4는 뒤에 쓴 상태(`res.redirect('/gone', 404)`)도 받는다. 예전에는 인자
+ * 수와 상관없이 404가 아닌 상태로 봤다(재검토 5차 H1).
+ *
+ * @param args 호출 인자
+ * @returns 상태 값 식, 기본 상태면 undefined
+ */
+function redirectStatus(args: readonly ts.Expression[]): ts.Expression | undefined {
+  const [first, second] = args;
+  if (first === undefined || second === undefined) return undefined;
+  const head = unwrap(first);
+  return ts.isStringLiteralLike(head) || ts.isTemplateExpression(head) ? second : first;
 }
 
 /**
@@ -382,7 +406,7 @@ class StatusFlow {
       if (this.exits !== 0) this.layered = true;
       // 종료 지점의 응답 상태는 이미 보낸 상태이거나, 아직 보내지 않았다면 마지막으로 쓴 상태다.
       const reached = this.returns | end;
-      this.exits |= (reached & PENDING) | (reached >> SENT_SHIFT);
+      this.exits |= (reached & PENDING) | ((reached >> SENT_SHIFT) & PENDING);
     }
     this.touched = outer.touched;
     this.returns = outer.returns;
@@ -527,7 +551,7 @@ class StatusFlow {
     let bits = 0;
     const visit = (child: ts.Node): void => {
       if (ts.isFunctionLike(child)) return;
-      const written = statusArgument(child);
+      const written = statusArgument(child, this.redirectSends);
       if (written !== undefined && written.proven && this.isResponse(written.receiver)) bits |= valueBits(written.value);
       ts.forEachChild(child, visit);
     };
@@ -552,7 +576,12 @@ class StatusFlow {
       const left = this.expression(node.left, state);
       return left | this.expression(node.right, left);
     }
-    const written = statusArgument(node);
+    if (ts.isAwaitExpression(node) || ts.isYieldExpression(node)) {
+      let waited = state;
+      ts.forEachChild(node, (child) => { waited = this.expression(child, waited); });
+      return untimed(waited);
+    }
+    const written = statusArgument(node, this.redirectSends);
     if (written !== undefined) {
       const direct = this.isResponse(written.receiver);
       if (direct && written.proven) return this.write(node, written.value, state);
@@ -564,7 +593,8 @@ class StatusFlow {
         // (`res.status(404)[k](200).end()`). 예전에는 이 쓰기를 건너뛰어 실제 200인 처리기를 404로 보고 뺐다(재검토 4차 H1).
         this.unmodeled = true;
       }
-    } else if (this.sends(node)) return this.send(node, state);
+    } else if (this.sends(node, SENDING_CALLS)) return this.send(node, state);
+    else if (this.sends(node, DEFERRED_SENDING_CALLS)) return this.sendLater(node as ts.CallExpression, state);
     if (ts.isIdentifier(node) && this.responses.has(node.text) && !isPropertyNamePosition(node)) return this.use(node, state);
     let current = state;
     ts.forEachChild(node, (child) => { current = this.expression(child, current); });
@@ -586,6 +616,8 @@ class StatusFlow {
     const sent = current & ~PENDING;
     // 헤더를 이미 보낸 경로에서는 상태 쓰기가 보낸 상태를 바꾸지 못한다. 모든 경로가 그렇다면 이 쓰기는 없는 것과 같다.
     if ((current & PENDING) === 0) return sent;
+    // 나중에 보내는 호출 뒤에 이벤트 루프를 거쳤으면 그 호출이 헤더를 이미 보냈는지 모른다: 이 쓰기가 닿는지 증명하지 못한다.
+    if ((current & UNTIMED) !== 0) this.unmodeled = true;
     const bits = valueBits(value);
     if ((bits & NOT_FOUND) !== 0) this.notFoundWritten = true;
     if (bits === (NOT_FOUND | OTHER)) this.mixedValue = true;
@@ -608,12 +640,35 @@ class StatusFlow {
    * 노드가 응답 객체에 부른, 상태를 쓰지 않고 헤더를 보내는 호출인지 본다(`res.end()`, `res.type('txt').send(…)`).
    *
    * @param node 노드
+   * @param names 헤더를 보내는 메서드 이름
    * @returns 그렇다면 true
    */
-  private sends(node: ts.Node): boolean {
+  private sends(node: ts.Node, names: ReadonlySet<string>): boolean {
     if (!ts.isCallExpression(node)) return false;
     const callee = memberOf(unwrap(node.expression));
-    return callee !== undefined && callee.name !== undefined && SENDING_CALLS.has(callee.name) && this.isResponse(callee.object);
+    return callee !== undefined && callee.name !== undefined && names.has(callee.name) && this.isResponse(callee.object);
+  }
+
+  /**
+   * 헤더를 나중에 보내는 호출을 반영한다. 상태는 고정되지 않고, 이 뒤에 이벤트 루프를 거친 쓰기가 닿는지 모른다는 표시만 남긴다.
+   * 마지막 인자가 함수면 콜백이다: 콜백을 준 `render(view, cb)`는 아무것도 보내지 않고(콜백이 직접 보낸다),
+   * `sendFile(path, cb)`의 콜백은 전송이 끝나거나 실패한 뒤에 불린다 — 콜백 안의 쓰기는 안쪽 함수 규칙이 따로 따진다.
+   *
+   * @param node 호출 노드
+   * @param state 들어올 때의 상태
+   * @returns 호출 뒤의 상태
+   */
+  private sendLater(node: ts.CallExpression, state: number): number {
+    const callee = memberOf(unwrap(node.expression));
+    const last = node.arguments.at(-1);
+    const callback = last !== undefined && ts.isFunctionLike(unwrap(last));
+    let current = this.expression(node.expression, state);
+    // 콜백은 호출이 시작된 뒤에 불리므로 나머지 인자를 본 다음, 나중에 보내는 표시를 단 상태로 들어간다.
+    for (const argument of node.arguments) if (argument !== last || !callback) current = this.expression(argument, current);
+    const sendsItself = !(callback && callee?.name === 'render');
+    const after = current === 0 || !sendsItself ? current : current | LATER;
+    if (callback) this.expression(last!, after);
+    return after;
   }
 
   /**
@@ -701,7 +756,7 @@ class StatusFlow {
   private nestedFunction(node: ts.SignatureDeclaration, state: number): number {
     const body = (node as { body?: ts.Node }).body;
     if (body === undefined || node.parameters.some((parameter) => [...this.responses].some((name) => bindsName(parameter.name, name)))) return state;
-    this.runFunction(body, state | this.writtenBits(this.root ?? body));
+    this.runFunction(body, untimed(state) | this.writtenBits(this.root ?? body));
     return state;
   }
 
@@ -715,6 +770,16 @@ class StatusFlow {
   private isResponse(receiver: ts.Expression): boolean {
     return isResponseExpression(receiver, this.responses);
   }
+}
+
+/**
+ * 제어가 이벤트 루프로 돌아간 뒤의 상태다. 나중에 보내는 호출이 시작된 경로는 헤더가 이미 나갔는지 모르게 된다.
+ *
+ * @param state 상태
+ * @returns 표시를 더한 상태
+ */
+function untimed(state: number): number {
+  return (state & LATER) !== 0 ? state | UNTIMED : state;
 }
 
 /**

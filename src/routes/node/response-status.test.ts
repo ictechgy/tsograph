@@ -164,3 +164,48 @@ test('헤더를 보낸 뒤의 상태 쓰기는 보낸 상태를 바꾸지 못하
   assert.equal(verdictOf('(ctx) => { ctx.res.end(); ctx.status = 404; }', 0), 'responds');
   assert.equal(verdictOf('(ctx) => { ctx.status = 404; ctx.res.end(); ctx.status = 200; }', 0), 'not-found');
 });
+
+test('sendFile·download·render는 호출한 자리에서 상태를 고정하지 않고, redirect(상태, 주소)는 그 상태로 보낸다', () => {
+  // PR #64 재검토 5차 H1. 실제 Express 5.2.1: `sendFile`·`download`는 파일을 확인한 뒤에, 콜백 없는 `render`는 템플릿을 그린
+  // 뒤에 헤더를 쓴다. 그래서 같은 틱에 뒤따라 쓴 404가 응답 상태다. 예전에는 호출한 자리에서 고정된 것으로 봐 실제 404를 놓쳤다.
+  const notFound = [
+    '(q, res) => { res.sendFile(path); res.status(404); }',
+    '(q, res) => { res.sendfile(path); res.status(404); }',
+    '(q, res) => { res.download(path); res.status(404); }',
+    "(q, res) => { res.render('probe'); res.status(404); }",
+    '(q, res) => { res.sendFile(path, () => {}); res.status(404); }',
+    // 앞에서 쓴 404로 나중에 보내는 것도 그대로 찾지 못함이다.
+    '(q, res) => { res.status(404); res.sendFile(path); }',
+    '(q, res) => { res.status(404).sendFile(path); }',
+    "(q, res) => { res.status(404); res.render('probe'); }",
+    // 콜백을 준 `render`는 스스로 보내지 않는다: 뒤의 전송이 응답이다.
+    "(q, res) => { res.render('probe', () => {}); res.status(404).end(); }",
+    // `redirect(상태, 주소)`는 첫 인자가 상태다(Express 4·5). 주소만 주면 302다.
+    "(q, res) => { res.redirect(404, '/gone'); }",
+    "(q, res) => { res.redirect(404, '/gone'); res.status(404); }",
+  ];
+  for (const source of notFound) assert.equal(verdictOf(source), 'not-found', source);
+  const responds = [
+    '(q, res) => { res.sendFile(path); }',
+    // 나중에 보내기 전에 마지막으로 쓴 상태가 응답 상태다.
+    '(q, res) => { res.status(404); res.sendFile(path); res.status(200); }',
+    "(q, res) => { res.status(404); res.render('probe', () => {}); res.status(200).end(); }",
+    "(q, res) => { res.redirect(301, '/gone'); res.status(404); }",
+    "(q, res) => { res.redirect('/gone'); res.status(404); }",
+  ];
+  for (const source of responds) assert.equal(verdictOf(source), 'responds', source);
+  const unclear = [
+    // `await` 뒤의 쓰기는 나중 전송보다 먼저인지 뒤인지 모른다.
+    'async (q, res) => { res.sendFile(path); await later(); res.status(404); }',
+    'async (q, res) => { res.status(404); res.sendFile(path); await later(); res.status(200); }',
+    // 나중에 도는 다른 함수의 쓰기도 마찬가지다.
+    '(q, res) => { res.sendFile(path); setTimeout(() => res.status(404), 0); }',
+    "(q, res) => { res.redirect(found ? 302 : 404, '/gone'); }",
+  ];
+  for (const source of unclear) assert.equal(verdictOf(source), 'unclear', source);
+  // 같은 틱에 끝낸 전송은 그대로 고정한다(`await` 앞의 쓰기가 응답 상태다).
+  assert.equal(verdictOf('async (q, res) => { await check(); res.status(404).end(); }'), 'not-found');
+  assert.equal(verdictOf('(q, res) => { res.end().status(404); }'), 'responds');
+  // Koa의 `ctx.redirect(주소, 대체 주소)`는 둘째 인자가 상태가 아니다.
+  assert.equal(verdictOf("(ctx) => { ctx.redirect('/login', 404); }", 0), 'responds');
+});
