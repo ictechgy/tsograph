@@ -623,3 +623,28 @@ test('Drizzle: 초기값보다 먼저 불리는 함수가 읽는 var와 갈래�
     ['function build() { return { row: actual }; }', 'const db = drizzle(client, { schema: build() });'],
   ]) assert.deepEqual(usage(setup), ['live @src/db.ts#run'], setup.join(' '));
 });
+
+test('선택적 사슬을 거친 값의 대체값과 nullish일 수 있는 열 이름 인자로 이름을 확정하지 않는다', () => {
+  // 실제 Drizzle 0.44.0(재검토 5차 H8): `cfg?.names.table ?? 'live'`는 `cfg`가 없으면 사슬 전체가 undefined라 `live`다. 예전에는
+  // 사슬의 끝(`.table`)만 보고 nullish일 수 없다고 판단해 `old`를 냈다. `text(false ? 'old' : void 0)`의 열 이름은 키 `live`다.
+  const table = (lines: readonly string[]): string[] => names({ 'src/a.ts': ["import { pgTable, text } from 'drizzle-orm/pg-core';", ...lines, ''].join('\n') });
+  for (const lines of [
+    ["declare const cfg: { names: { table: string } } | undefined;", "export const t = pgTable(cfg?.names.table ?? 'live', { id: text() });"],
+    ["const cfg: { names?: { table: string } } = { names: { table: 'old' } };", "export const t = pgTable(cfg.names?.table ?? 'live', { id: text() });"],
+    ["const cfg = { names: { table: 'old' } } as { names: { table: string } } | undefined;", "export const t = pgTable(cfg?.names.table || 'live', { id: text() });"],
+    ["declare function load(): { table: string } | undefined;", "export const t = pgTable(load()?.table ?? 'live', { id: text() });"],
+  ]) {
+    const found = table(lines);
+    assert.equal(found.length === 1 && found[0]!.endsWith(' dyn'), true, `${lines.join(' ')} → ${found.join()}`);
+  }
+  // 선택적 사슬이 없는 접근은 그대로 읽는다.
+  assert.deepEqual(table(["const cfg = { names: { table: 'old' } };", "export const t = pgTable(cfg.names.table ?? 'live', { id: text() });"]), ['old', 'old.id']);
+  // 열 이름 인자가 nullish일 수 있으면 그 문자열로도, 키로도 확정하지 않는다(테이블은 남는다).
+  assert.deepEqual(table(["export const t = pgTable('t', { live: text(false ? 'old' : void 0) });"]), ['t']);
+  assert.deepEqual(table(['declare const flag: boolean;', "export const t = pgTable('t', { live: text(flag ? 'old' : undefined), kept: text() });"]), ['t', 't.kept']);
+  // nullish가 확실한 인자는 키가 열 이름이고, 문자열 인자는 그 문자열이다.
+  assert.deepEqual(table(["export const t = pgTable('t', { id: text(undefined), other: text(void 0), named: text('col') });"]), ['t', 't.id', 't.other', 't.col']);
+  // TypeORM·Sequelize의 이름 인자도 같은 값 읽기를 쓴다: nullish 갈래가 있는 이름은 확정하지 않는다.
+  const entity = extractProject({ 'src/a.ts': [typeormImport, 'declare const flag: boolean;', "@Entity(flag ? 'old' : undefined) export class Row { @PrimaryColumn() id!: number; }", ''].join('\n') });
+  assert.ok(usrLines(entity).every((line) => !line.includes(' old')), usrLines(entity).join());
+});

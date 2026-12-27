@@ -121,6 +121,10 @@ export class OrmEvaluator {
   private readonly rules: OrmValueRules[] = [];
   /** 식 노드 → 값 메모다. */
   private readonly memo = new Map<ts.Node, OrmValue>();
+  /** 대체식의 왼쪽을 "값이 있을 때의 값"으로 읽는 동안 쓰는 메모다(같은 식이라도 보통 값과 다를 수 있다). */
+  private readonly presentMemo = new Map<ts.Node, OrmValue>();
+  /** 대체식의 왼쪽을 읽는 중인 깊이다(0이면 보통 평가). */
+  private presenting = 0;
   /**
    * 타입 노드 → 값 메모다. 깊이 상한·순환 감지에 한 번도 걸리지 않고 계산한 값만 둔다. 같은 별칭을 여러 번
    * 참조하는 합 타입 사슬을 참조마다 다시 펼치면 비용이 분기^깊이로 커진다. 깊이 폭을 함께 둬, 더 깊은 위치에서
@@ -189,6 +193,7 @@ export class OrmEvaluator {
   /** 메모를 비운다. 선언 수집이 끝나 규칙의 답이 바뀔 수 있을 때 부른다. */
   resetCache(): void {
     this.memo.clear();
+    this.presentMemo.clear();
     this.typeMemo.clear();
     this.cutTypeMemo.clear();
   }
@@ -200,14 +205,16 @@ export class OrmEvaluator {
    * @returns 값
    */
   valueOf(expression: ts.Expression): OrmValue {
-    const cached = this.memo.get(expression);
+    // 대체식의 왼쪽을 읽는 동안에는 조건식의 nullish 갈래를 빼고 읽으므로({@link presentValue}) 메모를 따로 둔다.
+    const memo = this.presenting > 0 ? this.presentMemo : this.memo;
+    const cached = memo.get(expression);
     if (cached !== undefined) return cached;
     if (this.computing.has(expression)) return this.cycleCut(expression);
     if (this.depth >= MAX_DEPTH) return this.depthCut(expression);
     this.enter(expression);
     try {
       const value = this.compute(expression);
-      this.memo.set(expression, value);
+      memo.set(expression, value);
       return value;
     } finally {
       this.leave(expression);
@@ -594,10 +601,32 @@ export class OrmEvaluator {
     if (ts.isObjectLiteralExpression(expression)) return { kind: 'object', node: expression };
     if (ts.isArrowFunction(expression) || ts.isFunctionExpression(expression)) return { kind: 'function', node: expression };
     if (ts.isConditionalExpression(expression)) {
-      return sameValue([expression.whenTrue, expression.whenFalse].filter((branch) => !isNullish(branch)).map((branch) => this.valueOf(branch)));
+      const value = sameValue([expression.whenTrue, expression.whenFalse].filter((branch) => !isNullish(branch)).map((branch) => this.valueOf(branch)));
+      // nullish 갈래가 있으면 이 식은 값이 없을 수도 있다. 이름을 정하는 값(문자열·객체·테이블 등)은 "없으면 기본 이름"으로 읽히므로
+      // 다른 갈래로 확정하지 않는다: `text(flag ? 'old' : void 0)`·`@Entity(flag ? 'old' : undefined)`의 실제 이름은 기본 이름일 수
+      // 있다(재검토 5차 H8). 클라이언트·저장소 같은 수신자 종류는 값이 없으면 호출 자체가 없으므로 그대로 읽는다. 대체식의 왼쪽을
+      // 읽는 중이면 nullish 갈래는 대체식이 오른쪽 값과 견주어 따지므로 값이 있는 갈래를 그대로 돌려준다.
+      const optional = this.presenting === 0 && (isNullish(expression.whenTrue) || isNullish(expression.whenFalse));
+      return optional && NAMING_KINDS.has(value.kind) ? UNKNOWN : value;
     }
     if (ts.isBinaryExpression(expression) && isFallbackOperator(expression.operatorToken.kind)) return this.fallbackValue(expression);
     return UNKNOWN;
+  }
+
+  /**
+   * 식이 값을 가질 때의 값이다: 변수·속성·호출을 따라가며 만나는 조건식의 nullish 갈래를 빼고 읽는다. 대체식(`??`·`||`)의 왼쪽만
+   * 이렇게 읽는다 — 값이 없는 경우는 대체식이 {@link mayBeNullish}로 따로 따진다.
+   *
+   * @param expression 식
+   * @returns 값이 있을 때의 값
+   */
+  private presentValue(expression: ts.Expression): OrmValue {
+    this.presenting++;
+    try {
+      return this.valueOf(expression);
+    } finally {
+      this.presenting--;
+    }
   }
 
   /**
@@ -611,7 +640,8 @@ export class OrmEvaluator {
    */
   private fallbackValue(expression: ts.BinaryExpression): OrmValue {
     if (isNullish(skipExpressionWrappers(expression.left))) return this.valueOf(expression.right);
-    const left = this.valueOf(expression.left);
+    // 왼쪽은 값이 있을 때의 값으로 읽는다: nullish 갈래는 아래에서 오른쪽 값과 견주어 따진다.
+    const left = this.presentValue(expression.left);
     const isLogicalOr = expression.operatorToken.kind === ts.SyntaxKind.BarBarToken;
     if (left.kind === 'string' && left.value === '' && isLogicalOr) return this.valueOf(expression.right);
     // 왼쪽이 `cond ? 'old' : null`처럼 nullish일 수 있으면 오른쪽도 결과일 수 있다: 두 값이 같을 때만 그 값이다.
@@ -631,7 +661,7 @@ export class OrmEvaluator {
    * @param depth 변수·갈래를 따라간 깊이
    * @returns nullish일 수 있으면 true(깊이 상한을 넘으면 그럴 수 있다고 본다)
    */
-  private mayBeNullish(expression: ts.Expression, depth: number): boolean {
+  mayBeNullish(expression: ts.Expression, depth = 0): boolean {
     let node = skipExpressionWrappers(expression);
     // `await`는 값을 꺼낼 뿐이라 기다린 식이 nullish일 수 있으면 결과도 그렇다.
     while (ts.isAwaitExpression(node)) node = skipExpressionWrappers(node.expression);
@@ -673,7 +703,9 @@ export class OrmEvaluator {
    * @returns nullish일 수 있으면 true
    */
   private memberMayBeNullish(access: ts.PropertyAccessExpression | ts.ElementAccessExpression, name: string, depth: number): boolean {
-    if (access.questionDotToken !== undefined) return true;
+    // 선택적 체인은 앞의 어느 `?.`에서든 끊기면 식 전체가 `undefined`다: `cfg?.names.table`의 `.table`에는 `?.`가 없어도 그렇다.
+    // 예전에는 그 접근 자신의 `?.`만 봐서 `cfg?.names.table ?? 'live'`의 왼쪽을 `'old'`로 확정했다(재검토 5차 H8).
+    if ((access.flags & ts.NodeFlags.OptionalChain) !== 0) return true;
     const owner = this.valueOf(access.expression);
     // 이름공간 import(`import * as names from './names'`)의 멤버는 그 모듈이 내보낸 선언이다. 예전에는 객체 리터럴만 따라가
     // `names.table ?? 'live'`의 nullish 갈래를 잊고 `'old'`로 확정했다(재검토 3차 H8).
@@ -696,7 +728,7 @@ export class OrmEvaluator {
    * @returns nullish일 수 있으면 true
    */
   private callMayBeNullish(call: ts.CallExpression, depth: number): boolean {
-    if (call.questionDotToken !== undefined) return true;
+    if ((call.flags & ts.NodeFlags.OptionalChain) !== 0) return true;
     const callee = this.callableValue(this.valueOf(call.expression));
     if (callee.kind !== 'function') return false;
     const fn = callee.node;
@@ -1533,7 +1565,7 @@ function isFallbackOperator(kind: ts.SyntaxKind): boolean {
  * @param expression 식
  * @returns null·undefined면 true
  */
-function isNullish(expression: ts.Expression): boolean {
+export function isNullish(expression: ts.Expression): boolean {
   const node = skipExpressionWrappers(expression);
   return node.kind === ts.SyntaxKind.NullKeyword || (ts.isIdentifier(node) && node.text === 'undefined') || ts.isVoidExpression(node);
 }

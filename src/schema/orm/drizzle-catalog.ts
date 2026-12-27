@@ -20,7 +20,7 @@ import type { SourceModule } from '../source-module.ts';
 import { initializerReaches } from '../../scan/write-index.ts';
 import { bump, type OrmCounts, unwrap, walk } from './orm-facts.ts';
 import { type DrizzleTable, type OrmColumn, qualifiedChannel, type TableName } from './orm-model.ts';
-import { type DrizzleSchemaSource, objectMember, type OrmEvaluator, type OrmValue, type OrmValueRules, propertyNameText, UNKNOWN } from './orm-values.ts';
+import { type DrizzleSchemaSource, isNullish, objectMember, type OrmEvaluator, type OrmValue, type OrmValueRules, propertyNameText, UNKNOWN } from './orm-values.ts';
 import { dynamicChannel } from '../relation-facts.ts';
 
 /** 표면 이름(계수·limitation용)이다. */
@@ -376,13 +376,18 @@ export class DrizzleCatalog {
    */
   private columnName(key: string, builder: ts.CallExpression): string | undefined {
     const [first] = builder.arguments;
-    if (first === undefined || ts.isObjectLiteralExpression(unwrap(first))) return this.keyColumn(key);
+    if (first === undefined || ts.isObjectLiteralExpression(unwrap(first)) || isNullish(first)) return this.keyColumn(key);
     const value = this.evaluator.valueOf(first);
     if (value.kind !== 'string') {
       bump(this.counts.unreadableDeclarations, DRIZZLE);
       return undefined;
     }
-    return value.value.length > 0 ? value.value : this.keyColumn(key);
+    const named = value.value.length > 0 ? value.value : this.keyColumn(key);
+    // 이름 인자가 `undefined`일 수 있으면(`text(flag ? 'old' : void 0)`) Drizzle은 그때 객체 키를 이름으로 쓴다. 두 이름이 다르면
+    // 어느 쪽인지 모른다. 예전에는 nullish 갈래를 빼고 읽은 값으로 확정해 실제 `live` 열을 `old`로 냈다(재검토 5차 H8).
+    if (!this.evaluator.mayBeNullish(first) || named === this.keyColumn(key)) return named;
+    bump(this.counts.unreadableDeclarations, DRIZZLE);
+    return undefined;
   }
 
   /**
