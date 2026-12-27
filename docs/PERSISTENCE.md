@@ -23,11 +23,13 @@ Prisma 규칙은 [README](../README.ko.md#tsograph-schema)에 있다. 출력은 
   변수의 속성을 선언 뒤에 바꾸면(`T.u = 'b'`, `Object.assign(T, …)`, 별칭·프로젝트 함수의 매개변수를 통한 쓰기) 그
   속성은 리터럴의 값으로 읽지 않는다. 조건 아래 블록에서 초기화한 `var`(`if (flag) { var t = 'x'; }`)와 같은 함수에서 읽기보다
   뒤에 초기화한 `var`는 읽는 값이 아닐 수 있어 모르는 값이다(그냥 블록 `{ var t = 'x'; }`와 `if (true) { … }`처럼 조건 없이
-  실행되는 자리의 초기값은 그대로 읽는다). `left ?? right`·`left || right`는 왼쪽이 `null`·`undefined` 리터럴이면 오른쪽,
+  실행되는 자리의 초기값은 그대로 읽는다). 다른 함수 안에서 읽는 `var`는 그 함수가 초기값보다 먼저 불릴 수 있으면 모르는 값이다
+  (`const db = make(); var extra = { row }; function make() { … extra … }`; 판정은 `docs/NODE-ROUTES.md`의 `var` 규칙과 같다). `left ?? right`·`left || right`는 왼쪽이 `null`·`undefined` 리터럴이면 오른쪽,
   왼쪽을 알면 왼쪽이다. 단 아는 왼쪽이 nullish일 수 있으면(`const maybe = flag ? 'old' : null`처럼 nullish 갈래가 있는
   조건식, 그런 값을 받은 변수, 그런 값을 담은 객체 속성 `names.table`, 이름공간 import(`import * as names`)·기본 import로 읽은
   다른 모듈의 그런 내보낸 값, 그런 값을 돌려주거나 값 없이 끝날 수 있는 프로젝트
-  함수의 호출 `getName()`, 출처를 따라가지 못한 속성·구조 분해 변수·매개변수; 괄호·`as`·`satisfies`·`<T>` 단언·`!`·`await`로
+  함수의 호출 `getName()`, 출처를 따라가지 못한 속성·구조 분해 변수·매개변수, 선택적 사슬을 거친 접근·호출(`cfg?.names.table`은 `cfg`가 없으면 사슬 전체가
+  undefined다); 괄호·`as`·`satisfies`·`<T>` 단언·`!`·`await`로
   감싼 것은 벗기고 본다 — `(flag ? 'old' : null) satisfies string | null`도 nullish일 수 있다) 오른쪽도 결과일 수 있어 두 값이 같을 때만 그
   값이다(`maybe ?? 'live'`·`names.table ?? 'live'`는 dynamic). 구조
   분해로 만든 변수(`let { table } = { table: 'before' }; table = 'after';`)도 다시 대입하면 같은 규칙을 따른다. 왼쪽을 모를 때 오른쪽이 이름을 정하는 값(문자열·객체·테이블 등)이면 확정하지 않고
@@ -82,7 +84,9 @@ tsograph는 기본 스키마(`public`)를 추측하지 않는다.
   dynamic이다. 이름·스키마가 리터럴이 아니면 dynamic이다. `drizzle(client, { schema })`의 `schema`는 뒤의 속성·전개가
   앞을 덮는 순서로 읽고, 풀지 못한 전개가 가릴 수 있으면 확정하지 않는다.
 - **컬럼**: 빌더 첫 인자가 비지 않은 문자열이면 그 이름(`utils.js` `getColumnNameAndConfig`), 아니면(`text()`,
-  `text({ mode })`, `text('')`) 객체 키(`column-builder.js` `setName`, `keyAsName: true`). 컬럼 객체는 객체 리터럴,
+  `text({ mode })`, `text('')`, `text(undefined)`) 객체 키(`column-builder.js` `setName`, `keyAsName: true`). 첫 인자가 문자열일
+  수도 nullish일 수도 있으면(`text(flag ? 'old' : undefined)`) 그 문자열로도 키로도 확정하지 않고 그 컬럼을 내지 않는다
+  (`orm-naming-unverified:`). 컬럼 객체는 객체 리터럴,
   `(t) => ({…})`, 같은 프로젝트의 객체 const와 스프레드를 따라간다.
 - **casing**: 키 이름 컬럼만 `drizzle(…, { casing })`의 `snake_case`·`camelCase`로 바뀐다(`casing.js` `CasingCache`
   `getColumnCasing`: `keyAsName`이 아니면 이름 그대로; `toSnakeCase`·`toCamelCase`를 그대로 포팅). 명시 이름과 테이블
@@ -97,6 +101,8 @@ tsograph는 기본 스키마(`public`)를 추측하지 않는다.
   가린 `schema`, 다시 대입·변형한 변수나 그 변수에서 꺼낸 속성(`{ schema: opts.schema }`, 지역 변수에 옮겨 담은
   `const schema = opts.schema`·`const { schema } = opts` 포함)·초기값을 거쳤는지 모르는 `var`
   (`if (flag) { var schema = { row: actual }; }`)·끝까지 읽지 못한 객체로 준 스키마,
+  갈래로 고른 스키마·옵션(`schema: schema ?? { row: actual }`, `flag ? a : b`, `maybe || { … }`, 그런 값을 담은 변수)과 본문을 읽을 수
+  있는 프로젝트 함수가 돌려줬지만 한 객체로 정해지지 않는 스키마(`schema: build()`),
   모르는 값이 앞의 키를 덮은 스키마(`{ ...{ row }, row: choice }`), 객체 리터럴을 받은 적이 있지만 다시 대입해 읽지 못한
   하나뿐인 인자(`let opts = { client, schema }; opts = …; drizzle(opts)`, 그 변수를 옮겨 담은 `const cfg = opts; drizzle(cfg)`)는 키를 export 이름으로 대신하지 않고
   dynamic 사실과 `orm-naming-unverified:`로 낸다(읽지 못한 옵션은 `casing`도 모른다). `columns` 키는 컬럼, `with` 키는 `relations(table, ({ one, many }) => …)`의 대상
@@ -171,7 +177,8 @@ tsograph는 기본 스키마(`public`)를 추측하지 않는다.
   모르는 것으로 본다(`process.env.X`·문자열 리터럴·템플릿·`as string` 같은 연결 문자열 인자와, 그런 식을 초기값으로 가진
   다시 쓰지 않는 변수·`: string`으로 선언한 변수와 매개변수 `const uri = process.env.DATABASE_URL as string`은 옵션이 아니다.
   `: string` 변수도 초기값과 다시 대입한 값이 모두 문자열로 보일 때만 그렇다 — `let uri: string = opts`나 `uri = opts`처럼
-  `any` 값을 받으면 옵션 객체일 수 있다).
+  `any` 값을 받으면 옵션 객체일 수 있다. `as string`·`<string>` 단언은 값을 바꾸지 않으므로 안의 값을 본다: 객체 리터럴이나
+  객체를 담은 변수를 단언한 `opts as string`은 옵션 객체일 수 있고, `process.env.DATABASE_URL as string`은 연결 문자열이다).
 - **테이블**: `tableName`, 없으면 `freezeTableName ? modelName : underscoredIf(pluralize(modelName), underscored)`.
   `pluralize`·`singularize`는 inflection 1.13.4의 규칙 데이터(`uncountable_words`·`plural_rules`·`singular_rules`,
   `src/schema/orm/inflection-rules.ts`에 스크립트로 옮김)와 `_apply_rules`를, `underscore`는 inflection `underscore`를,

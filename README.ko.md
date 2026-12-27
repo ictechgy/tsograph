@@ -69,7 +69,9 @@ method를 쓰지 않은 호출에 적용되므로, 소스가 `defaults`를 `meth
 이어지지 않게 읽으면 변경·유출된 클라이언트의 그런 호출(`axios('/users')`, `axios({ url })`)은 `methodDynamic`이다.
 `defaults`를 통째로 꺼내면(`const d = axios.defaults`, `axios['defaults']`, `const { defaults: d } = axios`) 그
 클라이언트의 변경으로 센다. 키가 상수면 타입 표기로 넓혀도 초기값을 읽고(`const key: string = 'defaults'; axios[key]`), 값을
-모르는 키로 꺼낸 것(`axios[key]`, 바로 부르는 `axios[method]('/x')`는 제외)도 `defaults`일 수 있다고 본다. `axios.create()`에 준 `method`도 인스턴스의 기본값이라, `api.defaults.method = 'post'`가
+모르는 키로 꺼낸 것(`axios[key]`, 바로 부르는 `axios[method]('/x')`는 제외)도 `defaults`일 수 있다고 본다. 초기값을 읽지 못한 키는
+타입으로 판정하고(`const key: 'defaults' = JSON.parse(…)`), 문자열 색인 타입으로 넓힌 수신 객체(`const bag: Record<string, any> = axios;
+bag[key]`)는 그런 키 어느 것으로도 `defaults`를 내줄 수 있다고 본다. `axios.create()`에 준 `method`도 인스턴스의 기본값이라, `api.defaults.method = 'post'`가
 있으면 `api('/users')`도 `methodDynamic`이다. `axios(arg)`·
 `axios.request(arg)`의 인자가 문자열 URL임을 증명하지 못하면 설정 객체일 수 있어 `methodDynamic`이고,
 `__proto__: 값`이 있는 옵션 객체는 `method`를 물려받을 수 있어 역시 모르는 설정이다. 다시 대입한 함수 선언
@@ -380,7 +382,7 @@ Next.js route 파일은 TypeScript 파서로 읽기만 하고, Node 백엔드는
 `next.config.*`는 정적으로 읽는다: `export default`·`module.exports`·`export =`를 `const` 바인딩,
 `satisfies`/`as`, 따라갈 수 있는 전개까지 따라간다. 재할당·속성 변경(파일 어디서든 — 중첩 블록·함수 안 포함 — 선언한
 별칭이나 `const { images } = config`처럼 꺼낸 일부, `const { config: alias } = { config }`처럼 객체·배열 리터럴에 담았다가
-꺼낸 별칭을 거친 변경,
+꺼낸 별칭, `const { alias = config } = {}`처럼 구조 분해 원소·매개변수의 기본값으로 받은 별칭을 거친 변경,
 `({ basePath: alias.basePath } = …)` 같은 구조 분해 대입의 대상, `delete`, 반복문이 값을 넣는 대상 포함)·`Object.assign`
 대상이 된 이름은 따라가지 않고, 내보낸 뒤에 쓴 키(`module.exports.basePath = …`, `module['exports'].basePath = …`,
 `exports.basePath = …`, `const cfg = module.exports; cfg.basePath = …` 같은 별칭을 거친 쓰기)는 모르는 값이다.
@@ -610,9 +612,15 @@ package.json이 있는 패키지마다:
 변경이다. 대상을 괄호나 타입 단언으로 감싸도 쓰기다(`delete (module.exports.schema)`, `(c.schema)++`).
 객체인 멤버를 다른 곳에 넘기거나 별칭에 담는 것도 그렇다(`Object.assign((module.exports).typedSql, { path: 'live' })`,
 `const t = config.typedSql; t.path = 'live'`): 문자열 같은 원시 값인 멤버와 판정에만 쓰는 자리(`if (config.typedSql)`)만 읽기다.
+변경은 최상위 필드별로 센다: `typedSql`을 바꾸거나 별칭에 담아도 `schema`는 그대로 읽고(스키마는 읽고 TypedSQL 파일만
+`unresolved-typed-sql:`로 빼 둔다), `schema`를 바꿔도 `typedSql.path`는 그대로 읽는다. 어느 필드인지 모르는 변경(객체 전체를 넘기거나
+별칭에 담기, 계산한 키로 쓰기)만 둘 다 버린다. 계산한 속성 키는 문자열 리터럴이거나 문자열로 초기화한 최상위 `const`일 때 읽는다
+(`const k = 'path'; … typedSql: { path: 'old', [k]: 'live' }`는 `live`). 그 밖의 계산한 키는 그 객체의 어느 속성이든 덮었을 수 있다.
 `require('prisma/config')`는 파일이 `require`를 따로 선언하지 않았을 때만
 인정한다(`module`·`node:module`의 `createRequire`로 만든 `require`는 그대로 로더다).
-설정한 경로가 없으면 `missing-prisma-schemas:`.
+설정한 경로가 없으면 `missing-prisma-schemas:`. 제 스키마를 가리켰지만 읽지 못한 패키지(읽지 못한 설정, 없는 경로, `--project` 밖의
+스키마)도 패키지 경계는 남는다: 그 패키지의 파일과, 그 파일에 import로 이어진 파일의 Prisma 클라이언트 호출은 다른 패키지의 스키마로
+정하지 않고 `dynamic`으로 낸다.
 
 스키마 루트마다 따로 판정한다. 한 패키지의 `mongodb` 스키마가 다른 패키지의 SQL 스키마 사실을 지우지 않고,
 한 스키마의 `previewFeatures = ["typedSql"]`이 다른 스키마의 `sql/` 폴더를 읽게 하지 않는다.
@@ -625,7 +633,8 @@ package.json이 있는 패키지마다:
 부르는 쪽이 넘기는 인자로도 건너오므로, 다른 패키지가 가져다 제 클라이언트로 부르는 `list(db)`의 `db.order`는
 `dynamic`으로 남는다. 워크스페이스 패키지 이름에 하위 경로를 붙인 import(`@fixture/sql/src/list`)는 그 패키지
 디렉터리 안의 파일로 풀어 따라가므로(그 패키지의 `package.json`에 `exports`가 있으면 그 표를 먼저 읽어 `"./list": "./src/list.js"`가
-가리키는 파일로 풀고, 표가 한 파일로 정하지 못하는 하위 경로 — 없는 키, 패턴, 조건마다 다른 대상 — 는 풀지 않는다), 그 패키지가 패키지 밖 파일(`tools/list.ts`)에서 다시 내보내기만 하는 함수도
+가리키는 파일로 풀고 — 적힌 파일이 디스크에 있으면 그 파일이다(Node는 옆에 `list.ts`가 있어도 `list.js`를 연다). 없을 때만 같은 이름의
+TypeScript 소스로 푼다 — 표가 한 파일로 정하지 못하는 하위 경로 — 없는 키, 패턴, 조건마다 다른 대상 — 는 풀지 않는다), 그 패키지가 패키지 밖 파일(`tools/list.ts`)에서 다시 내보내기만 하는 함수도
 부르는 쪽과 이어진다. 그래도 파일로 풀리지 않는 그 패키지 소스 import는 그 패키지의 모든 파일과, 그 소스와 import로
 이어진 모든 파일에 그렇게 센다. 어느 패키지에도 속하지 않는 파일은 그 묶음이 가리키는 범위가 하나일 때 그 스키마를 쓴다
 (`import { PrismaClient } from './packages/sql/generated/client'`). 단 그런 파일이 지정자만으로는 스키마를 알 수

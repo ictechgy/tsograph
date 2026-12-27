@@ -9,6 +9,7 @@
 두 번째 재검토(Astra R2, 2026-12-27, `10975b8` 기준)의 항목은 "재검토 2차 H1"처럼 적었다.
 세 번째 재검토(Astra R3, 2026-12-27, `b259c95` 기준)의 항목은 "재검토 3차 H1"처럼 적었다.
 네 번째 재검토(Astra R4, 2026-12-27, `a523be5` 기준)의 항목은 "재검토 4차 H1"처럼 적었다.
+다섯 번째 재검토(Astra R5, 2026-12-27, `d341ada` 기준)의 항목은 "재검토 5차 H1"처럼 적었다.
 
 ### Security
 
@@ -31,6 +32,81 @@
 
 ### Fixed
 
+- routes(Express): 나중에 보내는 응답 호출을 호출한 자리에서 상태가 고정된 것으로 보던 문제를 고쳤다(재검토 5차 H1, 회귀).
+  `app.use((q, res) => { res.sendFile(path); res.status(404); })`는 실제 404인데 `ANY /{**}` 선언이 됐다. `sendFile`·`sendfile`·
+  `download`와 콜백 없는 `render`는 파일·템플릿을 처리한 뒤에 헤더를 쓰므로, 같은 틱에 뒤따라 쓴 상태가 보낸 상태다. 그런 호출
+  뒤에 `await`·`yield`를 지나거나 나중에 도는 함수 안에서 쓴 상태는 전송보다 먼저인지 모르므로 `route-coverage:`로 낸다. 콜백을
+  준 `render`는 스스로 보내지 않는 것으로 읽는다. `res.redirect(404, '/gone')`처럼 인자가 둘인 `redirect`는 첫 인자를 상태로
+  읽는다(예전에는 302로 고정했다). 바뀌는 동작: 나중에 보내는 호출 뒤에 `await`를 두고 상태를 쓰는 처리기는 한계가 된다.
+- routes·schema: 초기값보다 먼저 불리는 함수가 읽는 `var`를 초기값으로 확정하던 문제를 고쳤다(재검토 5차 H2·H9·H6, 회귀).
+  `mount(app); { var part = 'old'; } function mount(a) { a.get('/api/' + part, h); }`는 `part`가 undefined일 때 등록하는데
+  `/api/old`를 냈다. 다른 함수 안의 읽기는 그 함수가 초기값보다 먼저 불릴 수 있는지를 따진다: 이름으로만 닿는 함수(함수 선언,
+  변수에 담은 함수 식·화살표 함수, 변수에 담은 객체·클래스의 메서드)는 그 이름이 초기값보다 앞에서 또는 먼저 불릴 수 있는 다른
+  함수 안에서 쓰였는지로, 인자로 바로 넘긴 함수와 즉시 실행 함수는 초기값보다 앞에 있는지로 본다. 앞에서 만들고 초기값 뒤에서만
+  부르는 함수는 그대로 초기값을 읽는다. Drizzle의 `const db = make(); { var extra = { row }; } function make() { return
+  drizzle(client, { schema: { row: actual, ...extra } }); }`는 `db.query.row`가 `live`인데 `decoy`를 냈고, 이제 dynamic 사실과
+  `orm-naming-unverified:`다. NestJS 동적 모듈의 `if (flag) { var extra = { controllers: [A] }; return …; } return { module:
+  Feature, controllers: [B], ...extra }`는 마지막 `return`의 `extra`가 undefined인데 `/a/x`를 선언으로 냈고, 이제 초기값을
+  거쳤는지 모르는 `var`를 읽지 않아 그 목록을 `route-coverage:`로 낸다.
+- schema(Drizzle): 갈래로 고른 `schema`·옵션을 "스키마 없음"으로 보고 export 이름으로 대신하던 문제를 고쳤다(재검토 5차 H9).
+  `drizzle(client, { schema: schema ?? { row: actual } })`의 `db.query.row`는 `live`일 수 있는데 `decoy`를 냈다. 조건식·`??`·
+  `||`·`&&`로 고른 값과 그런 값을 담은 변수, 본문을 읽을 수 있는 프로젝트 함수가 돌려줬지만 한 객체로 정해지지 않는 값은 읽지 못한
+  스키마다(dynamic 사실과 `orm-naming-unverified:`). 본문이 없는 선언(`declare function load(): any`)과 패키지 함수의 결과는
+  예전처럼 export 이름으로 찾는다.
+- schema(Prisma): `typedSql` 하나를 바꾼 `prisma.config.*`의 스키마까지 버려, 그 패키지의 호출을 다른 패키지의 스키마 이름으로
+  확정하던 문제를 고쳤다(재검토 5차 H10, 회귀). sql·pg 두 패키지가 `Order`를 두고 pg만 `@@map("orders2")`를 쓸 때, pg의
+  `module.exports = { schema: 'prisma/schema.prisma', typedSql: { path: 'sql' } }; const c = module.exports.typedSql;
+  c.path = 'live'`는 설정 전체를 읽지 못한 것이 되어 pg 스키마가 빠졌고, pg의 `db.order`(실제 `orders2`)가 sql의 `Order`가 됐다.
+  이제 변경을 최상위 필드별로 센다: `typedSql`을 바꾸거나 별칭에 담으면 `typedSql.path`만 읽지 못함이고(`unresolved-typed-sql:`,
+  TypedSQL 파일만 뺀다) `schema`는 그대로 읽는다. `schema`를 바꾸면 `schema`만, 어느 필드인지 모르는 변경(객체 전체의 별칭·인자,
+  계산한 키로 쓰기)은 둘 다 읽지 못함이다. 제 스키마를 가리켰지만 읽지 못한 패키지(읽지 못한 설정, 없는 경로, `--project` 밖의
+  스키마)는 이름 표 없는 범위로 남겨, 그 패키지의 파일과 그 파일에 import로 이어진 파일의 클라이언트 호출을 다른 패키지의
+  스키마로 정하지 않고 dynamic으로 낸다(다른 패키지의 사실은 그대로다). 계산한 속성 키도 읽는다: `const k = 'path'; … typedSql:
+  { path: 'old', [k]: 'live' }`는 실제 로더가 `live`를 읽는데 `old`를 확정했다. 문자열 리터럴이나 문자열로 초기화한 최상위
+  `const`인 키는 그 이름으로 읽고(같은 키는 마지막이 이긴다), 풀지 못한 키는 그 객체의 어느 속성이든 덮었을 수 있어 읽지 못함이다.
+  그 키의 접근자·메서드(`get schema() { … }`)도 읽지 못함이다. 바뀌는 동작: `typedSql`만 바꾼 설정은 `unresolved-prisma-config:`
+  대신 `unresolved-typed-sql:`을 내고 스키마 사실을 낸다. 다른 필드(`datasource` 등)만 바꾼 설정은 두 경로를 그대로 읽는다.
+- schema(Prisma): `exports`가 가리킨 `.js` 파일이 있는데 옆의 `.ts`로 바꿔 잇던 문제를 고쳤다(재검토 5차 H11, 회귀).
+  `"exports": { "./list": "./src/list.js" }`인 sql 패키지에 `src/list.js`(패키지 밖 `tools/list.ts`를 다시 내보낸다)와
+  `src/list.ts`(`decoy`)가 함께 있으면 Node는 `.js`를 연다. TypeScript 해석대로 `list.ts`에 이어 `tools/list.ts`가 pg와 이어지지
+  않았고, pg가 넘긴 클라이언트의 `db.order`(실제 `orders2`)를 `Order`로 확정했다. 표가 가리킨 파일이 디스크에 있으면 그 파일이
+  진입점이다: 스캔한 소스면 그 파일에 잇고, 아니면(JSON 등) 풀지 않아 그 범위 전체를 건너온 것으로 본다. 그 파일이 없을 때만
+  빌드 전 소스(`list.ts`)로 바꿔 찾는다.
+- routes(Express 등): 갈래로 고른 객체를 구조 분해한 라우터의 후보를 기본값 하나로 줄이던 문제를 고쳤다(재검토 5차 H3, 회귀).
+  `let { r = a } = false ? {} : { r: b }; if (false) r = a; r.get('/ping', h)`는 실제 `/b/ping`인데 범위가 `/a/ping`뿐이었다.
+  원본이 조건식·`??`·`||`로 고른 값이면 갈래마다 속성을 읽어 후보를 합치고(모두 조건부), 읽지 못한 갈래가 있으면 읽은 후보의
+  범위와 함께 범위 없는 `route-coverage:`를 남긴다. 기본값이 없는 `const { r } = flag ? { r: a } : { r: b }`의 등록도 이제 조용히
+  빠지지 않고 두 경로의 범위로 남는다.
+- routes(Fastify): 등록하는 파일이 최상위 `await`로 플러그인을 먼저 돌리는 순환 import에서 뒤늦은 `fp()`를 등록보다 앞이라고
+  확정하던 문제를 고쳤다(재검토 5차 H4). 진입 파일이 `import './mount.js'` 뒤에 `export async function routes(a) { … } fp(routes);`를
+  두고, `mount.js`가 그 `routes`를 가져와 `app.register(routes, { prefix: '/v1' }); await app.ready();`를 최상위에서 하면 실제
+  경로는 `/v1/x`인데 `/x`를 냈다. 쓰기가 있는 파일이 등록하는 파일을 불러오고, 등록하는 파일이 쓰기가 있는 파일을 (다른 파일을
+  거쳐서라도) 불러오며, 그 순환에서 불러온 파일 어느 하나에 최상위 `await`가 있으면 건너뛰는지 모르는 것으로 본다(접두사까지만
+  아는 dynamic). 최상위 `await`가 없는 순환과 순환이 없는 등록은 그대로 `fp()`가 먼저다.
+- routes(NestJS): 매개변수 기본값과 선택적 호출의 인자를 조건 없이 실행되는 자리로 보던 문제를 고쳤다(재검토 5차 H5).
+  `function setup(x: unknown = apply(app)) {} setup(true)`와 `opts.run?.(apply(app))`의 `apply(app)`는 실행되지 않을 수 있는데
+  그 안의 `setGlobalPrefix('api')`를 확정해 `/api/a/x`를 냈다(실제 `/a/x`). 매개변수·구조 분해 원소의 기본값, 선택적 호출·접근의
+  인자, `&&=`·`||=`·`??=`의 오른쪽을 조건 아래의 자리로 센다(`unresolved-route-prefix:`, base).
+- routes(client): 문자열 색인 타입으로 넓힌 수신 객체와 초기값을 읽지 못한 리터럴 타입 키로 꺼낸 axios `defaults`를 놓치던 문제를
+  고쳤다(재검토 5차 H7). `const bag: Record<string, any> = axios; const key: 'defaults' = JSON.parse('"defaults"');
+  const d = bag[key]; d.method = 'post'; axios('/users')`는 POST인데 GET을 확정했다. 키의 초기값을 읽지 못하면 키의 타입으로
+  판정하고, 수신 객체의 타입이 문자열 색인을 가지면 어느 문자열 키로든 `defaults`를 내줄 수 있다고 본다. 리터럴 타입이
+  `defaults`·`interceptors`가 아닌 키(`'get'`)와 바로 부르는 `bag[method]('/x')`는 그대로다.
+- schema(ORM): 선택적 사슬을 거친 값의 대체값과 nullish일 수 있는 이름 인자로 이름을 확정하던 문제를 고쳤다(재검토 5차 H8).
+  `pgTable(cfg?.names.table ?? 'live', …)`는 `cfg`가 없으면 사슬 전체가 undefined라 `live`인데, 사슬의 끝만 보고 `old`를 냈다.
+  선택적 사슬 안의 접근·호출은 nullish일 수 있는 값이다. `pgTable('t', { live: text(false ? 'old' : void 0) })`의 열 이름은 키
+  `live`인데 `old`를 냈다: 이름을 정하는 값의 조건식에 nullish 갈래가 있으면 남은 갈래의 문자열로 확정하지 않는다(대체값을 고르는
+  `x ?? 'name'`의 왼쪽으로 읽을 때는 예전처럼 그 값을 본다). 열 이름 인자가 문자열일 수도 nullish일 수도 있으면 그 문자열로도
+  키로도 확정하지 않고 그 컬럼을 내지 않는다. 바뀌는 동작: TypeORM `@Entity(flag ? 'old' : undefined)`와 Sequelize
+  `tableName: flag ? 'old' : undefined`처럼 nullish 갈래가 있는 이름 인자도 dynamic이다.
+- routes(Next): 구조 분해 원소·매개변수의 기본값으로 받은 설정 객체의 별칭을 거친 변경을 놓치던 문제를 고쳤다(재검토 5차 M2).
+  `const config = { basePath: '/old' }; { const { alias = config } = {}; ({ basePath: alias.basePath } = { basePath: '/new' }); }
+  export default config`는 Next가 `/new`를 읽는데 `/old/api/items`를 냈다. 기본값 식도 별칭으로 이어 `non-literal-export`로 낸다.
+- schema(Sequelize): `as string`으로 단언한 옵션 객체를 연결 문자열로 읽던 문제를 고쳤다(재검토 5차 M6).
+  `const opts: any = { dialect: 'postgres', define: { freezeTableName: true } }; let uri: string = opts as string;
+  if (false) uri = 'postgres://localhost'; new Sequelize(uri)`의 모델 `Pet`은 테이블 `Pet`인데 `Pets`를 확정했다. `as string`·
+  `<string>` 단언과 괄호는 값을 바꾸지 않으므로 안의 값을 본다: 객체·배열 리터럴이나 그런 값을 담은(또는 다시 대입받은) 변수,
+  그런 값이 갈래에 있는 식이면 옵션 객체일 수 있다. `process.env.DATABASE_URL as string`은 그대로 연결 문자열이다.
 - routes(Express·Koa): 헤더를 보낸 뒤의 상태 쓰기를 보낸 상태로 읽던 문제를 고쳤다(재검토 4차 H1, 회귀).
   `app.use((q, res) => res.status(404).end().status(200))`은 보낸 상태가 404인데 `ANY /{**}` 선언이 됐고, 반대로
   `res.end().status(404)`는 기본 상태로 응답하는 라우트인데 404 처리기로 빠졌다. 헤더를 보내는 호출(`end`·`send`·`json`·`jsonp`·

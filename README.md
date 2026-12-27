@@ -76,7 +76,9 @@ calls (`axios('/users')`, `axios({ url })`) through a mutated or escaped client 
 taking `defaults` out as a whole (`const d = axios.defaults`, `axios['defaults']`, `const { defaults: d } = axios`)
 counts as a change to that client. A constant key is read from its initializer even when an annotation
 widens its type (`const key: string = 'defaults'; axios[key]`), and a key whose value is unknown
-(`axios[key]`, but not a direct call such as `axios[method]('/x')`) may be `defaults` as well. A `method` given to `axios.create()` is an instance default too, so
+(`axios[key]`, but not a direct call such as `axios[method]('/x')`) may be `defaults` as well. A key whose initializer cannot
+be read is judged by its type (`const key: 'defaults' = JSON.parse(…)`), and a receiver widened to a string index type
+(`const bag: Record<string, any> = axios; bag[key]`) may hand out `defaults` under any such key. A `method` given to `axios.create()` is an instance default too, so
 `api.defaults.method = 'post'` makes `api('/users')` `methodDynamic` as well. `axios(arg)`/`axios.request(arg)` whose argument is not proven to be a
 string URL may carry a config object, so its method is `methodDynamic`; an options object with
 `__proto__: value` may inherit `method`, so it is unknown too. A function declaration that is
@@ -508,7 +510,8 @@ bundled docs under `dist/docs/`), not guessed.
 followed through `const` bindings, `satisfies`/`as`, and resolvable spreads. Names that are
 reassigned, mutated (also through an alias declared anywhere in the file — a nested block or function
 included — a part taken out of it such as `const { images } = config`, or an alias taken back out of an
-object or array literal such as `const { config: alias } = { config }`, as a target of a destructuring assignment such as
+object or array literal such as `const { config: alias } = { config }`, or an alias that receives it as the default of a
+destructured element or parameter such as `const { alias = config } = {}`, as a target of a destructuring assignment such as
 `({ basePath: alias.basePath } = …)`, by `delete`, or as a loop target), or passed to `Object.assign`
 are not followed, and a key written after the export (`module.exports.basePath = …`,
 `module['exports'].basePath = …`, `exports.basePath = …`, or through an alias such as
@@ -784,10 +787,19 @@ Parentheses and type assertions around the target do not hide a write (`delete (
 `(c.schema)++`). Handing an object-valued member to other code or keeping it in an alias counts too
 (`Object.assign((module.exports).typedSql, { path: 'live' })`, `const t = config.typedSql; t.path = 'live'`):
 only members holding a primitive such as a string, and positions that merely test the value
-(`if (config.typedSql)`), are plain reads. `require('prisma/config')`
+(`if (config.typedSql)`), are plain reads. Changes are counted per top-level field: writing to or aliasing
+`typedSql` leaves `schema` readable (the schema is read and only the TypedSQL files are withheld, under
+`unresolved-typed-sql:`), writing to `schema` leaves `typedSql.path` readable, and only a change that cannot be
+attributed to one field — the whole object handed out or aliased, a write through a computed key — discards both.
+A computed property key is read when it is a string literal or a top-level `const` initialized with one
+(`const k = 'path'; … typedSql: { path: 'old', [k]: 'live' }` is `live`); any other computed key may shadow every
+property of that object. `require('prisma/config')`
 counts only when the file does not declare its own `require` (a `require` made by `createRequire`
 from `module`/`node:module` is still the loader). A configured path that does not exist:
-`missing-prisma-schemas:`.
+`missing-prisma-schemas:`. A package that points at its own schema which tsograph could not read (an unresolved
+config, a missing path, a schema outside `--project`) keeps its package boundary: the Prisma client calls in its
+files, and in files connected to them by imports, are `dynamic` instead of being resolved with another package's
+schema.
 
 Each schema root is judged on its own. A `mongodb` schema in one package does not remove the
 facts of a SQL schema in another, and `previewFeatures = ["typedSql"]` in one schema does not
@@ -803,7 +815,9 @@ inside that one package: a client can arrive as the return value of an imported 
 argument from a caller, so `list(db)` in one package that another package imports and calls with its
 own client keeps `db.order` `dynamic`. A workspace package name with a subpath
 (`@fixture/sql/src/list`) is followed into that package's directory (when that package's `package.json`
-has `exports`, that map is consulted first, so `"./list": "./src/list.js"` leads to that file, and a
+has `exports`, that map is consulted first, so `"./list": "./src/list.js"` leads to that file — the file as
+written when it exists on disk, because Node opens `list.js` even when a sibling `list.ts` exists, and the TypeScript
+source of the same name only when it does not — and a
 subpath the map does not pin to one file — a missing key, a pattern, different targets per condition —
 is left unresolved), so a function the package only
 re-exports from a file outside it (`tools/list.ts`) is connected to the caller too; an import of that
