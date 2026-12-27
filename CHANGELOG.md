@@ -89,6 +89,14 @@
   H8). `export const table = (false ? 'old' : null) satisfies string | null`을 `import * as names`로 읽은
   `pgTable(names.table ?? 'live', …)`는 실제 `live`인데 `old`를 냈다. 값을 읽을 때와 nullish를 따질 때 모두 괄호·`as`·`satisfies`·
   `<T>` 단언·`!`를 벗기고, nullish 판정은 `await`도 벗기며 `void` 식을 nullish로 본다.
+- routes(Next.js): `next.config.*`에서 객체·배열 리터럴에 담았다가 꺼낸 별칭을 거친 쓰기를 놓치던 문제를 고쳤다(재검토 4차 M2).
+  `const { config: alias } = { config }; ({ basePath: alias.basePath } = { basePath: '/new' });`는 Next가 `/new`를 읽는데 `/old`를
+  확정했다. 별칭은 리터럴·펼침·조건식·`||`·`&&`·`??`·쉼표 식 안에 담긴 이름과, 구조 분해 대입의 대상 이름까지 잇는다.
+- schema(Sequelize): `: string`으로 선언한 변수의 초기값이 `any` 값이어도 연결 URI로 보던 문제를 고쳤다(재검토 4차 M6).
+  `const opts: any = { dialect: 'postgres', define: { freezeTableName: true } }; let uri: string = opts; if (false) uri =
+  'postgres://localhost'; new Sequelize(uri)`는 실제 `Pet`인데 기본 복수형 `Pets`를 냈다. `: string` 표기는 초기값과 다시 대입한
+  값이 모두 문자열로 보일 때만 믿는다. 바뀌는 동작: `const uri: string = getUrl()`처럼 문자열인지 보이지 않는 초기값의 변수는 URI로
+  확정하지 않는다.
 - routes: 한계마다의 스코프는 상한 안인데 문서 전체로는 isthmus 상한을 넘어 문서째 거부되던 문제를 고쳤다(재검토 3차 H12).
   서로 다른 패키지의 미들웨어 6개를 리터럴 경로 1,667개에 붙이면(`app.use(['/p0', …, '/p1666'], m0, …, m5)`) 스코프 경로 원소가
   10,002개가 되어 isthmus가 `Too many scoped channels or path templates.`로 끝났다. 이제 문서 전체에서 스코프 항목 1,000개와 경로

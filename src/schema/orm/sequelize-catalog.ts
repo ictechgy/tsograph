@@ -771,6 +771,8 @@ function looksLikeString(expression: ts.Expression, evaluator: OrmEvaluator, dep
  * 식별자가 가리키는 변수·매개변수가 문자열임이 선언에서 보이는지 본다. 다시 쓰는 변수는 초기값을 믿지 않는다. `: string` 표기도
  * 다시 대입한 값이 모두 문자열로 보일 때만 믿는다 — `any` 값은 표기를 거스르지 않고 들어간다:
  * `let uri: string = …; const opts: any = { … }; uri = opts; new Sequelize(uri)`의 `uri`는 옵션 객체다(재검토 3차 M6).
+ * 초기값도 같다: `let uri: string = opts`는 처음부터 옵션 객체를 담는다. 초기값이 있으면 그것이 문자열로 보일 때만 표기를 믿는다.
+ * 예전에는 다시 대입한 값만 확인해, 초기값이 `any` 옵션 객체인 변수를 URI로 읽고 `freezeTableName`을 놓쳤다(재검토 4차 M6).
  *
  * @param identifier 식별자
  * @param evaluator 평가기
@@ -785,6 +787,7 @@ function bindingLooksLikeString(identifier: ts.Identifier, evaluator: OrmEvaluat
   const reassigned = symbol !== undefined && evaluator.binder.writes.isReassigned(symbol);
   if (declaration.type !== undefined) {
     if (declaration.type.kind !== ts.SyntaxKind.StringKeyword) return false;
+    if (declaration.initializer !== undefined && !looksLikeString(declaration.initializer, evaluator, depth + 1)) return false;
     if (!reassigned) return true;
     const writes = evaluator.binder.writes.writes(symbol);
     return writes !== undefined && writes.plain && writes.assignments.every((assignment) => looksLikeString(assignment.right, evaluator, depth + 1));

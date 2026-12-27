@@ -507,7 +507,8 @@ bundled docs under `dist/docs/`), not guessed.
 `next.config.*` is read statically: `export default`, `module.exports`, or `export =`,
 followed through `const` bindings, `satisfies`/`as`, and resolvable spreads. Names that are
 reassigned, mutated (also through an alias declared anywhere in the file — a nested block or function
-included — or a part taken out of it such as `const { images } = config`, as a target of a destructuring assignment such as
+included — a part taken out of it such as `const { images } = config`, or an alias taken back out of an
+object or array literal such as `const { config: alias } = { config }`, as a target of a destructuring assignment such as
 `({ basePath: alias.basePath } = …)`, by `delete`, or as a loop target), or passed to `Object.assign`
 are not followed, and a key written after the export (`module.exports.basePath = …`,
 `module['exports'].basePath = …`, `exports.basePath = …`, or through an alias such as

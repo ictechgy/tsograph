@@ -66,26 +66,84 @@ function withAliasedMutations(mutated: Set<string>, aliases: readonly (readonly 
  * 잇는다 — 같은 이름의 다른 변수까지 이어져도 "바뀔 수 있음"이 늘 뿐이다. 예전에는 최상위 `const`만 보아
  * `if (true) { const alias = config; ({ basePath: alias.basePath } = …) }`의 쓰기가 `config`에 닿지 않았다(재검토 3차 M2).
  *
+ * 오른쪽이 객체·배열 리터럴이나 갈래가 있는 식이면 그 안에 담긴 이름이 모두 원본이다: `const { config: alias } = { config }`와
+ * `({ config: alias } = { config })`의 `alias`는 `config`와 같은 객체다. 키를 맞춰 보지 않고 패턴이 묶는 모든 이름을 리터럴에 담긴
+ * 모든 이름에 잇는다. 예전에는 오른쪽이 이름이나 속성 접근일 때만 이어, 리터럴에 담았다 꺼낸 별칭의 쓰기가 `config`에 닿지
+ * 않았다(재검토 4차 M2).
+ *
  * @param sourceFile 파싱한 파일
  * @returns (별칭 이름, 원본 뿌리 이름) 목록
  */
 function collectAliasEdges(sourceFile: ts.SourceFile): [string, string][] {
   const edges: [string, string][] = [];
   const add = (names: readonly string[], source: ts.Expression | undefined): void => {
-    const root = source === undefined ? undefined : rootName(unwrapExpression(source));
-    if (root !== undefined) for (const name of names) if (name !== root) edges.push([name, root]);
+    for (const root of source === undefined ? [] : heldRoots(source, 0)) for (const name of names) if (name !== root) edges.push([name, root]);
   };
   const visit = (node: ts.Node): void => {
     if (ts.isVariableDeclaration(node)) add(boundNames(node.name), node.initializer);
-    else if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
-      // 이름에 담는 대입만 별칭이다. `module.exports = config` 같은 속성 대입은 내보낸 뒤의 키별 쓰기 규칙이 따로 본다.
-      const left = unwrapExpression(node.left);
-      if (ts.isIdentifier(left)) add([left.text], node.right);
-    }
+    // 이름에 담는 대입만 별칭이다. `module.exports = config` 같은 속성 대입은 내보낸 뒤의 키별 쓰기 규칙이 따로 본다.
+    else if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken) add(assignedNames(node.left, 0), node.right);
     ts.forEachChild(node, visit);
   };
   visit(sourceFile);
   return edges;
+}
+
+/**
+ * 식의 값이 가리키거나 담고 있을 수 있는 객체의 뿌리 이름들이다: 이름·속성 접근의 뿌리, 객체·배열 리터럴에 담긴 값(전개 포함),
+ * 조건식과 `||`·`&&`·`??`·쉼표의 갈래다. 호출 결과는 따라가지 않는다.
+ *
+ * @param expression 식
+ * @param depth 리터럴·갈래를 따라 들어간 깊이
+ * @returns 뿌리 이름 목록
+ */
+function heldRoots(expression: ts.Expression, depth: number): string[] {
+  const inner = unwrapExpression(expression);
+  if (depth > 32) return [];
+  if (ts.isObjectLiteralExpression(inner)) {
+    return inner.properties.flatMap((property) => {
+      if (ts.isPropertyAssignment(property)) return heldRoots(property.initializer, depth + 1);
+      if (ts.isShorthandPropertyAssignment(property)) return [property.name.text];
+      return ts.isSpreadAssignment(property) ? heldRoots(property.expression, depth + 1) : [];
+    });
+  }
+  if (ts.isArrayLiteralExpression(inner)) return inner.elements.flatMap((element) => heldRoots(ts.isSpreadElement(element) ? element.expression : element, depth + 1));
+  if (ts.isConditionalExpression(inner)) return [...heldRoots(inner.whenTrue, depth + 1), ...heldRoots(inner.whenFalse, depth + 1)];
+  if (ts.isBinaryExpression(inner) && isValueChoice(inner.operatorToken.kind)) return [...heldRoots(inner.left, depth + 1), ...heldRoots(inner.right, depth + 1)];
+  const root = rootName(inner);
+  return root === undefined ? [] : [root];
+}
+
+/**
+ * 두 피연산자 중 하나가 결과 값이 되는 연산자(`||`·`&&`·`??`·쉼표)인지 본다.
+ *
+ * @param kind 연산자 토큰 종류
+ * @returns 그렇다면 true
+ */
+function isValueChoice(kind: ts.SyntaxKind): boolean {
+  return kind === ts.SyntaxKind.BarBarToken || kind === ts.SyntaxKind.AmpersandAmpersandToken || kind === ts.SyntaxKind.QuestionQuestionToken || kind === ts.SyntaxKind.CommaToken;
+}
+
+/**
+ * 대입의 왼쪽이 값을 담는 이름들이다: 식별자 자신, 그리고 구조 분해 대입 패턴 안에서 이름에 바로 담는 대상
+ * (`({ config: alias } = …)`, `[alias] = …`, 기본값·나머지 포함)이다. 속성에 쓰는 대상(`alias.basePath`)은 이름을 새로 묶지 않는다.
+ *
+ * @param target 대입의 왼쪽
+ * @param depth 패턴을 따라 들어간 깊이
+ * @returns 이름 목록
+ */
+function assignedNames(target: ts.Expression, depth: number): string[] {
+  const inner = unwrapExpression(target);
+  if (depth > 32) return [];
+  if (ts.isIdentifier(inner)) return [inner.text];
+  if (ts.isBinaryExpression(inner) && inner.operatorToken.kind === ts.SyntaxKind.EqualsToken) return assignedNames(inner.left, depth + 1);
+  if (ts.isArrayLiteralExpression(inner)) return inner.elements.flatMap((element) => assignedNames(ts.isSpreadElement(element) ? element.expression : element, depth + 1));
+  if (!ts.isObjectLiteralExpression(inner)) return [];
+  return inner.properties.flatMap((property) => {
+    if (ts.isPropertyAssignment(property)) return assignedNames(property.initializer, depth + 1);
+    if (ts.isShorthandPropertyAssignment(property)) return [property.name.text];
+    return ts.isSpreadAssignment(property) ? assignedNames(property.expression, depth + 1) : [];
+  });
 }
 
 /**

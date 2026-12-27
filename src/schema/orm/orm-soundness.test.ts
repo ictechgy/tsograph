@@ -431,6 +431,23 @@ test('TypeORM·Sequelize: 다시 대입해 읽지 못한 옵션 변수로 entity
     ["let uri: string = 'sqlite::memory:';", `[uri] = [${frozen} as any];`, 'const sequelize = new Sequelize(uri);'],
     [`function connect(uri: string) { uri = ${frozen} as any; return new Sequelize(uri); }`, "const sequelize = connect('sqlite::memory:');"],
   ]) assert.deepEqual(sequelize(construct), ['sequelize model Pet dyn'], construct.join(' '));
+  // 재검토 4차 M6: 초기값이 `any` 옵션 객체면 다시 대입한 값이 문자열이어도(또는 그 대입이 실행되지 않아도) 옵션 객체일 수 있다.
+  // 실제 Sequelize 6: `Pet`. 다시 대입한 값만 확인해 `Pets`를 냈다.
+  for (const construct of [
+    [`const opts: any = { dialect: 'postgres', define: { freezeTableName: true } };`, 'let uri: string = opts;', "if (false) uri = 'postgres://localhost';", 'const sequelize = new Sequelize(uri);'],
+    [`const opts: any = { dialect: 'postgres', define: { freezeTableName: true } };`, 'const uri: string = opts;', 'const sequelize = new Sequelize(uri);'],
+    ['declare function load(): any;', 'const uri: string = load();', 'const sequelize = new Sequelize(uri);'],
+    [`const uri: string = ${frozen} as any;`, 'const sequelize = new Sequelize(uri);'],
+    [`const opts: any = ${frozen};`, 'const first: string = opts;', 'const uri: string = first;', 'const sequelize = new Sequelize(uri);'],
+    [`function connect(uri: string = ${frozen} as any) { return new Sequelize(uri); }`, 'const sequelize = connect();'],
+  ]) {
+    // 옵션 객체를 끝까지 읽으면 실제 이름 `Pet`이고, 읽지 못하면 모름이다. 어느 쪽이든 기본 복수형 `Pets`는 아니다.
+    const lines = sequelize(construct);
+    assert.equal(lines.length === 1 && (lines[0] === 'Pet' || lines[0] === 'sequelize model Pet dyn'), true, `${construct.join(' ')} → ${lines.join()}`);
+  }
+  // 초기값이 문자열로 보이는 `: string` 변수와 초기값 없는 `: string` 선언은 그대로 연결 URI다.
+  assert.deepEqual(sequelize(["const uri: string = process.env.DATABASE_URL ?? 'sqlite::memory:';", 'const sequelize = new Sequelize(uri);']), ['Pets']);
+  assert.deepEqual(sequelize(['declare const uri: string;', 'const sequelize = new Sequelize(uri);']), ['Pets']);
   // 문자열로 보이는 값만 다시 대입한 `: string` 변수는 그대로 연결 URI다.
   assert.deepEqual(sequelize(["let uri: string = 'sqlite::memory:';", 'uri = process.env.DATABASE_URL as string;', 'const sequelize = new Sequelize(uri);']), ['Pets']);
   assert.deepEqual(sequelize(["let uri: string = 'postgres://localhost';", "uri = uri + '/app';", 'const sequelize = new Sequelize(uri);']), ['Pets']);

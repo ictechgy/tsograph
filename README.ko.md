@@ -379,7 +379,8 @@ Next.js route 파일은 TypeScript 파서로 읽기만 하고, Node 백엔드는
 
 `next.config.*`는 정적으로 읽는다: `export default`·`module.exports`·`export =`를 `const` 바인딩,
 `satisfies`/`as`, 따라갈 수 있는 전개까지 따라간다. 재할당·속성 변경(파일 어디서든 — 중첩 블록·함수 안 포함 — 선언한
-별칭이나 `const { images } = config`처럼 꺼낸 일부를 거친 변경,
+별칭이나 `const { images } = config`처럼 꺼낸 일부, `const { config: alias } = { config }`처럼 객체·배열 리터럴에 담았다가
+꺼낸 별칭을 거친 변경,
 `({ basePath: alias.basePath } = …)` 같은 구조 분해 대입의 대상, `delete`, 반복문이 값을 넣는 대상 포함)·`Object.assign`
 대상이 된 이름은 따라가지 않고, 내보낸 뒤에 쓴 키(`module.exports.basePath = …`, `module['exports'].basePath = …`,
 `exports.basePath = …`, `const cfg = module.exports; cfg.basePath = …` 같은 별칭을 거친 쓰기)는 모르는 값이다.
