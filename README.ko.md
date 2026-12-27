@@ -68,7 +68,8 @@ axios 1.20.0·ky 1.10.0(`prefixUrl`)·ky 2.1.0(`prefix`/`baseUrl`) 결합을 ist
 method를 쓰지 않은 호출에 적용되므로, 소스가 `defaults`를 `method`가 아닌 이름 있는 속성(`defaults.baseURL`)으로
 이어지지 않게 읽으면 변경·유출된 클라이언트의 그런 호출(`axios('/users')`, `axios({ url })`)은 `methodDynamic`이다.
 `defaults`를 통째로 꺼내면(`const d = axios.defaults`, `axios['defaults']`, `const { defaults: d } = axios`) 그
-클라이언트의 변경으로 센다. `axios.create()`에 준 `method`도 인스턴스의 기본값이라, `api.defaults.method = 'post'`가
+클라이언트의 변경으로 센다. 키가 상수면 타입 표기로 넓혀도 초기값을 읽고(`const key: string = 'defaults'; axios[key]`), 값을
+모르는 키로 꺼낸 것(`axios[key]`, 바로 부르는 `axios[method]('/x')`는 제외)도 `defaults`일 수 있다고 본다. `axios.create()`에 준 `method`도 인스턴스의 기본값이라, `api.defaults.method = 'post'`가
 있으면 `api('/users')`도 `methodDynamic`이다. `axios(arg)`·
 `axios.request(arg)`의 인자가 문자열 URL임을 증명하지 못하면 설정 객체일 수 있어 `methodDynamic`이고,
 `__proto__: 값`이 있는 옵션 객체는 `method`를 물려받을 수 있어 역시 모르는 설정이다. 다시 대입한 함수 선언

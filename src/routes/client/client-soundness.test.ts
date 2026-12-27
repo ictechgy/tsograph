@@ -265,3 +265,24 @@ test('대괄호·구조 분해로 꺼낸 defaults 별칭과 바뀐 인스턴스 
     assert.deepEqual(await scan(["void axios['defaults'].baseURL;", "axios('/users');"], installed), [['/users', 'GET', 'root']], label);
   }
 });
+
+test('타입 표기로 넓힌 상수 키와 값을 모르는 키로 꺼낸 defaults 별칭도 axios 호출을 확정하지 않는다', async () => {
+  // 실제 axios 1.20.0(재검토 4차 H7): `const key: string = 'defaults'; const d = axios[key]; d.method = 'post'; axios('/users')`는
+  // POST다. 키의 타입이 `string`으로 넓어져 `defaults`로 알아보지 못하고 GET을 확정했다.
+  const config = { 'tsconfig.json': '{"compilerOptions":{"module":"commonjs","esModuleInterop":true,"target":"ES2022","strict":false}}' };
+  const scan = (lines: readonly string[], installed: Record<string, string>): Promise<[string | null, string, string][]> => scanCalls({ ...installed, ...config, 'src/api.ts': ["import axios from 'axios';", ...lines, ''].join('\n') });
+  for (const installed of [{}, INSTALLED_AXIOS]) {
+    const label = Object.keys(installed).length === 0 ? 'not installed' : 'installed';
+    for (const lines of [
+      ["const key: string = 'defaults';", 'const d = axios[key];', "d.method = 'post';"],
+      ["const first: string = 'defaults';", 'const key: string = first;', 'const d = axios[key];', "d.method = 'post';"],
+      ["let key: string = 'defaults';", 'const d = axios[key];', "d.method = 'post';"],
+      ['declare const key: string;', 'const d = axios[key];', "d.method = 'post';"],
+      ["const key: string = 'defaults';", "axios[key].method = 'post';"],
+    ]) assert.deepEqual(await scan([...lines, "axios('/users');"], installed), [[null, 'dynamic', 'base']], `${label}: ${lines.join(' ')}`);
+    assert.deepEqual((await scan(["const key: string = 'defaults';", 'const d = axios[key];', "d.baseURL = 'https://example.test/base';", "axios.get('/users');"], installed)).map((fact) => [fact[0], fact[2]]), [[null, 'base']], label);
+    // 값이 `defaults`가 아닌 상수 키와, 키로 메서드를 골라 바로 부르는 자리는 defaults를 꺼내는 것이 아니다(과잉 보수 방지).
+    assert.deepEqual(await scan(["const key: string = 'get';", 'const read = axios[key];', "axios('/users');"], installed), [['/users', 'GET', 'root']], label);
+    assert.deepEqual((await scan(['declare const method: string;', "axios[method]('/computed');", "axios('/users');"], installed)).filter((fact) => fact[0] === '/users'), [['/users', 'GET', 'root']], label);
+  }
+});

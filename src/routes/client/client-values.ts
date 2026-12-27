@@ -2206,16 +2206,21 @@ function keyMayBe(checker: ts.TypeChecker, key: ts.Expression, name: string, rec
 }
 
 /**
- * 키 식이 가질 수 있는 문자열 값이다(리터럴·리터럴 타입·그 유니언). 숫자 타입은 속성 이름이 아니라 빈 목록이다.
+ * 키 식이 가질 수 있는 문자열 값이다(리터럴·리터럴 타입·그 유니언). 숫자 타입은 속성 이름이 아니라 빈 목록이다. 타입 표기로
+ * 넓힌 상수(`const key: string = 'defaults'`)는 타입이 `string`이어도 값은 초기값 하나라서 초기값을 읽는다 — 예전에는 타입만 봐서
+ * 이 키로 꺼낸 `axios[key]`를 `defaults`로 알아보지 못했다(재검토 4차 H7).
  *
  * @param checker 타입 검사기
  * @param key 키 식
+ * @param depth 상수 초기값을 따라간 깊이
  * @returns 값 목록, 정하지 못하면 undefined
  */
-function literalKeys(checker: ts.TypeChecker, key: ts.Expression): readonly string[] | undefined {
+function literalKeys(checker: ts.TypeChecker, key: ts.Expression, depth = 0): readonly string[] | undefined {
   const node = unwrap(key);
   if (ts.isStringLiteralLike(node)) return [node.text];
   if (ts.isNumericLiteral(node)) return [];
+  const initializer = ts.isIdentifier(node) && depth < 8 ? constInitializerOf(checker, node) : undefined;
+  if (initializer !== undefined) return literalKeys(checker, initializer, depth + 1);
   const type = checker.getTypeAtLocation(node);
   const keys: string[] = [];
   for (const part of type.isUnion() ? type.types : [type]) {
@@ -2223,6 +2228,19 @@ function literalKeys(checker: ts.TypeChecker, key: ts.Expression): readonly stri
     else if ((part.flags & ts.TypeFlags.NumberLike) === 0) return undefined;
   }
   return keys;
+}
+
+/**
+ * 식별자가 `const`로 선언한 변수면 그 초기값이다(다시 대입할 수 없으므로 값이 그것 하나다).
+ *
+ * @param checker 타입 검사기
+ * @param node 식별자
+ * @returns 초기값, `const` 변수가 아니면 undefined
+ */
+function constInitializerOf(checker: ts.TypeChecker, node: ts.Identifier): ts.Expression | undefined {
+  const declaration = checker.getSymbolAtLocation(node)?.valueDeclaration;
+  if (declaration === undefined || !ts.isVariableDeclaration(declaration) || !ts.isIdentifier(declaration.name)) return undefined;
+  return (declaration.parent.flags & ts.NodeFlags.Const) !== 0 ? declaration.initializer : undefined;
 }
 
 /**
@@ -2267,15 +2285,32 @@ function continuesOnlyWith(checker: ts.TypeChecker, node: ts.Node, name: string,
 }
 
 /**
- * 노드가 `defaults` 속성 접근인지 본다: `x.defaults`, 그리고 키 값이 `defaults`로 정해지는 `x['defaults']`·`x[key]`다.
+ * 노드가 `defaults` 속성 접근인지 본다: `x.defaults`, 그리고 키 값이 `defaults`로 정해지는 `x['defaults']`·`x[key]`다. 값을
+ * 정하지 못한 키(`let key: string`, 매개변수)는 수신자에 `defaults`가 있을 수 있으면 그럴 수 있다고 본다. 다만 바로 부르는 자리
+ * (`api[method]('/users')`)는 메서드를 고르는 것이라 `defaults`를 꺼내는 것이 아니다.
  *
  * @param checker 타입 검사기
  * @param node 노드
- * @returns 맞으면 true
+ * @returns 맞거나 그럴 수 있으면 true
  */
 function isDefaultsAccess(checker: ts.TypeChecker, node: ts.Node): node is ts.PropertyAccessExpression | ts.ElementAccessExpression {
   if (ts.isPropertyAccessExpression(node)) return node.name.text === 'defaults';
-  return ts.isElementAccessExpression(node) && literalKeys(checker, node.argumentExpression)?.includes('defaults') === true;
+  if (!ts.isElementAccessExpression(node)) return false;
+  const keys = literalKeys(checker, node.argumentExpression);
+  if (keys !== undefined) return keys.includes('defaults');
+  return !isCalled(node) && keyMayBe(checker, node.argumentExpression, 'defaults', node.expression);
+}
+
+/**
+ * 식이 (괄호·단언을 벗기면) 호출의 대상 자리에 있는지 본다.
+ *
+ * @param node 식
+ * @returns 바로 부르면 true
+ */
+function isCalled(node: ts.Expression): boolean {
+  let current: ts.Node = node;
+  while (ts.isParenthesizedExpression(current.parent) || ts.isNonNullExpression(current.parent) || ts.isAsExpression(current.parent)) current = current.parent;
+  return ts.isCallExpression(current.parent) && current.parent.expression === current;
 }
 
 /**

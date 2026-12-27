@@ -81,6 +81,10 @@
   if (false) cfg();`는 실제 `/a/x`인데 `/api/a/x`를 냈다. 이미 있는 앱을 꺼내 주기만 하는 함수의 결과는 받은 자리를 감싼 함수가
   조건 없이 실행되는지를 설정 호출과 같은 규칙으로 따지고, 앱을 새로 만들어 돌려주는 함수(`createApp()`)의 결과는 받은 자리가 곧
   앱이 생기는 자리라 그대로다.
+- routes(client): 타입 표기로 넓힌 상수 키와 값을 모르는 키로 꺼낸 axios `defaults`의 변경을 놓치던 문제를 고쳤다(재검토 4차
+  H7). `const key: string = 'defaults'; const d = axios[key]; d.method = 'post'; axios('/users')`는 실제 POST인데 GET을 냈다.
+  키가 `const`면 타입 표기와 상관없이 초기값을 읽고, 값을 모르는 키로 꺼낸 것도 `defaults`일 수 있다고 보아 그 클라이언트의 호출을
+  `methodDynamic`·`pathAnchor: "base"`로 낸다. 바로 부르는 `axios[method]('/x')`는 값을 꺼내 담는 것이 아니라 그대로다.
 - routes: 한계마다의 스코프는 상한 안인데 문서 전체로는 isthmus 상한을 넘어 문서째 거부되던 문제를 고쳤다(재검토 3차 H12).
   서로 다른 패키지의 미들웨어 6개를 리터럴 경로 1,667개에 붙이면(`app.use(['/p0', …, '/p1666'], m0, …, m5)`) 스코프 경로 원소가
   10,002개가 되어 isthmus가 `Too many scoped channels or path templates.`로 끝났다. 이제 문서 전체에서 스코프 항목 1,000개와 경로
