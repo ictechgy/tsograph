@@ -23,7 +23,9 @@ Prisma 규칙은 [README](../README.ko.md#tsograph-schema)에 있다. 출력은 
   변수의 속성을 선언 뒤에 바꾸면(`T.u = 'b'`, `Object.assign(T, …)`, 별칭·프로젝트 함수의 매개변수를 통한 쓰기) 그
   속성은 리터럴의 값으로 읽지 않는다. `left ?? right`·`left || right`는 왼쪽이 `null`·`undefined` 리터럴이면 오른쪽,
   왼쪽을 알면 왼쪽이다. 단 아는 왼쪽이 nullish일 수 있으면(`const maybe = flag ? 'old' : null`처럼 nullish 갈래가 있는
-  조건식, 그런 값을 받은 변수) 오른쪽도 결과일 수 있어 두 값이 같을 때만 그 값이다(`maybe ?? 'live'`는 dynamic). 구조
+  조건식, 그런 값을 받은 변수, 그런 값을 담은 객체 속성 `names.table`, 그런 값을 돌려주거나 값 없이 끝날 수 있는 프로젝트
+  함수의 호출 `getName()`, 출처를 따라가지 못한 속성·구조 분해 변수·매개변수) 오른쪽도 결과일 수 있어 두 값이 같을 때만 그
+  값이다(`maybe ?? 'live'`·`names.table ?? 'live'`는 dynamic). 구조
   분해로 만든 변수(`let { table } = { table: 'before' }; table = 'after';`)도 다시 대입하면 같은 규칙을 따른다. 왼쪽을 모를 때 오른쪽이 이름을 정하는 값(문자열·객체·테이블 등)이면 확정하지 않고
   (`process.env.TABLE ?? 'defaults'`는 dynamic), 클라이언트·저장소 같은 수신자면 오른쪽으로 읽는다
   (`globalThis.pool ?? new Pool()`).
@@ -88,7 +90,9 @@ tsograph는 기본 스키마(`public`)를 추측하지 않는다.
   또는 `NodePgDatabase<typeof schema>` 같은 타입 인자)이고, 스키마를 풀지 못하면 이름이 유일한 테이블 변수로 찾는다
   (스키마 키는 export 이름이다). 다만 옵션·스키마를 **줬는데 읽지 못한** 경우는 "스키마 없음"이 아니다: `drizzle(client,
   opts)`의 둘째 인자를 객체로 읽지 못함(다시 대입한 변수, 호출 결과), 선언 뒤에 쓴 `opts.schema = …`·풀지 못한 전개가
-  가린 `schema`, 다시 대입·변형한 변수나 끝까지 읽지 못한 객체로 준 스키마는 키를 export 이름으로 대신하지 않고
+  가린 `schema`, 다시 대입·변형한 변수나 그 변수에서 꺼낸 속성(`{ schema: opts.schema }`)·끝까지 읽지 못한 객체로 준 스키마,
+  모르는 값이 앞의 키를 덮은 스키마(`{ ...{ row }, row: choice }`), 객체 리터럴을 받은 적이 있지만 다시 대입해 읽지 못한
+  하나뿐인 인자(`let opts = { client, schema }; opts = …; drizzle(opts)`)는 키를 export 이름으로 대신하지 않고
   dynamic 사실과 `orm-naming-unverified:`로 낸다(읽지 못한 옵션은 `casing`도 모른다). `columns` 키는 컬럼, `with` 키는 `relations(table, ({ one, many }) => …)`의 대상
   테이블(중첩 포함). 모르는 키는 dynamic, 수신자를 증명하지 못한 `x.query.k.findMany`는 `unresolved-orm-receivers:`.
 - **`sql` 태그**: 보간이 테이블이면 `"schema"."table"`, 컬럼이면 `"table"."column"`, `sql.raw('…')`는 원문,

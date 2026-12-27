@@ -52,6 +52,15 @@
   방식으로 읽는 소스에서는 변경·유출된 클라이언트의 method 없는 호출을 `methodDynamic`으로 낸다. 재현하다 찾은 것:
   `const d = axios.defaults; d.baseURL = …`처럼 통째로 꺼낸 `defaults`로 한 변경이 그 클라이언트의 호출에 전해지지 않아
   root 경로가 확정되던 것도 그 클라이언트의 변경으로 센다.
+- schema(ORM): 속성 접근·호출을 거치면 nullish일 수 있다는 사실을 잊어 대체값 앞의 값으로 이름을 굳히던 문제를 고쳤다
+  (재검토 2차 H8). `const names = { table: false ? 'old' : null }; pgTable(names.table ?? 'live', …)`와
+  `const getName = () => false ? 'old' : null; pgTable(getName() ?? 'live', …)`는 실제 `live`인데 `old`가 나왔다. 이제 객체
+  속성의 값 식, 프로젝트 함수의 return 식·반환 타입 표기·값 없이 끝나는 경로까지 따라가 nullish일 수 있으면 두 값이 같을 때만
+  확정하고, 출처를 따라가지 못한 속성·구조 분해 변수·매개변수는 nullish일 수 있다고 본다.
+- schema(Drizzle): 읽지 못한 옵션·스키마를 export 이름으로 대신하던 남은 세 경로를 막았다(재검토 2차 H9). 바뀐 옵션에서 꺼낸
+  `drizzle(client, { schema: opts.schema })`, 다시 대입한 변수를 하나뿐인 인자로 준 `drizzle(opts)`, 모르는 값이 앞의 키를
+  덮은 `schema: { ...{ row }, row: choice }`의 `db.query.row`가 `live` 대신 export `row`의 `decoy`에 붙었다. 이제 세 경우 모두
+  dynamic 사실과 `orm-naming-unverified:`를 내고, 뒤의 아는 테이블은 앞의 키를 덮는다.
 - routes: 같은 원인의 범위 있는 한계 둘이 하나로 줄면서 `limitationScopes`를 잃던 문제를 고쳤다(재검토 2차 H12, 회귀).
   `app.use('/a', f)`와 `app.use('/b', f)`(f는 404일 수도 있는 함수)가 같은 문장 "1 registration(s) …" 둘을 만들었고, 문서
   조립이 스코프가 다른 같은 문장을 스코프 없는 한 줄로 합쳐 무관한 `fetch('/z')`의 오류까지 경고로 낮췄다. 이제 제공 경로

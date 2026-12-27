@@ -608,8 +608,10 @@ export class OrmEvaluator {
 
   /**
    * 식이 `null`·`undefined`가 될 수 있는지 구문으로 본다: nullish 리터럴, nullish 갈래가 있는 조건식, 오른쪽이 nullish일 수 있는
-   * `??`·`||`, 그런 식을 초기값·대입값으로 가진 변수다. 조건식의 값({@link literalValue})은 nullish 갈래를 빼고 읽으므로,
-   * 대체식(`??`·`||`)은 이것으로 빠진 갈래를 되살린다.
+   * `??`·`||`, 그런 식을 초기값·대입값으로 가진 변수, 그런 식을 값으로 가진 객체 속성(`names.table`), 그런 식을 돌려주는 프로젝트
+   * 함수의 호출(`getName()`)이다. 조건식의 값({@link literalValue})은 nullish 갈래를 빼고 읽으므로, 대체식(`??`·`||`)은 이것으로
+   * 빠진 갈래를 되살린다. 속성·호출을 거치면 갈래가 사라져 `names.table ?? 'live'`가 `'old'`로 굳던 것을 막는다(재검토 2차 H8).
+   * 출처를 따라가지 못한 속성·구조 분해·매개변수는 nullish일 수 있다고 본다.
    *
    * @param expression 식
    * @param depth 변수·갈래를 따라간 깊이
@@ -620,13 +622,54 @@ export class OrmEvaluator {
     if (depth > 8 || isNullish(node)) return true;
     if (ts.isConditionalExpression(node)) return this.mayBeNullish(node.whenTrue, depth + 1) || this.mayBeNullish(node.whenFalse, depth + 1);
     if (ts.isBinaryExpression(node) && isFallbackOperator(node.operatorToken.kind)) return this.mayBeNullish(node.right, depth + 1);
+    if (ts.isPropertyAccessExpression(node)) return this.memberMayBeNullish(node, node.name.text, depth);
+    if (ts.isElementAccessExpression(node)) return !ts.isStringLiteralLike(node.argumentExpression) || this.memberMayBeNullish(node, node.argumentExpression.text, depth);
+    if (ts.isCallExpression(node)) return this.callMayBeNullish(node, depth);
     if (!ts.isIdentifier(node)) return false;
     const origin = this.binder.originOf(node);
     const declaration = origin.kind === 'declaration' ? origin.declaration : undefined;
+    if (declaration !== undefined && (ts.isBindingElement(declaration) || ts.isParameter(declaration))) return true;
     if (declaration === undefined || !ts.isVariableDeclaration(declaration) || declaration.initializer === undefined) return false;
     const symbol = this.binder.declaredSymbol(declaration);
     const assigned = symbol === undefined ? [] : this.binder.writes.writes(symbol)?.assignments ?? [];
     return [declaration.initializer, ...assigned.map((assignment) => assignment.right)].some((value) => this.mayBeNullish(value, depth + 1));
+  }
+
+  /**
+   * `owner.name`·`owner['name']`이 nullish일 수 있는지 본다. 수신자가 객체 리터럴로 풀리고 그 속성의 값 식이 nullish가 아닐 때만
+   * 아니다(없는 속성은 `undefined`다).
+   *
+   * @param access 접근 식
+   * @param name 속성 이름
+   * @param depth 깊이
+   * @returns nullish일 수 있으면 true
+   */
+  private memberMayBeNullish(access: ts.PropertyAccessExpression | ts.ElementAccessExpression, name: string, depth: number): boolean {
+    if (access.questionDotToken !== undefined) return true;
+    const owner = this.valueOf(access.expression);
+    if (owner.kind !== 'object') return owner.kind === 'unknown';
+    const found = this.propertyOf(owner.node, name, 0);
+    return found === undefined || found === null || this.mayBeNullish(found, depth + 1);
+  }
+
+  /**
+   * 호출 결과가 nullish일 수 있는지 본다. 프로젝트 함수면 반환 타입 표기나 return 식을 보고, 규칙이 값을 정한 호출(`pgTable()`,
+   * `drizzle()`)은 객체를 돌려주므로 아니다.
+   *
+   * @param call 호출 식
+   * @param depth 깊이
+   * @returns nullish일 수 있으면 true
+   */
+  private callMayBeNullish(call: ts.CallExpression, depth: number): boolean {
+    if (call.questionDotToken !== undefined) return true;
+    const callee = this.callableValue(this.valueOf(call.expression));
+    if (callee.kind !== 'function') return false;
+    const fn = callee.node;
+    if (fn.type !== undefined) return mentionsNullishType(fn.type);
+    const body = (fn as ts.FunctionLikeDeclaration).body;
+    if (body === undefined) return true;
+    if (!ts.isBlock(body)) return this.mayBeNullish(body, depth + 1);
+    return mayReturnNothing(body) || returnExpressions(body).some((value) => this.mayBeNullish(value, depth + 1));
   }
 
   /**
@@ -1314,6 +1357,37 @@ function unwrapPromise(type: ts.TypeNode): ts.TypeNode {
   return ts.isTypeReferenceNode(type) && ts.isIdentifier(type.typeName) && type.typeName.text === 'Promise' && type.typeArguments?.[0] !== undefined
     ? type.typeArguments[0]
     : type;
+}
+
+/**
+ * 타입 표기에 `null`·`undefined`·`void`·`any`·`unknown`이 들어 있는지 본다.
+ *
+ * @param type 타입 노드
+ * @returns 들어 있으면 true
+ */
+function mentionsNullishType(type: ts.TypeNode): boolean {
+  const nullish = new Set([ts.SyntaxKind.NullKeyword, ts.SyntaxKind.UndefinedKeyword, ts.SyntaxKind.VoidKeyword, ts.SyntaxKind.AnyKeyword, ts.SyntaxKind.UnknownKeyword]);
+  const visit = (node: ts.Node): boolean => nullish.has(node.kind) || ts.forEachChild(node, visit) === true;
+  return visit(type);
+}
+
+/**
+ * 함수 본문이 값 없이 끝날 수 있는지 본다: 값 없는 `return;`이 있거나 마지막 문장이 `return`·`throw`가 아니다.
+ *
+ * @param body 함수 본문
+ * @returns 그럴 수 있으면 true
+ */
+function mayReturnNothing(body: ts.Block): boolean {
+  const last = body.statements.at(-1);
+  if (last === undefined || (!ts.isReturnStatement(last) && !ts.isThrowStatement(last))) return true;
+  let bare = false;
+  const visit = (node: ts.Node): void => {
+    if (bare || ts.isFunctionLike(node) || ts.isClassLike(node)) return;
+    if (ts.isReturnStatement(node) && node.expression === undefined) bare = true;
+    else ts.forEachChild(node, visit);
+  };
+  ts.forEachChild(body, visit);
+  return bare;
 }
 
 /**

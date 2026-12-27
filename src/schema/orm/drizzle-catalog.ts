@@ -137,21 +137,25 @@ export class DrizzleCatalog {
     const value = ts.isTypeNode(schema) ? this.evaluator.typeValue(schema) : this.evaluator.valueOf(schema);
     const tables = new Map<string, DrizzleTable>();
     if (this.collectSchemaTables(value, tables, 0)) return tables;
-    // 스키마 객체를 찾았는데 끝까지 읽지 못했거나(선언 뒤에 바뀐 키, 풀지 못한 전개), 다시 대입·변형되는 변수로 줬으면 키가 어느
-    // 테이블인지 모른다. 값의 출처가 아예 보이지 않는 스키마(호출 결과, 타입으로만 아는 `typeof schema`)는 예전처럼 export
+    // 스키마 객체를 찾았는데 끝까지 읽지 못했거나(선언 뒤에 바뀐 키, 풀지 못한 전개, 모르는 값이 덮은 키), 다시 대입·변형되는
+    // 변수나 그 변수의 속성(`opts.schema`)으로 줬으면 키가 어느 테이블인지 모른다. 예전에는 변수 자체를 줄 때만 보아,
+    // `opts.schema = …` 뒤의 `drizzle(client, { schema: opts.schema })`가 `db.query.row`를 export `row`의 테이블에 붙였다
+    // (재검토 2차 H9). 값의 출처가 아예 보이지 않는 스키마(호출 결과, 타입으로만 아는 `typeof schema`)는 예전처럼 export
     // 이름으로 대신한다.
     const rewritten = !ts.isTypeNode(schema) && (value.kind === 'object' || this.isRewrittenBinding(schema));
     return rewritten ? this.unreadSchema() : this.exportNameIndex();
   }
 
   /**
-   * 식이 다시 대입되거나 속성이 바뀌는 프로젝트 변수인지 본다(`let s = {…}; s = {…};`, `s.row = other`).
+   * 식이 다시 대입되거나 속성이 바뀌는 프로젝트 변수, 또는 그런 변수에서 꺼낸 속성(`opts.schema`)인지 본다
+   * (`let s = {…}; s = {…};`, `s.row = other`).
    *
    * @param expression 식
    * @returns 그런 변수면 true
    */
   private isRewrittenBinding(expression: ts.Expression): boolean {
-    const node = unwrap(expression);
+    let node = unwrap(expression);
+    while (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) node = unwrap(node.expression);
     if (!ts.isIdentifier(node)) return false;
     const origin = this.evaluator.binder.originOf(node);
     const declaration = origin.kind === 'declaration' ? origin.declaration : undefined;
@@ -160,6 +164,7 @@ export class DrizzleCatalog {
     const writes = this.evaluator.binder.writes;
     return writes.isReassigned(symbol) || writes.isMutated(symbol) || writes.isDeeplyMutated(symbol);
   }
+
 
   /**
    * 읽지 못한 스키마의 표(비어 있다)를 돌려주고 그 사실을 limitation으로 남긴다. `db.query.<key>`는 dynamic 사실로 나간다.
@@ -413,7 +418,16 @@ export class DrizzleCatalog {
       if (key !== undefined && this.evaluator.propertyOf(value.node, key) === null) return false;
       const member = ts.isPropertyAssignment(property) ? this.evaluator.valueOf(property.initializer)
         : ts.isShorthandPropertyAssignment(property) ? this.evaluator.valueOf(property.name) : UNKNOWN;
-      if (key !== undefined && member.kind === 'drizzle-table') tables.set(key, member.table);
+      if (key === undefined) continue;
+      if (member.kind === 'drizzle-table') {
+        tables.set(key, member.table);
+        continue;
+      }
+      // 뒤의 값이 앞의 키를 덮는다(`{ ...{ row }, row: choice }`): 모르는 값이면 그 키가 어느 테이블인지 모르고, 테이블이 아닌
+      // 값이면 그 키는 테이블이 아니다. 예전에는 앞에서 넣은 테이블을 그대로 뒀다.
+      if (!tables.has(key)) continue;
+      if (member.kind === 'unknown') return false;
+      tables.delete(key);
     }
     return true;
   }
@@ -500,7 +514,27 @@ function drizzleDatabaseType(target: OrmValue | { readonly kind: 'global' }, nod
 function drizzleOptions(call: ts.CallExpression, evaluator: OrmEvaluator): ts.ObjectLiteralExpression | undefined | 'unknown' {
   const [first, second] = call.arguments;
   if (second !== undefined) return objectOf(second, evaluator) ?? 'unknown';
-  return first === undefined ? undefined : objectOf(first, evaluator);
+  if (first === undefined) return undefined;
+  return objectOf(first, evaluator) ?? (holdsObjectLiteral(first, evaluator) ? 'unknown' : undefined);
+}
+
+/**
+ * 식이 객체 리터럴을 받은 적이 있는 변수인지 본다(`let opts = { client, schema }; opts = { … }`). 그런 변수를 하나뿐인 인자로
+ * 주면 클라이언트가 아니라 읽지 못한 옵션 객체다.
+ *
+ * @param expression 식
+ * @param evaluator 평가기
+ * @returns 그런 변수면 true
+ */
+function holdsObjectLiteral(expression: ts.Expression, evaluator: OrmEvaluator): boolean {
+  const node = unwrap(expression);
+  if (!ts.isIdentifier(node)) return false;
+  const origin = evaluator.binder.originOf(node);
+  const declaration = origin.kind === 'declaration' ? origin.declaration : undefined;
+  if (declaration === undefined || !ts.isVariableDeclaration(declaration)) return false;
+  const symbol = evaluator.binder.declaredSymbol(declaration);
+  const assigned = symbol === undefined ? [] : evaluator.binder.writes.writes(symbol)?.assignments ?? [];
+  return [...(declaration.initializer === undefined ? [] : [declaration.initializer]), ...assigned.map((assignment) => assignment.right)].some((value) => ts.isObjectLiteralExpression(unwrap(value)));
 }
 
 /**

@@ -296,6 +296,39 @@ test('nullish일 수 있는 왼쪽의 대체값과 다시 대입한 구조 분�
   assert.equal(lines.filter((line) => line.endsWith(' dyn')).length, 3);
 });
 
+test('속성·호출·구조 분해를 거친 nullish일 수 있는 값의 대체값으로 이름을 확정하지 않는다', () => {
+  // 실제 Drizzle 0.44.0(재검토 2차 H8): 앞의 일곱 테이블은 모두 `live`다. 예전에는 속성 접근·호출을 거치면 nullish 갈래를 잊어 `old`를 냈다.
+  const lines = names({
+    'src/a.ts': [
+      "import { pgTable, text } from 'drizzle-orm/pg-core';",
+      'declare const flag: boolean;',
+      "const bag = { table: false ? 'old' : null, inner: { table: false ? 'old' : null } };",
+      "export const t1 = pgTable(bag.table ?? 'live', { id: text() });",
+      "export const t2 = pgTable(bag['table'] ?? 'live', { id: text() });",
+      "export const t3 = pgTable(bag.inner.table || 'live', { id: text() });",
+      "const getName = () => false ? 'old' : null;",
+      "export const t4 = pgTable(getName() ?? 'live', { id: text() });",
+      "function blockName() { if (flag) return 'old'; return null; }",
+      "export const t5 = pgTable(blockName() ?? 'live', { id: text() });",
+      "function fallsOff() { if (flag) return 'old'; }",
+      "export const t6 = pgTable(fallsOff() ?? 'live', { id: text() });",
+      "const { picked } = { picked: false ? 'old' : null };",
+      "export const t7 = pgTable(picked ?? 'live', { id: text() });",
+      // nullish일 수 없는 속성·반환값은 그대로 읽고, 양쪽이 같으면 그 값이다.
+      "const plain = { table: 'plain_t', same: flag ? 'same_t' : null };",
+      "export const t8 = pgTable(plain.table ?? 'unused', { id: text() });",
+      "export const t9 = pgTable(plain.same ?? 'same_t', { id: text() });",
+      "const fixed = () => 'fixed_t';",
+      "export const t10 = pgTable(fixed() ?? 'unused', { id: text() });",
+      "function blockFixed() { return 'block_t'; }",
+      "export const t11 = pgTable(blockFixed() ?? 'unused', { id: text() });",
+      '',
+    ].join('\n'),
+  });
+  assert.deepEqual(lines.filter((line) => !line.endsWith(' dyn')), ['plain_t', 'plain_t.id', 'same_t', 'same_t.id', 'fixed_t', 'fixed_t.id', 'block_t', 'block_t.id']);
+  assert.equal(lines.filter((line) => line.endsWith(' dyn')).length, 7);
+});
+
 test('Drizzle: 읽지 못한 drizzle() 옵션·schema는 "없음"이 아니라 모름이라 export 이름으로 대신하지 않는다', () => {
   const schema = "import { pgTable, text } from 'drizzle-orm/pg-core';\nexport const row = pgTable('decoy', { id: text() });\nexport const actual = pgTable('live', { id: text() });\n";
   const usage = (setup: readonly string[]): string[] => {
@@ -313,6 +346,15 @@ test('Drizzle: 읽지 못한 drizzle() 옵션·schema는 "없음"이 아니라 �
   assert.deepEqual(usage(['declare function build(): any;', 'const db = drizzle(client, build());']), unknown);
   assert.deepEqual(usage(['let tables = { row: actual };', 'tables = { row: actual };', 'const db = drizzle(client, { schema: tables });']), unknown);
   assert.deepEqual(usage(['const tables: Record<string, unknown> = { row: actual };', 'tables.row = actual;', 'const db = drizzle(client, { schema: tables });']), unknown);
+  // 재검토 2차 H9: 바뀐 옵션에서 꺼낸 속성, 다시 대입한 하나뿐인 인자, 모르는 값이 앞의 키를 덮은 스키마도 `decoy`로 굳지 않는다.
+  assert.deepEqual(usage(['const opts = { schema: { row: actual } };', 'opts.schema = { row: actual };', 'const db = drizzle(client, { schema: opts.schema });']), unknown);
+  assert.deepEqual(usage(['const cfg = { db: { schema: { row: actual } } };', 'cfg.db.schema = { row: actual };', 'const db = drizzle(client, { schema: cfg.db.schema });']), unknown);
+  assert.deepEqual(usage(['let opts = { client, schema: { row: actual } };', 'opts = { client, schema: { row: actual } };', 'const db = drizzle(opts);']), unknown);
+  assert.deepEqual(usage(["import { row } from './schema';", 'let choice: any = row;', 'choice = actual;', 'const db = drizzle(client, { schema: { ...{ row }, row: choice } });']), unknown);
+  // 뒤의 아는 테이블은 앞의 키를 덮고, 바뀌지 않는 옵션의 속성과 하나뿐인 const 옵션 인자는 그대로 읽는다.
+  assert.deepEqual(usage(["import { row } from './schema';", 'const db = drizzle(client, { schema: { ...{ row }, row: actual } });']), ['live @src/db.ts#run']);
+  assert.deepEqual(usage(['const opts = { schema: { row: actual } };', 'const db = drizzle(client, { schema: opts.schema });']), ['live @src/db.ts#run']);
+  assert.deepEqual(usage(['const opts = { client, schema: { row: actual } };', 'const db = drizzle(opts);']), ['live @src/db.ts#run']);
   // 바뀌지 않는 옵션은 그대로 읽고, 옵션이 없거나 값의 출처가 보이지 않는 스키마는 예전처럼 export 이름으로 찾는다.
   assert.deepEqual(usage(['const opts = { schema: { row: actual } };', 'const db = drizzle(client, opts);']), ['live @src/db.ts#run']);
   assert.deepEqual(usage(['const db = drizzle(client);']), ['decoy @src/db.ts#run']);
