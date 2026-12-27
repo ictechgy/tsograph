@@ -636,8 +636,27 @@ test('Drizzle: 초기값보다 먼저 불리는 함수가 읽는 var와 갈래�
     ['declare const maybe: any;', 'const db = drizzle(client, maybe ?? { schema: { row: actual } });'],
     ['declare const flag: boolean;', 'function build() { if (flag) return { row }; return { row: actual }; }', 'const db = drizzle(client, { schema: build() });'],
   ]) assert.deepEqual(usage(setup), unread, setup.join(' '));
+  // 재검토 6차 H9(실제 Drizzle 0.44.0: `from "live"`): 조건식이 미상이 된 것을 속성 읽기·단일 옵션 호출까지 전한다. 예전에는
+  // `opts.schema`와 `drizzle(opts!)`가 "schema 없음"으로 읽혀 export 이름 `row`(`decoy`)로 확정됐다.
+  for (const setup of [
+    ['const opts = { schema: true ? { row: actual } : undefined };', 'const db = drizzle(client, { schema: opts.schema });'],
+    ['const opts = true ? { client, schema: { row: actual } } : undefined;', 'const db = drizzle(opts!);'],
+    ['declare const flag: boolean;', 'const opts = { schema: flag ? { row: actual } : undefined };', 'const picked = opts.schema;', 'const db = drizzle(client, { schema: picked });'],
+    ['declare const flag: boolean;', "const opts = { nested: { schema: flag ? { row: actual } : { row } } };", "const db = drizzle(client, { schema: opts.nested['schema'] });"],
+    ['declare const flag: boolean;', 'const base = flag ? { client, schema: { row: actual } } : undefined;', 'const opts = base;', 'const db = drizzle(opts as any);'],
+    ['declare const flag: boolean;', 'const opts = (flag && { client, schema: { row: actual } }) || undefined;', 'const db = drizzle(opts!);'],
+    ['declare const flag: boolean;', 'const opts = flag ? { schema: { row: actual } } : undefined;', 'const db = drizzle(client, { schema: opts!.schema });'],
+  ]) assert.deepEqual(usage(setup), unread, setup.join(' '));
+  // 출처가 보이지 않는 값 하나(본문 없는 선언의 결과)와 옵션이 아닌 단일 인자는 예전처럼 export 이름으로 찾는다.
+  for (const setup of [
+    ['declare function load(): any;', 'const opts = { schema: load() };', 'const db = drizzle(client, { schema: opts.schema });'],
+    ['declare const flag: boolean;', 'declare const other: any;', 'const target = flag ? client : other;', 'const db = drizzle(target);'],
+    ['const db = drizzle(client);'],
+  ]) assert.deepEqual(usage(setup), ['decoy @src/db.ts#run'], setup.join(' '));
   // 한 객체로 정해지는 schema는 그대로 읽는다.
   for (const setup of [
+    ['const opts = { schema: { row: actual } };', 'const db = drizzle(client, { schema: opts.schema });'],
+    ['const opts = { client, schema: { row: actual } };', 'const db = drizzle(opts);'],
     ['const db = drizzle(client, { schema: { row: actual } });'],
     ['const db = drizzle(client, { schema: null ?? { row: actual } });'],
     ['function build() { return { row: actual }; }', 'const db = drizzle(client, { schema: build() });'],

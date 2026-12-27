@@ -142,7 +142,10 @@ export class DrizzleCatalog {
     // `opts.schema = …` 뒤의 `drizzle(client, { schema: opts.schema })`가 `db.query.row`를 export `row`의 테이블에 붙였다
     // (재검토 2차 H9). 값의 출처가 아예 보이지 않는 스키마(호출 결과, 타입으로만 아는 `typeof schema`)는 예전처럼 export
     // 이름으로 대신한다.
-    const rewritten = !ts.isTypeNode(schema) && (value.kind === 'object' || this.isRewrittenBinding(schema));
+    // 속성으로 꺼낸 스키마(`{ schema: opts.schema }`)도 그 속성의 값까지 따라가 본다: 어느 갈래에든 스키마 객체가 적혀 있거나 값이
+    // 여러 갈래로 갈리면 "줬지만 읽지 못한 스키마"다. 예전에는 `opts = { schema: flag ? { row: actual } : undefined }`의 조건식이
+    // 미상이 된 것을 속성 읽기가 "스키마 없음"으로 전해 export 이름 `row`(`decoy`)로 대신했다(재검토 6차 H9).
+    const rewritten = !ts.isTypeNode(schema) && (value.kind === 'object' || this.isRewrittenBinding(schema) || isUndecidedValue(schema, this.evaluator));
     return rewritten ? this.unreadSchema() : this.exportNameIndex();
   }
 
@@ -574,23 +577,117 @@ function drizzleOptions(call: ts.CallExpression, evaluator: OrmEvaluator): ts.Ob
 /**
  * 식이 객체 리터럴을 받은 적이 있는 변수인지 본다(`let opts = { client, schema }; opts = { … }`). 그런 변수를 하나뿐인 인자로
  * 주면 클라이언트가 아니라 읽지 못한 옵션 객체다. 다른 변수를 옮겨 담은 변수(`const cfg = opts`)는 그 변수로 다시 따진다 —
- * 예전에는 한 번 옮겨 담으면 "옵션 없음"으로 읽었다(재검토 3차 H9).
+ * 예전에는 한 번 옮겨 담으면 "옵션 없음"으로 읽었다(재검토 3차 H9). 갈래로 고른 값도 갈래마다 본다:
+ * `const opts = flag ? { client, schema } : undefined; drizzle(opts!)`의 `opts`는 옵션 객체일 수 있다. 예전에는 변수의 초기값이
+ * 객체 리터럴 그 자체일 때만 알아보아 이 호출을 "옵션 없음"으로 읽고 export 이름으로 대신했다(재검토 6차 H9).
  *
  * @param expression 식
  * @param evaluator 평가기
- * @param depth 옮겨 담은 변수를 따라간 깊이
  * @returns 그런 변수면 true
  */
-function holdsObjectLiteral(expression: ts.Expression, evaluator: OrmEvaluator, depth = 0): boolean {
-  const node = unwrap(expression);
-  if (ts.isObjectLiteralExpression(node)) return true;
-  if (!ts.isIdentifier(node) || depth > MAX_ALIAS_DEPTH) return false;
-  const origin = evaluator.binder.originOf(node);
+function holdsObjectLiteral(expression: ts.Expression, evaluator: OrmEvaluator): boolean {
+  return candidateValues(expression, evaluator).some((candidate) => ts.isObjectLiteralExpression(candidate));
+}
+
+/**
+ * 식의 값이 하나로 정해지지 않았거나, 적혀 있는 객체인데 읽지 못한 것인지 본다: 값 후보({@link candidateValues})가 둘 이상이거나
+ * 객체 리터럴이면 그렇다. 출처가 보이지 않는 값 하나(호출 결과, 매개변수, import)는 아니다.
+ *
+ * @param expression 식
+ * @param evaluator 평가기
+ * @returns 정해지지 않았으면 true
+ */
+function isUndecidedValue(expression: ts.Expression, evaluator: OrmEvaluator): boolean {
+  const candidates = candidateValues(expression, evaluator);
+  return candidates.length > 1 || candidates.some((candidate) => ts.isObjectLiteralExpression(candidate));
+}
+
+/**
+ * 식이 가질 수 있는 값 식을 모은다. 괄호·단언·`await`를 벗기고, 조건식·`??`·`||`·`&&`의 갈래, 변수의 초기값과 단순 대입값,
+ * 객체 리터럴에 적힌 속성(`opts.schema`)을 따라간다. 더 따라갈 수 없는 식(리터럴, 호출, 매개변수, import)이 후보다.
+ * `const opts = flag ? { client, schema } : undefined; drizzle(opts!)`와 `{ schema: opts.schema }`처럼 한 번 옮겨 담거나 속성으로
+ * 꺼낸 값도 어느 갈래에 객체가 적혀 있는지 알아보는 데 쓴다.
+ *
+ * @param expression 식
+ * @param evaluator 평가기
+ * @returns 값 후보 식 목록
+ */
+function candidateValues(expression: ts.Expression, evaluator: OrmEvaluator): ts.Expression[] {
+  const found: ts.Expression[] = [];
+  collectCandidateValues(expression, evaluator, 0, found);
+  return found;
+}
+
+/**
+ * {@link candidateValues}의 재귀 본문이다.
+ *
+ * @param expression 식
+ * @param evaluator 평가기
+ * @param depth 따라간 깊이
+ * @param found 후보를 모으는 목록(갱신된다)
+ */
+function collectCandidateValues(expression: ts.Expression, evaluator: OrmEvaluator, depth: number, found: ts.Expression[]): void {
+  let node = unwrap(expression);
+  while (ts.isAwaitExpression(node)) node = unwrap(node.expression);
+  const follow = (next: ts.Expression): void => collectCandidateValues(next, evaluator, depth + 1, found);
+  if (depth > MAX_ALIAS_DEPTH || found.length > MAX_CANDIDATE_VALUES) {
+    found.push(node);
+    return;
+  }
+  if (ts.isConditionalExpression(node)) {
+    follow(node.whenTrue);
+    follow(node.whenFalse);
+    return;
+  }
+  if (ts.isBinaryExpression(node) && isUndecidedChoice(node)) {
+    follow(node.left);
+    follow(node.right);
+    return;
+  }
+  const sources = ts.isIdentifier(node) ? variableValues(node, evaluator)
+    : ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node) ? memberValues(node, evaluator, depth) : [];
+  if (sources.length === 0) found.push(node);
+  else for (const source of sources) follow(source);
+}
+
+/** 값 후보를 모으다 멈추는 개수다(갈래가 곱으로 느는 식을 끝까지 펼치지 않는다). */
+const MAX_CANDIDATE_VALUES = 64;
+
+/**
+ * 식별자가 가리키는 변수의 초기값과 단순 대입값이다.
+ *
+ * @param identifier 식별자
+ * @param evaluator 평가기
+ * @returns 값 식 목록(변수 선언이 아니거나 값이 없으면 빈 목록)
+ */
+function variableValues(identifier: ts.Identifier, evaluator: OrmEvaluator): ts.Expression[] {
+  const origin = evaluator.binder.originOf(identifier);
   const declaration = origin.kind === 'declaration' ? origin.declaration : undefined;
-  if (declaration === undefined || !ts.isVariableDeclaration(declaration)) return false;
+  if (declaration === undefined || !ts.isVariableDeclaration(declaration)) return [];
   const symbol = evaluator.binder.declaredSymbol(declaration);
   const assigned = symbol === undefined ? [] : evaluator.binder.writes.writes(symbol)?.assignments ?? [];
-  return [...(declaration.initializer === undefined ? [] : [declaration.initializer]), ...assigned.map((assignment) => assignment.right)].some((value) => holdsObjectLiteral(value, evaluator, depth + 1));
+  return [...(declaration.initializer === undefined ? [] : [declaration.initializer]), ...assigned.map((assignment) => assignment.right)];
+}
+
+/**
+ * 속성 접근이 꺼낼 수 있는 값 식이다: 소유 객체의 값 후보 가운데 객체 리터럴에 적힌 그 속성의 값이다. 리터럴에 그 속성이 없으면
+ * (전개에 가려졌을 수 있다) 그 리터럴 자체를 후보로 남긴다 — 객체가 적혀 있는데 읽지 못한 것이다.
+ *
+ * @param access 속성 접근
+ * @param evaluator 평가기
+ * @param depth 따라간 깊이
+ * @returns 값 식 목록(소유 객체에 객체 리터럴이 없으면 빈 목록)
+ */
+function memberValues(access: ts.PropertyAccessExpression | ts.ElementAccessExpression, evaluator: OrmEvaluator, depth: number): ts.Expression[] {
+  const name = ts.isPropertyAccessExpression(access) ? access.name.text
+    : ts.isStringLiteralLike(access.argumentExpression) ? access.argumentExpression.text : undefined;
+  if (name === undefined) return [];
+  const owners: ts.Expression[] = [];
+  collectCandidateValues(access.expression, evaluator, depth + 1, owners);
+  const literals = owners.filter(ts.isObjectLiteralExpression);
+  if (literals.length === 0) return [];
+  // 객체가 아닌 갈래(`undefined`)에서는 속성을 읽을 수 없으므로 객체 리터럴인 갈래만 따라간다.
+  return literals.map((literal) => objectMember(literal, name) ?? literal);
 }
 
 /**
