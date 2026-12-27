@@ -342,3 +342,46 @@ test('두 패키지의 스키마가 같은 모델 이름을 쓰면 파일이 속
     assert.ok(lines[0]!.includes(' prisma.order dyn'));
   }
 });
+
+test('다른 패키지가 클라이언트를 넘겨 부르는 함수는 제 패키지 스키마로 확정하지 않고, 패키지 밖 파일은 가져온 생성 클라이언트의 스키마를 쓴다', () => {
+  const manifest = (name: string): string => JSON.stringify({ name, dependencies: { prisma: '6.5.0', '@prisma/client': '6.5.0' } });
+  const schema = (provider: string, body: string): string => `datasource db {\n  provider = "${provider}"\n}\ngenerator client {\n  provider = "prisma-client"\n  output = "../generated"\n}\n${body}`;
+  const mapped = 'model Order {\n  id Int @id\n  @@map("orders2")\n}\n';
+  const list = "import type { PrismaClient } from '../generated/client';\nexport function list(db: PrismaClient) { return db.order.findMany({ select: { id: true } }); }\n";
+  const own = "import { PrismaClient } from '../generated/client';\nconst prisma = new PrismaClient();\nexport async function run() { await prisma.order.findMany({ select: { id: true } }); }\n";
+  const packages = {
+    'package.json': '{}',
+    'packages/sql/package.json': manifest('@fixture/sql'),
+    'packages/sql/prisma/schema.prisma': schema('postgresql', oneModel('Order')),
+    'packages/sql/src/list.ts': list,
+    'packages/pg/package.json': manifest('@fixture/pg'),
+    'packages/pg/prisma/schema.prisma': schema('postgresql', mapped),
+  };
+  const usageLines = (files: Record<string, string>, file: string): string[] => factLines(extractProject(files)).filter((line) => line.includes(file)).map((line) => line.slice(line.indexOf(' ') + 1, line.lastIndexOf(' @')));
+  // 재검토 2차 H11: pg가 제 클라이언트를 넘기면 `db.order`는 `orders2`다. 예전에는 list.ts가 sql 패키지에 있다는 것만 보고 `Order`를 냈다.
+  for (const specifier of ['../../sql/src/list', '@fixture/sql/src/list']) {
+    const crossed = { ...packages, 'packages/pg/src/main.ts': `import { PrismaClient } from '../generated/client';\nimport { list } from '${specifier}';\nexport const rows = () => list(new PrismaClient());\n` };
+    assert.deepEqual(usageLines(crossed, 'packages/sql/src/list.ts'), ['db.order dyn'], specifier);
+  }
+  // 묶음 밖의 파일은 그대로 제 패키지의 테이블이고, 건너오는 import가 없으면 list.ts도 그렇다.
+  const apart = { ...packages, 'packages/pg/src/main.ts': own, 'packages/sql/src/own.ts': own };
+  assert.deepEqual(usageLines(apart, 'packages/sql/src/list.ts'), ['Order', 'Order.id']);
+  assert.deepEqual(usageLines(apart, 'packages/sql/src/own.ts'), ['Order', 'Order.id']);
+  assert.deepEqual(usageLines(apart, 'packages/pg/src/main.ts'), ['orders2', 'orders2.id']);
+  // 패키지 밖(루트)의 파일이 한 패키지의 생성 클라이언트를 경로로 가져오면 그 스키마를 쓴다. 예전에는 같은 이름의 MongoDB 모델이
+  // 다른 패키지에 있기만 해도 dynamic 하나로 줄었다.
+  const rooted = {
+    'package.json': '{}',
+    'packages/sql/package.json': manifest('@fixture/sql'),
+    'packages/sql/prisma/schema.prisma': schema('postgresql', oneModel('Order')),
+    'packages/doc/package.json': manifest('@fixture/doc'),
+    'packages/doc/prisma/schema.prisma': schema('mongodb', oneModel('Order')),
+    'tools/report.ts': "import { PrismaClient } from '../packages/sql/generated/client';\nconst prisma = new PrismaClient();\nexport async function run() { await prisma.order.findMany({ select: { id: true } }); }\n",
+  };
+  assert.deepEqual(usageLines(rooted, 'tools/report.ts'), ['Order', 'Order.id']);
+  // 그 파일을 다른 패키지가 불러 제 클라이언트를 넘길 수 있거나, 어느 스키마의 것인지 모르는 기본 위치 클라이언트를 함께 쓰면 정하지 않는다.
+  const called = { ...rooted, 'packages/doc/src/main.ts': "import { run } from '../../../tools/report';\nexport const go = run;\n" };
+  assert.deepEqual(usageLines(called, 'tools/report.ts'), ['prisma.order dyn']);
+  const ambient = { ...rooted, 'tools/report.ts': rooted['tools/report.ts'].replace("export async", "import type { Prisma } from '@prisma/client';\nexport type P = Prisma.JsonValue;\nexport async") };
+  assert.deepEqual(usageLines(ambient, 'tools/report.ts'), ['prisma.order dyn']);
+});

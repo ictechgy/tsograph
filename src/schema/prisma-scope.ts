@@ -4,6 +4,12 @@
  * 모노레포에서 두 패키지의 스키마가 같은 모델 이름(`Order`)을 쓰면 합친 이름 표는 그 delegate를 어느 스키마의 것인지
  * 정하지 못한다. 그때 파일이 속한 패키지의 스키마로 좁히려면, 다른 패키지의 생성 클라이언트가 이 파일에 닿을 길이 없다는
  * 근거가 있어야 한다. 그 근거가 없으면 좁히지 않고 합친 표의 판정(dynamic)을 그대로 둔다.
+ *
+ * 근거는 두 겹이다. (1) 다른 범위가 밖에서 닿지 않는다(그 범위의 소스·generator output·패키지 이름을 가져오는 import가 범위
+ * 밖에 없다). (2) 파일과 import로 이어진 파일 묶음(가져오는 쪽·가져온 쪽 모두) 안에 다른 범위의 파일도, 다른 범위를 가리키는
+ * import도 없다 — 클라이언트는 import한 모듈이 돌려주는 값으로도, 이 파일의 함수를 부르는 쪽이 넘기는 인자로도 건너온다.
+ * 어느 패키지에도 속하지 않는 파일은 그 묶음이 가리키는 범위가 하나일 때 그 범위의 스키마를 쓴다
+ * (`import { PrismaClient } from './packages/sql/generated/client'`).
  */
 
 import { isWithinDirectory, type ModuleResolver } from './module-resolver.ts';
@@ -49,7 +55,18 @@ export function owningScope(scopes: readonly SchemaScope[], path: string): Schem
   return owner;
 }
 
-/** 범위 밖에서 그 범위 안(소스·generator output·패키지 이름)을 가져오는 import를 모은다. */
+/** 어느 스키마의 것인지 지정자만으로는 모르는 기본 위치 클라이언트다(`@prisma/client`, `.prisma/client`). */
+const AMBIENT_CLIENT = /^(?:@prisma\/client|\.prisma\/client)(?:\/|$)/u;
+
+/** import로 이어진 파일 묶음 하나의 판정 재료다. */
+interface ComponentEvidence {
+  /** 묶음의 파일이 속한 범위와 묶음의 import가 가리키는 범위다. */
+  readonly scopes: Set<SchemaScope>;
+  /** 어느 범위에도 속하지 않는 파일이 기본 위치 클라이언트를 가져오는지다. */
+  unownedAmbient: boolean;
+}
+
+/** 범위를 건너는 import와, import로 이어진 파일 묶음을 모아 파일마다 쓸 스키마를 정한다. */
 export class ScopeIsolation {
   /** 범위 목록이다. */
   private readonly scopes: readonly SchemaScope[];
@@ -59,6 +76,16 @@ export class ScopeIsolation {
   private readonly resolver: ModuleResolver;
   /** 밖에서 가져온 적이 있는 범위다. */
   private readonly reached = new Set<SchemaScope>();
+  /** 파일 → 같은 묶음의 대표 파일이다(union-find). */
+  private readonly parents = new Map<string, string>();
+  /** 파일 → 그 파일의 import가 가리키는 범위다. */
+  private readonly fileTargets = new Map<string, Set<SchemaScope>>();
+  /** 기본 위치 클라이언트를 가져오는 파일이다. */
+  private readonly ambient = new Set<string>();
+  /** 어느 파일인지 풀지 못한 import로 밖에서 소스를 가져간 범위다(그 범위의 어느 함수가 밖의 클라이언트를 받는지 모른다). */
+  private readonly opaquelyEntered = new Set<SchemaScope>();
+  /** 대표 파일 → 묶음의 판정 재료다(첫 조회 때 만든다). */
+  private components: Map<string, ComponentEvidence> | undefined;
 
   /**
    * @param scopes 범위 목록
@@ -72,53 +99,136 @@ export class ScopeIsolation {
   }
 
   /**
-   * import 하나를 본다. 가져오는 파일의 범위가 아닌 범위를 가리키면 그 범위를 "밖에서 닿는" 범위로 적는다.
+   * import 하나를 본다. 가져오는 파일의 범위가 아닌 범위를 가리키면 그 범위를 "밖에서 닿는" 범위로 적고, 가져오는 파일과
+   * 가져온 파일을 한 묶음으로 잇는다.
    *
    * @param importer 가져오는 파일 절대 경로
    * @param specifier import 지정자
    */
   observe(importer: string, specifier: string): void {
+    this.components = undefined;
     const from = owningScope(this.scopes, importer);
-    for (const target of this.targets(importer, specifier)) {
-      if (target !== from) this.reached.add(target);
+    const resolved = this.resolver.resolve(specifier, importer);
+    const targets = this.targets(importer, specifier, resolved);
+    let known = this.fileTargets.get(importer);
+    if (known === undefined) this.fileTargets.set(importer, known = new Set());
+    for (const [target, source] of targets) {
+      known.add(target);
+      if (target === from) continue;
+      this.reached.add(target);
+      // 파일로 풀리지 않은 소스 import(`@fixture/sql/src/list`)는 묶음으로 잇지 못하므로 그 범위 전체를 건너온 것으로 본다.
+      if (source && resolved === undefined) this.opaquelyEntered.add(target);
     }
+    if (AMBIENT_CLIENT.test(specifier)) this.ambient.add(importer);
+    this.join(importer, resolved ?? importer);
   }
 
   /**
-   * 파일이 속한 패키지의 스키마 이름 표를 돌려준다. 다른 범위가 하나라도 밖에서 닿거나 output 위치를 모르면 돌려주지
-   * 않는다 — 그 범위의 클라이언트가 이 파일에 올 수 있어 이름만으로 스키마를 정할 수 없다.
+   * 파일이 쓸 스키마 이름 표를 돌려준다. 파일이 속한 패키지의 스키마, 속한 패키지가 없으면 그 파일의 묶음이 가리키는 하나뿐인
+   * 범위의 스키마다. 다른 범위가 하나라도 밖에서 닿거나 output 위치를 모르거나, 묶음 안에 다른 범위의 파일·import가 있으면
+   * 돌려주지 않는다 — 그 범위의 클라이언트가 이 파일에 올 수 있어 이름만으로 스키마를 정할 수 없다. 예전에는 묶음을 보지 않아,
+   * 다른 패키지가 가져다 부르는 `list(db)`의 `db.order`를 이 파일의 패키지 스키마로 확정했고(재검토 2차 H11), 패키지 밖 파일은
+   * 생성 클라이언트를 경로로 가져와도 늘 dynamic이었다.
    *
    * @param path 파일 절대 경로
    * @returns 그 파일의 스키마 이름 표 또는 undefined
    */
   ownCatalog(path: string): PrismaCatalog | undefined {
+    const bound = this.boundScope(path);
+    if (bound === undefined) return undefined;
+    const closed = this.scopes.every((scope) => scope === bound || (scope.outputsResolved && !this.reached.has(scope)));
+    return closed ? bound.catalog : undefined;
+  }
+
+  /**
+   * 파일의 묶음이 가리키는 범위가 하나면 그 범위다.
+   *
+   * @param path 파일 절대 경로
+   * @returns 범위, 하나로 정해지지 않으면 undefined
+   */
+  private boundScope(path: string): SchemaScope | undefined {
     const owner = owningScope(this.scopes, path);
-    if (owner === undefined) return undefined;
-    const closed = this.scopes.every((scope) => scope === owner || (scope.outputsResolved && !this.reached.has(scope)));
-    return closed ? owner.catalog : undefined;
+    if (owner !== undefined && this.opaquelyEntered.has(owner)) return undefined;
+    const evidence = this.componentsByRoot().get(this.find(path));
+    if (evidence === undefined) return owner;
+    if (evidence.scopes.size !== 1 || evidence.unownedAmbient) return undefined;
+    const [only] = evidence.scopes;
+    return only;
+  }
+
+  /**
+   * 묶음마다 판정 재료를 모은다(import를 다 본 뒤 한 번).
+   *
+   * @returns 대표 파일 → 판정 재료
+   */
+  private componentsByRoot(): Map<string, ComponentEvidence> {
+    if (this.components !== undefined) return this.components;
+    const components = new Map<string, ComponentEvidence>();
+    for (const path of this.parents.keys()) {
+      const root = this.find(path);
+      let evidence = components.get(root);
+      if (evidence === undefined) components.set(root, evidence = { scopes: new Set(), unownedAmbient: false });
+      const owner = owningScope(this.scopes, path);
+      if (owner !== undefined) evidence.scopes.add(owner);
+      else if (this.ambient.has(path)) evidence.unownedAmbient = true;
+      for (const target of this.fileTargets.get(path) ?? []) evidence.scopes.add(target);
+    }
+    this.components = components;
+    return components;
+  }
+
+  /**
+   * 파일의 묶음 대표를 찾는다(경로 압축).
+   *
+   * @param path 파일 절대 경로
+   * @returns 대표 파일
+   */
+  private find(path: string): string {
+    let root = path;
+    for (let parent = this.parents.get(root); parent !== undefined && parent !== root; parent = this.parents.get(root)) root = parent;
+    for (let current = path; current !== root; ) {
+      const next = this.parents.get(current) ?? root;
+      this.parents.set(current, root);
+      current = next;
+    }
+    return root;
+  }
+
+  /**
+   * 두 파일을 한 묶음으로 잇는다.
+   *
+   * @param left 파일 절대 경로
+   * @param right 파일 절대 경로
+   */
+  private join(left: string, right: string): void {
+    for (const path of [left, right]) {
+      if (!this.parents.has(path)) this.parents.set(path, path);
+    }
+    const leftRoot = this.find(left);
+    const rightRoot = this.find(right);
+    if (leftRoot !== rightRoot) this.parents.set(leftRoot, rightRoot);
   }
 
   /**
    * 지정자가 가리킬 수 있는 범위를 모은다: 해석된 소스·경로 후보가 속한 범위, 후보가 든 generator output의 범위,
-   * 지정자와 이름이 같은 패키지가 속한 범위다.
+   * 지정자와 이름이 같은 패키지가 속한 범위다. 범위마다 generator output이 아닌 곳(소스)을 가리키는 후보가 있는지도 함께 준다.
    *
    * @param importer 가져오는 파일 절대 경로
    * @param specifier import 지정자
-   * @returns 가리킬 수 있는 범위
+   * @param resolved 해석된 소스 절대 경로(없으면 undefined)
+   * @returns 가리킬 수 있는 범위 → 소스를 가리키는지
    */
-  private targets(importer: string, specifier: string): Set<SchemaScope> {
-    const found = new Set<SchemaScope>();
-    const resolved = this.resolver.resolve(specifier, importer);
+  private targets(importer: string, specifier: string, resolved: string | undefined): Map<SchemaScope, boolean> {
+    const found = new Map<SchemaScope, boolean>();
     const paths = [...this.resolver.lexicalCandidates(specifier, importer), ...(resolved === undefined ? [] : [resolved])];
     for (const pkg of this.packages) {
-      if (specifier === pkg.name || specifier.startsWith(`${pkg.name}/`)) paths.push(pkg.directory);
+      if (specifier === pkg.name || specifier.startsWith(`${pkg.name}/`)) paths.push(`${pkg.directory}${specifier.slice(pkg.name.length)}`);
     }
     for (const path of paths) {
+      const generated = this.scopes.filter((scope) => scope.outputDirectories.some((directory) => isWithinDirectory(path, directory)));
+      for (const scope of generated) found.set(scope, found.get(scope) ?? false);
       const owner = owningScope(this.scopes, path);
-      if (owner !== undefined) found.add(owner);
-      for (const scope of this.scopes) {
-        if (scope.outputDirectories.some((directory) => isWithinDirectory(path, directory))) found.add(scope);
-      }
+      if (owner !== undefined) found.set(owner, found.get(owner) === true || !generated.includes(owner));
     }
     return found;
   }

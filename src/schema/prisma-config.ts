@@ -63,8 +63,6 @@ export function readPrismaConfig(fileName: string, text: string): PrismaConfigPa
 /** `defineConfig`를 내보내는 Prisma 설정 모듈이다(`prisma/config`는 `@prisma/config`를 다시 내보낸다). */
 const CONFIG_MODULES: ReadonlySet<string> = new Set(['prisma/config', '@prisma/config']);
 
-/** 첫 인자 객체를 바꾸는 내장 호출이다(`Object.assign(c, …)`). */
-const OBJECT_MUTATORS: ReadonlySet<string> = new Set(['assign', 'defineProperty', 'defineProperties', 'setPrototypeOf', 'set', 'deleteProperty']);
 
 /**
  * default export(ESM `export default`, CJS `module.exports =`)의 설정 객체 리터럴을 찾는다. default export가 둘 이상이면
@@ -366,24 +364,23 @@ function isAssignmentTarget(expression: ts.Node): boolean {
 }
 
 /**
- * 파일이 export 객체의 멤버를 따로 쓰는지 본다(`module.exports.schema = …`, `exports.schema = …`,
- * `Object.assign(module.exports, …)`). 그러면 `module.exports = {…}`의 리터럴이 최종 설정이 아니다.
+ * 파일이 CommonJS export 객체를 `module.exports = …` 문장 말고 다른 방식으로 건드리는지 본다. 그러면 그 문장의 리터럴이 최종
+ * 설정이 아니다. 허용 목록으로 판정한다: 모듈 최상위의 `module.exports = …` 왼쪽과, 멤버를 읽기만 하는 자리
+ * (`module.exports.schema`, `exports.schema`, `module.id`)만 건드리지 않은 것이다. 멤버 쓰기(`module.exports.schema = …`,
+ * `exports.schema = …`, `delete`, 구조 분해 대입의 대상), 대괄호로 쓴 `module['exports']`, 별칭(`const cfg = module.exports`),
+ * 인자로 넘기기(`Object.assign(module.exports, …)`, `tweak(module)`)는 모두 건드린 것이다. 예전에는 쓰기 모양을 하나씩 찾아
+ * `const cfg = module.exports; cfg.schema = …`와 `module['exports'].schema = …`를 놓쳤다(재검토 2차 H10).
  *
  * @param sourceFile 소스 파일
- * @returns 쓰면 true
+ * @returns 건드리면 true
  */
 function hasExportMemberWrites(sourceFile: ts.SourceFile): boolean {
   let found = false;
   const visit = (node: ts.Node): void => {
     if (found) return;
-    if (ts.isBinaryExpression(node) && node.operatorToken.kind >= ts.SyntaxKind.FirstAssignment && node.operatorToken.kind <= ts.SyntaxKind.LastAssignment) {
-      found = isExportMember(node.left);
-    } else if (ts.isDeleteExpression(node)) found = isExportMember(node.expression);
-    // 구조 분해 대입의 대상으로 쓴 멤버(`({ schema: module.exports.schema } = …)`)도 쓰기다.
-    else if ((ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) && isAssignmentTarget(node)) found = isExportMember(node);
-    else if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) && OBJECT_MUTATORS.has(node.expression.name.text)) {
-      const [first] = node.arguments;
-      found = first !== undefined && isExportsObject(unwrap(first));
+    if (ts.isIdentifier(node) && isValueUse(node)) {
+      if (node.text === 'exports') found = !isPlainRead(node);
+      else if (node.text === 'module') found = touchesModuleExports(node);
     }
     ts.forEachChild(node, visit);
   };
@@ -392,30 +389,23 @@ function hasExportMemberWrites(sourceFile: ts.SourceFile): boolean {
 }
 
 /**
- * 식이 export 객체의 멤버(`module.exports.x`, `exports.x`, 그 안쪽)인지 본다.
+ * `module` 참조가 export 객체를 건드리는지 본다({@link hasExportMemberWrites}의 허용 목록).
  *
- * @param expression 식
- * @returns 멤버면 true
+ * @param node `module` 식별자
+ * @returns 건드리면 true
  */
-function isExportMember(expression: ts.Expression): boolean {
-  let current = unwrap(expression);
-  while (ts.isPropertyAccessExpression(current) || ts.isElementAccessExpression(current)) {
-    current = unwrap(current.expression);
-    if (isExportsObject(current)) return true;
-  }
-  return false;
-}
-
-/**
- * 식이 CommonJS export 객체(`module.exports`·`exports`)인지 본다.
- *
- * @param expression 식
- * @returns 맞으면 true
- */
-function isExportsObject(expression: ts.Expression): boolean {
-  if (ts.isIdentifier(expression)) return expression.text === 'exports';
-  return ts.isPropertyAccessExpression(expression) && ts.isIdentifier(expression.expression) && expression.expression.text === 'module'
-    && expression.name.text === 'exports';
+function touchesModuleExports(node: ts.Identifier): boolean {
+  const access = node.parent;
+  const exportsAccess = ts.isPropertyAccessExpression(access) && access.expression === node && access.name.text === 'exports';
+  // `module.id` 같은 다른 멤버는 읽기만 하면 상관없고, `module['exports']`·`module[key]`·값으로 쓴 `module`은 따라가지 않는다.
+  if (!exportsAccess) return !(ts.isPropertyAccessExpression(access) && access.expression === node && isPlainRead(node));
+  const assignment = access.parent;
+  if (isModuleExportsAssignment(assignment as ts.Expression) && (assignment as ts.BinaryExpression).left === access
+    && ts.isExpressionStatement(assignment.parent) && ts.isSourceFile(assignment.parent.parent)) return false;
+  // `module.exports` 자체를 값으로 쓰면(별칭·인자) 그 뒤의 변경을 따라가지 못한다. 멤버는 읽기만 할 때 괜찮다.
+  const member = access.parent;
+  const readsMember = (ts.isPropertyAccessExpression(member) || ts.isElementAccessExpression(member)) && member.expression === access;
+  return !readsMember || !isPlainRead(node);
 }
 
 /**

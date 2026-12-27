@@ -61,6 +61,19 @@
   `drizzle(client, { schema: opts.schema })`, 다시 대입한 변수를 하나뿐인 인자로 준 `drizzle(opts)`, 모르는 값이 앞의 키를
   덮은 `schema: { ...{ row }, row: choice }`의 `db.query.row`가 `live` 대신 export `row`의 `decoy`에 붙었다. 이제 세 경우 모두
   dynamic 사실과 `orm-naming-unverified:`를 내고, 뒤의 아는 테이블은 앞의 키를 덮는다.
+- schema(Prisma): `prisma.config.cjs`의 export 객체를 별칭이나 대괄호 접근으로 바꾸면 놓치던 문제를 고쳤다(재검토 2차 H10).
+  `module.exports = { schema: 'old.prisma' }; const cfg = module.exports; cfg.schema = 'live.prisma';`와
+  `module['exports'].schema = 'live.prisma';`는 로더가 `live.prisma`를 읽는데 한계 없이 `old.prisma`를 골랐다. 쓰기 모양을
+  하나씩 찾던 판정을 허용 목록으로 바꿨다: 모듈 최상위의 `module.exports = …` 왼쪽과 멤버를 읽기만 하는 자리가 아닌
+  `module`·`exports` 참조(별칭, 인자, 대괄호 접근, 조건 아래의 대입 포함)가 있으면 `unresolved-prisma-config:`다.
+- schema(Prisma): 같은 모델 이름을 쓰는 패키지 사이에서 delegate의 스키마를 잘못 확정하거나 필요 없이 포기하던 문제를
+  고쳤다(재검토 2차 H11, 회귀). sql 패키지의 `export function list(db: PrismaClient) { return db.order.findMany(…) }`를 pg
+  패키지가 가져와 `list(new PrismaClient())`로 부르면 실제 테이블은 pg의 `orders2`인데, list가 sql 패키지에 있다는 것만 보고
+  `Order`·`Order.id`를 냈다. 반대로 패키지 밖 파일은 `./packages/sql/generated/client`를 경로로 가져와도 같은 이름의 MongoDB
+  모델이 다른 패키지에 있으면 dynamic이었다. 이제 파일과 import로 이어진 묶음(가져오는 쪽·가져온 쪽 모두)에 다른 범위의
+  파일이나 다른 범위를 가리키는 import가 있으면 좁히지 않고, 패키지 밖 파일은 그 묶음이 가리키는 범위가 하나일 때 그
+  스키마를 쓴다(기본 위치 `@prisma/client`를 함께 가져오면 정하지 않는다). 파일 단위 판정이라, 다른 패키지가 부르는 함수와
+  같은 묶음에 있는 파일은 제 `new PrismaClient()`의 사용도 dynamic으로 남는다.
 - routes: 같은 원인의 범위 있는 한계 둘이 하나로 줄면서 `limitationScopes`를 잃던 문제를 고쳤다(재검토 2차 H12, 회귀).
   `app.use('/a', f)`와 `app.use('/b', f)`(f는 404일 수도 있는 함수)가 같은 문장 "1 registration(s) …" 둘을 만들었고, 문서
   조립이 스코프가 다른 같은 문장을 스코프 없는 한 줄로 합쳐 무관한 `fetch('/z')`의 오류까지 경고로 낮췄다. 이제 제공 경로

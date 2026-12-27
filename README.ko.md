@@ -596,7 +596,9 @@ package.json이 있는 패키지마다:
 리터럴이 아닌 설정 값(`path.join(...)`, 환경 변수)은 추측하지 않는다: `unresolved-prisma-config:`.
 `prisma/config`(또는 `@prisma/config`)에서 가져온 `defineConfig`가 아닌 호출을 거친 설정과, 선언 뒤에
 바뀌거나(`c.schema = …`, `Object.assign(c, …)`, `({ schema: c.schema } = …)` 같은 구조 분해 대입) 다른 코드로
-넘어간 설정 객체도 마찬가지다. `require('prisma/config')`는 파일이 `require`를 따로 선언하지 않았을 때만
+넘어간 설정 객체도 마찬가지다. CommonJS 설정에서는 모듈 최상위의 `module.exports = …`와 멤버를 읽기만 하는 자리가
+아닌 `module`·`exports` 사용(`const cfg = module.exports; cfg.schema = …`, `module['exports'].schema = …`)이 모두 그런
+변경이다. `require('prisma/config')`는 파일이 `require`를 따로 선언하지 않았을 때만
 인정한다(`module`·`node:module`의 `createRequire`로 만든 `require`는 그대로 로더다).
 설정한 경로가 없으면 `missing-prisma-schemas:`.
 
@@ -606,7 +608,13 @@ package.json이 있는 패키지마다:
 두 패키지의 스키마가 같은 모델 이름을 쓰면(PostgreSQL 패키지와 MongoDB 패키지의 `Order`) `prisma.order`는 파일이
 속한 패키지의 스키마로 정한다. 속한 패키지는 스키마를 찾은 디렉터리 중 그 파일을 품는 가장 깊은 디렉터리다. 다른
 패키지 밖의 소스가 그 패키지 안을 가져오지 않고(상대·`paths` import, `package.json` 이름, generator `output`),
-다른 스키마의 generator `output`이 모두 문자열 리터럴일 때만 그렇게 한다. 아니면 이름만으로 스키마를 고르지 않고
+다른 스키마의 generator `output`이 모두 문자열 리터럴일 때만 그렇게 한다. 그 파일과 import로 이어진 파일 묶음
+(가져오는 쪽·가져온 쪽 모두)도 그 패키지 하나 안에 있어야 한다: 클라이언트는 가져온 모듈이 돌려주는 값으로도,
+부르는 쪽이 넘기는 인자로도 건너오므로, 다른 패키지가 가져다 제 클라이언트로 부르는 `list(db)`의 `db.order`는
+`dynamic`으로 남는다(그 패키지의 소스를 가져오지만 파일로 풀리지 않는 import는 그 패키지의 모든 파일에 그렇게
+센다). 어느 패키지에도 속하지 않는 파일은 그 묶음이 가리키는 범위가 하나일 때 그 스키마를 쓴다
+(`import { PrismaClient } from './packages/sql/generated/client'`). 단 그런 파일이 지정자만으로는 스키마를 알 수
+없는 기본 위치 클라이언트(`@prisma/client`)도 가져오면 정하지 않는다. 아니면 이름만으로 스키마를 고르지 않고
 `dynamic`으로 둔다. `mongodb` 패키지 안의 사용은 사실로 내지 않는다.
 
 ### Prisma 이름 규칙

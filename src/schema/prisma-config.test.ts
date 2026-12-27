@@ -116,6 +116,20 @@ test('구조 분해 대입의 대상으로 쓴 설정 속성은 쓰기다', () =
     "for (c.schema of ['live.prisma']) {}",
   ]) assert.deepEqual(readPrismaConfig('prisma.config.mjs', `const c = { schema: 'old.prisma', typedSql: { path: 'sql' } };\n${write}\nexport default c;\n`), { schema: unresolved, typedSqlPath: unresolved }, write);
   assert.deepEqual(readPrismaConfig('prisma.config.cjs', "module.exports = { schema: 'old.prisma' };\n({ schema: module.exports.schema } = { schema: 'live.prisma' });\n").schema, unresolved);
+  // 재검토 2차 H10: export 객체의 별칭과 대괄호 접근으로 쓴 멤버도 쓰기다(실제 로더는 `live.prisma`를 읽는다).
+  for (const change of [
+    "const cfg = module.exports;\ncfg.schema = 'live.prisma';",
+    "module['exports'].schema = 'live.prisma';",
+    "const { exports: cfg } = module;\ncfg.schema = 'live.prisma';",
+    "const m = module;\nm.exports.schema = 'live.prisma';",
+    "tweak(module.exports);",
+    "module.exports['schema'] = 'live.prisma';",
+    "if (process.env.LIVE) module.exports = { schema: 'live.prisma' };",
+  ]) assert.deepEqual(readPrismaConfig('prisma.config.cjs', `module.exports = { schema: 'old.prisma' };\n${change}\n`).schema, unresolved, change);
+  // export 객체의 멤버를 읽기만 하거나 `module`의 다른 멤버를 읽는 것은 값을 바꾸지 않는다.
+  for (const read of ['console.log(module.exports.schema);', 'console.log(module.id, exports.schema);']) {
+    assert.deepEqual(readPrismaConfig('prisma.config.cjs', `module.exports = { schema: 'old.prisma' };\n${read}\n`).schema, { kind: 'literal', value: 'old.prisma' }, read);
+  }
   // 대입의 오른쪽에서 읽기만 하는 속성은 그대로다.
   assert.deepEqual(readPrismaConfig('prisma.config.mjs', "const c = { schema: 'old.prisma' };\nconst copy = {};\n({ schema: copy.schema } = { schema: c.schema });\nexport default c;\n").schema, { kind: 'literal', value: 'old.prisma' });
 });
