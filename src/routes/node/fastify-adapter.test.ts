@@ -1071,3 +1071,34 @@ test('전개로 가려진 prefixTrailingSlash는 기본값으로 읽지 않고 �
   });
   assert.deepEqual(factLines(document), ['GET root /p{dynamic} - dynamic{"templatePrefixes":["/"]} narrowed', 'GET root /q/ strict']);
 });
+
+test('등록하는 파일이 최상위 await로 플러그인을 먼저 돌리는 순환 import면 뒤늦은 fp() 쓰기를 등록보다 앞이라고 확정하지 않는다', async () => {
+  // PR #64 재검토 5차 H4. 실제 fastify 5: 진입 파일이 `import './mount.js'`로 등록하는 파일을 먼저 평가하고, 그 파일은 진입 파일의
+  // `routes`(끌어올려진 함수 선언)를 순환 import로 받아 등록한 뒤 최상위 `await app.ready()`로 플러그인을 끝까지 돌린다. 진입
+  // 파일의 `fp(routes)`는 그 뒤에 실행되므로 캡슐화가 켜진 채 `/v1/x`가 등록된다. 예전에는 쓰기가 최상위 문장이라는 것만 보고
+  // 캡슐화가 꺼졌다고 확정해 없는 `/x`를 냈다.
+  const manifest = JSON.stringify({ type: 'module', dependencies: { fastify: '5.2.0', 'fastify-plugin': '5.0.0' } });
+  const entry = (imports: readonly string[]): string => ["import fp from 'fastify-plugin';", ...imports, "export async function routes(a) { a.get('/x', async () => 'x'); }", 'fp(routes);', ''].join('\n');
+  const mount = (tail: string): string => ["import fastify from 'fastify';", "import { routes } from './app.js';", 'export const app = fastify();', "app.register(routes, { prefix: '/v1' });", tail, ''].join('\n');
+  const unproven = 'GET root {dynamic} - dynamic{"templatePrefixes":["/"]}';
+  const awaited = await scanNodeProject({ 'package.json': manifest, 'src/app.js': entry(["import './mount.js';"]), 'src/mount.js': mount('await app.ready();') });
+  assert.deepEqual(factLines(awaited), [unproven]);
+  // 등록하는 파일이 아닌, 함께 불러온 다른 파일의 최상위 await여도 같다(`boot.js`가 `ready()`를 기다린다).
+  const elsewhere = await scanNodeProject({
+    'package.json': manifest,
+    'src/app.js': entry(["import './mount.js';", "import './boot.js';"]),
+    'src/mount.js': mount(''),
+    'src/boot.js': "import { app } from './mount.js';\nawait app.ready();\n",
+  });
+  assert.deepEqual(factLines(elsewhere), [unproven]);
+  // 최상위 await가 없으면 등록한 플러그인은 진입 파일이 끝까지 평가된 뒤에 돈다: `fp()`가 먼저다(과잉 보수 방지).
+  const plain = await scanNodeProject({ 'package.json': manifest, 'src/app.js': entry(["import './mount.js';"]), 'src/mount.js': mount('') });
+  assert.deepEqual(factLines(plain), ['GET root /x strict']);
+  // 순환이 없으면 등록하는 파일이 플러그인 파일을 끝까지 평가한 뒤라 최상위 await가 있어도 `fp()`가 먼저다.
+  const acyclic = await scanNodeProject({
+    'package.json': manifest,
+    'src/plugin.js': entry([]),
+    'src/main.js': ["import fastify from 'fastify';", "import { routes } from './plugin.js';", 'export const app = fastify();', "app.register(routes, { prefix: '/v1' });", 'await app.ready();', ''].join('\n'),
+  });
+  assert.deepEqual(factLines(acyclic), ['GET root /x strict']);
+});

@@ -208,7 +208,9 @@ function verdictOf(census: SkipCensus, context: InterpreterContext, evidence: Ev
   const importedExcluded = importedExcludedFiles(census, context);
   const seen = new Set<'yes' | 'off' | 'unknown'>();
   for (const [file, recorded] of evidence) {
-    const level = settleLate(recorded, file, call, order, () => importsTransitively(census, context, file, registrationFile) && importsTransitively(census, context, registrationFile, file));
+    const level = settleLate(recorded, file, call, order,
+      () => importsTransitively(census, context, file, registrationFile) && importsTransitively(census, context, registrationFile, file),
+      () => runsPluginBeforeWrite(census, context, file, registrationFile));
     if (!privileged.has(file)) {
       const path = context.project.pathOf(file);
       if (path === undefined || (!context.includesFile(path) && !importedExcluded.has(file))) continue;
@@ -244,11 +246,12 @@ function verdictOf(census: SkipCensus, context: InterpreterContext, evidence: Ev
  * @param call 등록 호출
  * @param order 늦은 쓰기의 순서를 정할 때 보는 것
  * @param loadsRegistration 근거가 있는 파일과 등록 호출의 파일이 서로를 불러오는지(순환 import, 늦은 쓰기일 때만 계산한다)
- * @returns 늦은 쓰기가 아니면 그대로, 늦은 쓰기면 참을 씀 또는 모름
+ * @param registersFirst 늦지 않은 쓰기인데도 등록한 플러그인이 그 쓰기보다 먼저 실행될 수 있는지({@link runsPluginBeforeWrite})
+ * @returns 늦은 쓰기가 아니면 그대로(먼저 실행될 수 있는 참 쓰기는 모름), 늦은 쓰기면 참을 씀 또는 모름
  */
-function settleLate(level: Level, file: ts.SourceFile, call: ts.Node, order: LateOrder, loadsRegistration: () => boolean): 'yes' | 'off' | 'unknown' {
+function settleLate(level: Level, file: ts.SourceFile, call: ts.Node, order: LateOrder, loadsRegistration: () => boolean, registersFirst: () => boolean): 'yes' | 'off' | 'unknown' {
   const site = lateSite(level);
-  if (site === undefined) return level as 'yes' | 'off' | 'unknown';
+  if (site === undefined) return level === 'yes' && file !== call.getSourceFile() && registersFirst() ? 'unknown' : level as 'yes' | 'off' | 'unknown';
   if (file === call.getSourceFile()) return runsOnceAtTopLevel(call) && call.pos >= site.end ? 'yes' : 'unknown';
   return order.declarationFiles.has(file) && !handsOverBefore(order, file, site) && !loadsRegistration() ? 'yes' : 'unknown';
 }
@@ -276,6 +279,49 @@ function importsTransitively(census: SkipCensus, context: InterpreterContext, fr
     }
   }
   return false;
+}
+
+/**
+ * 쓰는 파일에 `await`가 없어도 등록한 플러그인이 그 쓰기보다 먼저 실행될 수 있는지 본다. 쓰는 파일이 불러오는 모듈은 그 파일의
+ * 본문보다 먼저 평가된다. 그중에 등록하는 파일이 있고(쓰는 파일 → 등록하는 파일), 그 파일이 순환 import로 쓰는 파일의 끌어올린
+ * 함수를 받으며(등록하는 파일 → 쓰는 파일), 먼저 평가되는 모듈 어딘가에 최상위 `await`가 있으면(`await app.ready()`) 플러그인은
+ * `fp(routes)`보다 앞에서 캡슐화된 채 실행된다. 예전에는 `await`가 쓰는 파일에 있을 때만 순서를 의심해,
+ * `import './mount.js'; export async function routes(a) { … } fp(routes);`의 실제 `/v1/x`를 `/x`로 냈다(재검토 5차 H4).
+ * 최상위 `await`가 없으면 등록만 먼저 되고 플러그인은 쓰기 뒤에 실행되므로 그대로 참을 쓴 것이다.
+ *
+ * @param census census
+ * @param context 해석기 문맥
+ * @param writer 참을 쓰는 파일
+ * @param registration 등록 호출이 있는 파일
+ * @returns 먼저 실행될 수 있으면 true
+ */
+function runsPluginBeforeWrite(census: SkipCensus, context: InterpreterContext, writer: ts.SourceFile, registration: ts.SourceFile): boolean {
+  const loaded = importedFiles(census, context, writer);
+  if (!loaded.has(registration) || !importsTransitively(census, context, registration, writer)) return false;
+  return [...loaded].some((file) => file !== writer && firstTopLevelAwaitEnd(file) !== undefined);
+}
+
+/**
+ * 파일이 값을 불러오는 import를 따라 닿는 모든 파일이다(자기 자신으로 돌아오는 순환 포함).
+ *
+ * @param census census
+ * @param context 해석기 문맥
+ * @param from 시작 파일
+ * @returns 닿는 파일
+ */
+function importedFiles(census: SkipCensus, context: InterpreterContext, from: ts.SourceFile): Set<ts.SourceFile> {
+  const seen = new Set<ts.SourceFile>();
+  const queue = [from];
+  while (queue.length > 0) {
+    const file = queue.pop()!;
+    for (const specifier of census.moduleSpecifiers.get(file) ?? []) {
+      const module = moduleFileOf(context, specifier);
+      if (module === undefined || seen.has(module)) continue;
+      seen.add(module);
+      queue.push(module);
+    }
+  }
+  return seen;
 }
 
 /**
