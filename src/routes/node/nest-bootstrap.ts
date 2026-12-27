@@ -142,8 +142,9 @@ function isProven(calls: readonly ConfigCall[]): boolean {
 /**
  * 설정 호출이 그 앱이 만들어진 실행에서 조건 없이 실행되는지 본다(감싼 함수가 불리는 조건까지).
  *
- * 설정 호출이 모듈 최상위에 있거나, 수신자 변수가 그 호출을 감싼 함수 안에서 선언됐거나(지역 변수·매개변수: 넘어온 흐름의 조건은
- * 흐름이 이미 싣고 있다), 그 함수가 앱을 만든 함수면 실행된다. 그 밖은 바깥 변수의 앱을 설정하는 클로저다 — 이름 있는 함수이고
+ * 설정 호출이 모듈 최상위에 있거나, 그 호출을 감싼 함수가 앱을 만든 함수이거나, 수신자의 뿌리(이어 부른 호출을 벗긴 식)가 그 함수
+ * 안에서 선언된 변수면(매개변수, 또는 바깥 변수를 옮겨 담지 않은 지역 변수: 넘어온 흐름의 조건은 흐름이 이미 싣고 있다) 실행된다.
+ * 바깥 변수를 옮겨 담은 지역 변수(`const alias = app`)는 그 바깥 변수로 다시 따진다. 그 밖은 바깥 변수의 앱을 설정하는 클로저다 — 이름 있는 함수이고
  * 그 이름의 쓰임이 조건 없는 호출 하나뿐이며 그 호출 자리가 다시 같은 조건을 채울 때만 실행된 것으로 본다. `if (flag) cfg();`,
  * 부르지 않는 클로저, 다른 곳에 넘긴 클로저는 실행을 증명하지 못한다.
  *
@@ -157,13 +158,49 @@ function isProven(calls: readonly ConfigCall[]): boolean {
  */
 function runsWithApp(scan: NestScan, identifiers: ReadonlyMap<string, readonly ts.Identifier[]>, site: ts.Node, receiver: ts.Expression, create: ts.CallExpression, depth: number): boolean {
   const fn = enclosingFunctionOf(site);
-  const node = unwrap(receiver);
-  if (fn === undefined || !ts.isIdentifier(node)) return true;
-  const declaration = variableSymbol(scan, node)?.valueDeclaration;
-  if (declaration !== undefined && isWithin(declaration, fn)) return true;
-  if (fn === enclosingFunctionOf(create)) return true;
+  if (fn === undefined || fn === enclosingFunctionOf(create)) return true;
+  const node = chainRoot(receiver);
+  if (!ts.isIdentifier(node)) return true;
+  const symbol = variableSymbol(scan, node);
+  const declaration = symbol?.valueDeclaration;
+  if (symbol !== undefined && declaration !== undefined && isWithin(declaration, fn)) {
+    // 함수 안에서 선언한 변수여도 바깥 변수의 앱을 옮겨 담은 것이면(`const alias = app`) 그 바깥 변수로 다시 따진다. 예전에는 지역
+    // 변수라는 것만 보고 실행된 것으로 읽어, `if (flag) cfg();`로만 불리는 클로저의 접두사를 확정했다(재검토 2차 H5).
+    if (depth > MAX_FLOW_DEPTH) return false;
+    return localSources(scan, symbol, declaration).every((source) => !ts.isIdentifier(source) || runsWithApp(scan, identifiers, site, source, create, depth + 1));
+  }
   const call = depth > MAX_FLOW_DEPTH ? undefined : soleUnconditionalCall(scan, identifiers, fn);
   return call !== undefined && runsWithApp(scan, identifiers, call, receiver, create, depth + 1);
+}
+
+/**
+ * 수신자 식에서 이어 부른 호출과 `await`를 벗긴 뿌리 식이다(`app.useGlobalPipes().setGlobalPrefix('api')`의 `app`).
+ *
+ * @param expression 수신자 식
+ * @returns 뿌리 식
+ */
+function chainRoot(expression: ts.Expression): ts.Expression {
+  let node = unwrap(expression);
+  for (let depth = 0; depth <= MAX_FLOW_DEPTH; depth += 1) {
+    if (ts.isAwaitExpression(node)) node = unwrap(node.expression);
+    else if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) && CHAINABLE_METHODS.has(node.expression.name.text)) node = unwrap(node.expression.expression);
+    else break;
+  }
+  return node;
+}
+
+/**
+ * 지역 변수가 값을 받는 식(초기값과 단순 대입의 오른쪽)의 뿌리 식이다. 매개변수는 넘어온 흐름이 조건을 싣고 있어 따질 것이 없다.
+ *
+ * @param scan 문맥
+ * @param symbol 변수 심볼
+ * @param declaration 변수 선언
+ * @returns 뿌리 식 목록
+ */
+function localSources(scan: NestScan, symbol: ts.Symbol, declaration: ts.Declaration): ts.Expression[] {
+  if (!ts.isVariableDeclaration(declaration)) return [];
+  const values = [...(declaration.initializer === undefined ? [] : [declaration.initializer]), ...(scan.writes.writes(symbol)?.assignments ?? []).map((assignment) => assignment.right)];
+  return values.map(chainRoot);
 }
 
 /**

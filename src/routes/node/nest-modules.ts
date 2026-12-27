@@ -299,6 +299,9 @@ function dynamicModule(scan: NestScan, call: ts.CallExpression, registry: Module
   const returned = method === undefined ? undefined : returnedExpressions(method);
   const metadata = returned?.length === 1 ? returned[0] : undefined;
   const base = metadata === undefined ? owner : dynamicModuleBase(scan, metadata, owner);
+  // `module`이 가리키는 클래스를 정하지 못하면 어느 모듈의 컨트롤러가 붙는지 모른다. 예전에는 정적 메서드를 가진 클래스로 대신해,
+  // `const target = Actual; return { module: target };`에서 실제 `/b/x` 대신 `Feature`의 `/a/x`를 냈다(재검토 2차 H6).
+  if (base === undefined) return 'unknown';
   const module = registry.create(key, base);
   // 순환 import(`forwardRef`)는 위에서 등록한 모듈을 다시 만나 멈춘다.
   const decorator = moduleDecoratorArgument(scan, base);
@@ -313,17 +316,36 @@ function dynamicModule(scan: NestScan, call: ts.CallExpression, registry: Module
 }
 
 /**
- * 동적 모듈 메타데이터의 `module`이 가리키는 바탕 클래스다. 읽지 못하면 정적 메서드를 가진 클래스로 본다.
+ * 동적 모듈 메타데이터의 `module`이 가리키는 바탕 클래스다. `module` 키가 없는 리터럴이면 정적 메서드를 가진 클래스로 본다.
+ * 리터럴을 읽지 못하거나 `module`의 값이 프로젝트 클래스로 풀리지 않으면 추측하지 않는다.
  *
  * @param scan 문맥
  * @param metadata 돌려준 메타데이터 식
  * @param owner 정적 메서드를 가진 클래스
- * @returns 바탕 클래스
+ * @returns 바탕 클래스, 정하지 못하면 undefined
  */
-function dynamicModuleBase(scan: NestScan, metadata: ts.Expression, owner: ts.ClassDeclaration): ts.ClassDeclaration {
+function dynamicModuleBase(scan: NestScan, metadata: ts.Expression, owner: ts.ClassDeclaration): ts.ClassDeclaration | undefined {
   const literal = objectLiteralOf(scan, metadata);
   const lookup = literal === undefined ? undefined : optionProperty(scan, literal, 'module');
-  return (lookup?.kind === 'found' ? classOf(scan, lookup.expression) : undefined) ?? owner;
+  if (lookup === undefined) return undefined;
+  if (lookup.kind === 'found') return aliasedClassOf(scan, lookup.expression, 0);
+  return lookup.kind === 'absent' ? owner : undefined;
+}
+
+/**
+ * 식이 가리키는 프로젝트 클래스를 바뀌지 않는 변수 별칭(`const target = Actual`)까지 따라가 찾는다.
+ *
+ * @param scan 문맥
+ * @param expression 식
+ * @param depth 따라간 깊이
+ * @returns 클래스 또는 undefined
+ */
+function aliasedClassOf(scan: NestScan, expression: ts.Expression, depth: number): ts.ClassDeclaration | undefined {
+  const direct = classOf(scan, expression);
+  const node = unwrap(expression);
+  if (direct !== undefined || !ts.isIdentifier(node) || depth > MAX_LIST_DEPTH) return direct;
+  const value = stableValue(scan, node);
+  return value === undefined ? undefined : aliasedClassOf(scan, value.expression, depth + 1);
 }
 
 /**

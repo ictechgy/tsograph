@@ -127,6 +127,24 @@ test('앱을 다시 담은 별칭과 조건부로 부르는 클로저의 Nest �
     assert.deepEqual(factLines(document), ['GET base /a/x optional #0 ci', 'GET root /b/x optional #0 ci'], lines.join(' '));
     assert.equal(limitationsWith(document, unproven).length, 1, lines.join(' '));
   }
+  // 클로저 안에서 앱을 지역 별칭에 옮겨 담거나 이어 부른 호출 끝에서 설정해도 같다(재검토 2차 H5). 예전에는 수신자가 지역 변수이거나
+  // 식별자가 아니라는 것만 보고 실행된 것으로 읽어 `/api/a/x`를 확정했다(실제 Nest 11: flag가 꺼지면 `/a/x`).
+  const aliased = [
+    "const cfg = () => { const alias = a; alias.setGlobalPrefix('api'); };",
+    "const cfg = () => { const one = a; const two = one; two.setGlobalPrefix('api'); };",
+    "const cfg = () => { let alias: typeof a; alias = a; alias.setGlobalPrefix('api'); };",
+    "const cfg = () => { a.useGlobalPipes().setGlobalPrefix('api'); };",
+    "const cfg = () => { a.enableCors().enableVersioning(); };",
+  ];
+  for (const closure of aliased) {
+    const document = await scanNest({ ...controllers, 'src/main.ts': main([closure, 'if (flag) cfg();']) });
+    assert.deepEqual(factLines(document), ['GET base /a/x optional #0 ci', 'GET root /b/x optional #0 ci'], closure);
+    assert.equal(limitationsWith(document, unproven).length, 1, closure);
+  }
+  for (const closure of aliased.slice(0, 4)) {
+    const document = await scanNest({ ...controllers, 'src/main.ts': main([closure, 'cfg();']) });
+    assert.deepEqual(factLines(document), ['GET root /api/a/x optional #0 ci', 'GET root /b/x optional #0 ci'], closure);
+  }
   // 조건 없이 한 번 부르는 클로저와, 앱을 만든 함수 안에서 바깥 변수에 담아 설정한 앱은 그대로 읽는다.
   const once = await scanNest({ ...controllers, 'src/main.ts': main(["const cfg = () => a.setGlobalPrefix('api');", 'cfg();']) });
   assert.deepEqual(factLines(once), ['GET root /api/a/x optional #0 ci', 'GET root /b/x optional #0 ci']);
@@ -313,4 +331,36 @@ test('정적 메서드는 라우트가 아니고, 문자열·계산된 이름 �
   assert.deepEqual(factLines(document), ['GET root /base/shared optional #0 ci', 'GET root /t/key optional #2 ci', 'GET root /t/two optional #1 ci', 'GET root /t/world optional #0 ci']);
   assert.equal(limitationsWith(document, 'route-coverage: 1 class(es) listed in NestJS module controllers have no @Controller() decorator tsograph could read').length, 1);
   assert.equal(limitationsWith(document, 'route-coverage: 1 NestJS controller method(s) carry only decorators defined in the project').length, 1);
+});
+
+test('동적 모듈의 module이 가리키는 클래스는 const 별칭까지 따라가고, 정하지 못하면 정적 메서드의 클래스로 대신하지 않는다', async () => {
+  const controller = (name: string, path: string): string => `import { Controller, Get } from '@nestjs/common';\n@Controller('${path}')\nexport class ${name} {\n  @Get('x')\n  x() { return '${path}'; }\n}\n`;
+  const project = (body: string, prelude = ''): Record<string, string> => ({
+    'src/a.controller.ts': controller('AController', 'a'),
+    'src/b.controller.ts': controller('BController', 'b'),
+    'src/modules.ts': [
+      "import { Module } from '@nestjs/common';", "import { AController } from './a.controller.js';", "import { BController } from './b.controller.js';",
+      '@Module({ controllers: [BController] })', 'export class Actual {}', prelude,
+      '@Module({ controllers: [AController] })', 'export class Feature {', `  static register(): any { ${body} }`, '}',
+      '@Module({ imports: [Feature.register()] })', 'export class Root {}', '',
+    ].join('\n'),
+    'src/main.ts': "import { NestFactory } from '@nestjs/core';\nimport { Root } from './modules.js';\nexport async function bootstrap() {\n  const app = await NestFactory.create(Root);\n  await app.listen(3000);\n}\n",
+  });
+  // 실제 Nest 11(재검토 2차 H6): `module`이 `Actual`이라 `/b/x`만 등록된다. 예전에는 별칭을 풀지 못하고 `Feature`의 `/a/x`를 냈다.
+  for (const [body, prelude] of [['const target = Actual; return { module: target };', ''], ['return { module: target };', 'const target = Actual;'], ['return { module: Actual };', '']] as const) {
+    assert.deepEqual(factLines(await scanNest(project(body, prelude))), ['GET root /b/x optional #0 ci'], body);
+  }
+  assert.deepEqual(factLines(await scanNest(project('return { module: Feature };'))), ['GET root /a/x optional #0 ci']);
+  // 다시 대입한 변수·호출 결과·뒤따르는 전개·읽지 못한 반환값은 어느 클래스인지 몰라 닿는지를 정하지 않는다.
+  const unresolved = 'route-coverage: 1 NestJS module imports list(s) or root module(s) could not be fully read statically';
+  for (const [body, prelude] of [
+    ['let target: any = Feature; target = Actual; return { module: target };', ''],
+    ['return { module: pick() };', 'declare function pick(): any;'],
+    ['return { module: Feature, ...extra };', 'declare const extra: any;'],
+    ['return build();', 'declare function build(): any;'],
+  ] as const) {
+    const document = await scanNest(project(body, prelude));
+    assert.deepEqual(factLines(document), [], body);
+    assert.equal(limitationsWith(document, unresolved).length, 1, body);
+  }
 });

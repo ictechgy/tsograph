@@ -35,6 +35,15 @@
   `mount(app, routes); await app.ready(); fp(routes);`로 넘기면 등록 호출이 다른 파일에 있어 "등록하는 쪽이 플러그인 모듈을 다
   평가한 뒤"로 읽고 역시 `/x`를 냈다. 이제 쓰는 식 안의 `await`도 늦은 쓰기로 세고, 플러그인을 선언한 파일이 쓰기보다 앞에서
   (또는 함수 안에서) 바인딩을 읽어 넘기면 순서를 모르는 것으로 보아 접두사를 모르는 dynamic으로 낸다.
+- routes(NestJS): 조건부로 부르는 클로저가 앱을 지역 별칭에 옮겨 담거나 이어 부른 호출 끝에서 설정하면 전역 접두사·버전을
+  확정하던 문제를 고쳤다(재검토 2차 H5). `const cfg = () => { const alias = app; alias.setGlobalPrefix('api'); }; if (flag) cfg();`와
+  `app.useGlobalPipes().setGlobalPrefix('api')`는 수신자가 지역 변수이거나 식별자가 아니라는 것만 보고 실행된 것으로 읽혀
+  `/api/a/x`가 나왔다(실제는 flag가 꺼지면 `/a/x`). 이제 수신자에서 이어 부른 호출을 벗기고 지역 별칭을 값을 준 바깥 변수까지
+  거슬러 올라가 그 클로저가 조건 없이 한 번 불리는지 따지며, 증명하지 못하면 `pathAnchor: "base"`와 접두사 한계를 낸다.
+- routes(NestJS): 동적 모듈이 돌려준 `module`을 풀지 못하면 정적 메서드를 가진 클래스로 대신하던 문제를 고쳤다(재검토 2차 H6).
+  `Feature.register()`가 `const target = Actual; return { module: target };`을 돌려주면 실제로는 `Actual`의 `/b/x`가 등록되는데
+  `Feature`의 `/a/x`만 나왔다. 이제 `module`의 `const` 별칭을 따라가 `Actual`로 풀고, 다시 대입한 변수·호출 결과·뒤따르는
+  전개·읽지 못한 반환값처럼 정하지 못하면 그 imports 목록을 읽지 못한 것으로 세어 `route-coverage:`를 낸다.
 - routes: 같은 원인의 범위 있는 한계 둘이 하나로 줄면서 `limitationScopes`를 잃던 문제를 고쳤다(재검토 2차 H12, 회귀).
   `app.use('/a', f)`와 `app.use('/b', f)`(f는 404일 수도 있는 함수)가 같은 문장 "1 registration(s) …" 둘을 만들었고, 문서
   조립이 스코프가 다른 같은 문장을 스코프 없는 한 줄로 합쳐 무관한 `fetch('/z')`의 오류까지 경고로 낮췄다. 이제 제공 경로
