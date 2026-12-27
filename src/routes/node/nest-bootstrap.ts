@@ -160,17 +160,51 @@ function runsWithApp(scan: NestScan, identifiers: ReadonlyMap<string, readonly t
   const fn = enclosingFunctionOf(site);
   if (fn === undefined || fn === enclosingFunctionOf(create)) return true;
   const node = chainRoot(receiver);
-  if (!ts.isIdentifier(node)) return true;
+  if (!ts.isIdentifier(node)) {
+    // 앱이 프로젝트 함수의 반환값으로 왔다(`apply(getApp())`, `const a = getApp()`). 그 함수가 앱을 새로 만들어 돌려주면 이 자리가 곧
+    // 앱이 생기는 자리라 뒤따르는 설정은 실행된다. 이미 있는 앱을 꺼내 주기만 하면 이 자리를 감싼 함수가 실행되는지를 식별자로
+    // 읽을 때와 똑같이 따진다. 예전에는 식별자가 아니면 실행된 것으로 읽어, `if (false) cfg();`로만 불리는 클로저의
+    // `apply(getApp())`이 준 접두사를 확정했다(재검토 4차 H5).
+    const called = ts.isCallExpression(node) ? calledFunction(scan, node.expression) : undefined;
+    if (called === undefined || createsApp(scan, called, create, 0)) return true;
+    const outer = depth > MAX_FLOW_DEPTH ? undefined : soleUnconditionalCall(scan, identifiers, fn);
+    return outer !== undefined && runsWithApp(scan, identifiers, outer, receiver, create, depth + 1);
+  }
   const symbol = variableSymbol(scan, node);
   const declaration = symbol?.valueDeclaration;
   if (symbol !== undefined && declaration !== undefined && isWithin(declaration, fn)) {
     // 함수 안에서 선언한 변수여도 바깥 변수의 앱을 옮겨 담은 것이면(`const alias = app`) 그 바깥 변수로 다시 따진다. 예전에는 지역
     // 변수라는 것만 보고 실행된 것으로 읽어, `if (flag) cfg();`로만 불리는 클로저의 접두사를 확정했다(재검토 2차 H5).
     if (depth > MAX_FLOW_DEPTH) return false;
-    return localSources(scan, symbol, declaration).every((source) => !ts.isIdentifier(source) || runsWithApp(scan, identifiers, site, source, create, depth + 1));
+    return localSources(scan, symbol, declaration).every((source) => runsWithApp(scan, identifiers, site, source, create, depth + 1));
   }
   const call = depth > MAX_FLOW_DEPTH ? undefined : soleUnconditionalCall(scan, identifiers, fn);
   return call !== undefined && runsWithApp(scan, identifiers, call, receiver, create, depth + 1);
+}
+
+/**
+ * 함수가 불릴 때 그 앱을 새로 만드는지 본다: 앱 생성 호출이 그 함수 안에 있거나, 그 함수가 부르는 프로젝트 함수가 그렇다.
+ *
+ * @param scan 문맥
+ * @param fn 함수
+ * @param create 앱 생성 호출
+ * @param depth 따라간 깊이
+ * @returns 새로 만들면 true
+ */
+function createsApp(scan: NestScan, fn: ts.SignatureDeclaration, create: ts.CallExpression, depth: number): boolean {
+  if (isWithin(create, fn)) return true;
+  if (depth > MAX_FLOW_DEPTH) return false;
+  let found = false;
+  const visit = (node: ts.Node): void => {
+    if (found || (node !== fn && ts.isFunctionLike(node))) return;
+    if (ts.isCallExpression(node)) {
+      const called = calledFunction(scan, node.expression);
+      if (called !== undefined && called !== fn && createsApp(scan, called, create, depth + 1)) found = true;
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(fn);
+  return found;
 }
 
 /**

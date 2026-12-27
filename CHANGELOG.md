@@ -48,6 +48,12 @@
   const db = drizzle(client, { schema })`의 `db.query.row`는 실제 `live`인데 export 이름 `row`의 `decoy`를 냈다. 초기값을
   거쳤는지 모르는 `var`(`if (flag) { var schema = … }`)로 준 스키마는 export 이름으로 대신하지 않고 dynamic 사실과
   `orm-naming-unverified:`로 낸다.
+- routes(NestJS): 동적 모듈 메서드의 `return`마다 다른 메타데이터를 식의 글자로 비교해 같다고 보던 문제를 고쳤다(재검토 4차
+  H6, 회귀). `static register() { if (flag) { const controllers = [A]; return { module: Feature, controllers }; }
+  const controllers = [B]; return { module: Feature, controllers }; }`는 `flag`가 거짓이면 `/b/x`만 있는데 `/a/x`를 확정하고
+  `/b/x`를 빠뜨렸다. 이제 `return`마다 메타데이터를 따로 읽어 풀어낸 컨트롤러·import(선언 기준)로 비교한다: 모든 `return`이 싣는
+  것은 그대로 싣고, 일부만 싣는 것은 조건부(`route-coverage:`와 템플릿 스코프)다. 바뀌는 동작: `controllers: []`와 목록 없음처럼
+  풀어낸 결과가 같은 갈래는 이제 한계를 내지 않는다.
 - schema(Prisma): `prisma.config.*`의 객체인 멤버를 다른 곳에 넘기거나 별칭에 담아 고친 것을 읽기로 보던 문제를 고쳤다
   (재검토 4차 H10, 회귀). `module.exports = { schema: 'prisma/schema.prisma', typedSql: { path: 'old' } };
   Object.assign((module.exports).typedSql, { path: 'live' })`와 `const c = config.typedSql; c.path = 'live'`는 실제 로더가 `live`를
@@ -70,6 +76,11 @@
   다른 모듈의 `mount(a)`가 진입점에서 `routes`를 가져와 `a.register(routes, { prefix: '/v1' }); await a.ready()`를 하면 실제 경로는
   `/v1/x`인데 `/x`를 냈다. 쓰는 파일과 등록하는 파일이 서로를 import로 닿을 수 있으면(다시 내보내기, `await import()` 포함) 쓰는
   식의 인자 안에서 등록이 먼저 실행됐을 수 있으므로 순서를 정하지 않고 접두사를 모르는 값으로 둔다.
+- routes(NestJS): 조건부로만 불리는 클로저가 도우미의 반환값으로 꺼낸 앱을 넘기면 그 설정을 확정하던 문제를 고쳤다(재검토 4차
+  H5). `function getApp() { return app; } function apply(a) { a.setGlobalPrefix('api'); } const cfg = () => apply(getApp());
+  if (false) cfg();`는 실제 `/a/x`인데 `/api/a/x`를 냈다. 이미 있는 앱을 꺼내 주기만 하는 함수의 결과는 받은 자리를 감싼 함수가
+  조건 없이 실행되는지를 설정 호출과 같은 규칙으로 따지고, 앱을 새로 만들어 돌려주는 함수(`createApp()`)의 결과는 받은 자리가 곧
+  앱이 생기는 자리라 그대로다.
 - routes: 한계마다의 스코프는 상한 안인데 문서 전체로는 isthmus 상한을 넘어 문서째 거부되던 문제를 고쳤다(재검토 3차 H12).
   서로 다른 패키지의 미들웨어 6개를 리터럴 경로 1,667개에 붙이면(`app.use(['/p0', …, '/p1666'], m0, …, m5)`) 스코프 경로 원소가
   10,002개가 되어 isthmus가 `Too many scoped channels or path templates.`로 끝났다. 이제 문서 전체에서 스코프 항목 1,000개와 경로

@@ -371,10 +371,16 @@ test('동적 모듈의 module이 가리키는 클래스는 const 별칭까지 �
     'switch (String(flag)) { case "true": return { module: Actual }; default: return { module: Actual }; }',
   ]) assert.deepEqual(factLines(await scanNest(project(body, 'declare const flag: boolean;'))), ['GET root /b/x optional #0 ci'], body);
   assert.deepEqual(factLines(await scanNest(project('if (flag) return { module: Feature }; return { module: Feature };', 'declare const flag: boolean;'))), ['GET root /a/x optional #0 ci']);
-  // 갈래마다 메타데이터가 다르면 바탕 모듈의 컨트롤러만 내고 그 모듈의 목록은 불완전하다고 알린다.
-  const differing = await scanNest(project('if (flag) return { module: Actual, controllers: [] }; return { module: Actual };', 'declare const flag: boolean;'));
+  // 갈래마다 메타데이터가 다르면 바탕 모듈의 컨트롤러는 그대로 내고, 한 갈래만 싣는 컨트롤러는 조건부로 알린다. 글자가 달라도
+  // 풀어낸 목록이 같으면(빈 목록과 키 없음) 다르지 않다(재검토 4차 H6).
+  const differing = await scanNest(project('if (flag) return { module: Actual, controllers: [AController] }; return { module: Actual };', 'declare const flag: boolean;'));
   assert.deepEqual(factLines(differing), ['GET root /b/x optional #0 ci']);
-  assert.equal(limitationsWith(differing, 'route-coverage: ').length > 0, true);
+  assert.deepEqual(limitationsWith(differing, 'route-coverage: 1 route registration(s) run only under a condition').map((entry) => entry.scope), [{ methods: ['GET'], templates: ['/a/x'] }]);
+  const unread = await scanNest(project('if (flag) return { module: Actual, controllers: build() }; return { module: Actual };', 'declare const flag: boolean;\ndeclare function build(): any;'));
+  assert.deepEqual(factLines(unread), ['GET root /b/x optional #0 ci']);
+  assert.equal(limitationsWith(unread, 'route-coverage: ').length > 0, true);
+  const alike = await scanNest(project('if (flag) return { module: Actual, controllers: [] }; return { module: Actual };', 'declare const flag: boolean;'));
+  assert.deepEqual([factLines(alike), limitationsWith(alike, 'route-coverage: ')], [['GET root /b/x optional #0 ci'], []]);
   // 갈래가 서로 다른 모듈을 가리키거나 하나라도 풀지 못하면, 또는 return이 없으면 어느 쪽도 확정하지 않는다.
   for (const body of [
     'if (flag) return { module: Feature }; return { module: Actual };',
@@ -415,4 +421,73 @@ test('조건부로만 불리는 클로저가 도우미에 넘긴 앱의 Nest 설
   for (const lines of [['const cfg = () => apply(app);', 'cfg();'], ['const cfg = () => relay(app);', 'cfg();'], ['relay(app);'], ['let held: App;', 'held = app;', 'relay(held);']]) {
     assert.deepEqual(factLines(await scanNest({ ...controllers, 'src/main.ts': main(lines) })), ['GET root /api/a/x optional #0 ci'], lines.join(' '));
   }
+  // PR #64 재검토 4차 H5: 앱이 도우미의 반환값으로 넘어와도(`apply(getApp())`) 호출자의 실행 조건은 같다. 예전에는 인자가 식별자일
+  // 때만 감싼 클로저가 불리는지 따져, `if (false) cfg();` 아래의 접두사를 `/api/a/x`로 확정했다(실제 `/a/x`).
+  const getter = 'function getApp() { return app; }';
+  for (const lines of [
+    [getter, 'const cfg = () => apply(getApp());', 'if (false) cfg();'],
+    [getter, 'const cfg = () => apply(getApp());', 'if (flag) cfg();'],
+    [getter, 'const cfg = () => relay(getApp());'],
+    [getter, 'const cfg = () => { const a = getApp(); relay(a); };', 'flag && cfg();'],
+    [getter, "const cfg = () => { getApp().setGlobalPrefix('api'); };", 'if (flag) cfg();'],
+    [getter, "const cfg = () => { const a = getApp(); a.setGlobalPrefix('api'); };", 'if (flag) cfg();'],
+    ['const getApp = () => app;', 'const pick = () => getApp();', 'const cfg = () => apply(pick());', 'if (flag) cfg();'],
+  ]) {
+    const document = await scanNest({ ...controllers, 'src/main.ts': main(lines) });
+    assert.deepEqual(factLines(document), ['GET base /a/x optional #0 ci'], lines.join(' '));
+    assert.equal(limitationsWith(document, 'unresolved-route-prefix: ').filter((entry) => entry.text.includes(unproven)).length, 1, lines.join(' '));
+  }
+  // 조건 없이 불리는 자리의 반환값은 그대로 읽는다(과잉 보수 방지).
+  for (const lines of [
+    [getter, 'apply(getApp());'],
+    [getter, 'const cfg = () => apply(getApp());', 'cfg();'],
+    [getter, 'const cfg = () => relay(getApp());', 'const run = () => cfg();', 'run();'],
+  ]) assert.deepEqual(factLines(await scanNest({ ...controllers, 'src/main.ts': main(lines) })), ['GET root /api/a/x optional #0 ci'], lines.join(' '));
+  // 앱을 새로 만들어 돌려주는 함수의 결과는 받은 자리가 곧 앱이 생기는 자리다: 내보낸 함수 안의 설정도 그대로 읽는다.
+  const factory = [
+    "import { NestFactory } from '@nestjs/core';", "import { First } from './modules.js';",
+    'async function createApp() { return NestFactory.create(First); }', 'async function build() { return createApp(); }',
+    "export async function bootstrap() {", '  const app = await build();', "  app.setGlobalPrefix('api');", '  await app.listen(3000);', '}', '',
+  ].join('\n');
+  assert.deepEqual(factLines(await scanNest({ ...controllers, 'src/main.ts': factory })), ['GET root /api/a/x optional #0 ci']);
+});
+
+test('동적 모듈의 return마다 다른 컨트롤러·import는 식의 글자가 같아도 풀어낸 클래스로 비교해 조건부로 낸다', async () => {
+  // PR #64 재검토 4차 H6: 갈래마다 따로 선언한 `controllers`는 글자가 같아도 다른 목록이다. flag가 거짓이면 실제 Nest 11은 `/b/x`만
+  // 등록하는데, 글자가 같다고 첫 return을 읽어 없는 `/a/x`를 선언으로 내고 `/b/x`는 빠뜨렸다.
+  const controller = (name: string, path: string): string => `import { Controller, Get } from '@nestjs/common';\n@Controller('${path}')\nexport class ${name} {\n  @Get('x')\n  x() { return '${path}'; }\n}\n`;
+  const project = (body: string): Record<string, string> => ({
+    'src/a.controller.ts': controller('AController', 'a'),
+    'src/b.controller.ts': controller('BController', 'b'),
+    'src/c.controller.ts': controller('CController', 'c'),
+    'src/modules.ts': [
+      "import { Module } from '@nestjs/common';", "import { AController } from './a.controller.js';", "import { BController } from './b.controller.js';", "import { CController } from './c.controller.js';",
+      'declare const flag: boolean;',
+      '@Module({ controllers: [AController] })', 'export class ModA {}',
+      '@Module({ controllers: [BController] })', 'export class ModB {}',
+      '@Module({})', 'export class Feature {', `  static register(): any { ${body} }`, '}',
+      '@Module({ imports: [Feature.register()] })', 'export class Root {}', '',
+    ].join('\n'),
+    'src/main.ts': "import { NestFactory } from '@nestjs/core';\nimport { Root } from './modules.js';\nexport async function bootstrap() {\n  const app = await NestFactory.create(Root);\n  await app.listen(3000);\n}\n",
+  });
+  const conditional = 'route-coverage: 2 route registration(s) run only under a condition';
+  for (const body of [
+    'if (flag) { const controllers = [AController]; return { module: Feature, controllers }; } const controllers = [BController]; return { module: Feature, controllers };',
+    'if (flag) { const list = [AController]; return { module: Feature, controllers: list }; } const list = [BController]; return { module: Feature, controllers: list };',
+    'if (flag) return { module: Feature, controllers: [AController] }; return { module: Feature, controllers: [BController] };',
+    // import 목록도 같다.
+    'if (flag) { const imports = [ModA]; return { module: Feature, imports }; } const imports = [ModB]; return { module: Feature, imports };',
+  ]) {
+    const document = await scanNest(project(body));
+    assert.deepEqual(factLines(document), [], body);
+    assert.deepEqual(limitationsWith(document, 'route-coverage: ').map((entry) => [entry.text.startsWith(conditional), entry.scope]), [[true, { methods: ['GET'], templates: ['/a/x', '/b/x'] }]], body);
+  }
+  // 모든 return이 싣는 컨트롤러는 선언으로 남고, 일부 return만 싣는 것만 조건부다.
+  const partial = await scanNest(project('if (flag) { const controllers = [CController, AController]; return { module: Feature, controllers }; } const controllers = [CController]; return { module: Feature, controllers };'));
+  assert.deepEqual(factLines(partial), ['GET root /c/x optional #0 ci']);
+  assert.deepEqual(limitationsWith(partial, 'route-coverage: ').map((entry) => entry.scope), [{ methods: ['GET'], templates: ['/a/x'] }]);
+  // 갈래마다 따로 선언했어도 같은 클래스를 가리키면 그대로 선언이다(과잉 보수 방지).
+  const same = await scanNest(project('if (flag) { const controllers = [AController]; return { module: Feature, controllers }; } const list = [AController]; return { module: Feature, controllers: list };'));
+  assert.deepEqual(factLines(same), ['GET root /a/x optional #0 ci']);
+  assert.deepEqual(limitationsWith(same, 'route-coverage: '), []);
 });

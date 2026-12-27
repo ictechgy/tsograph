@@ -92,7 +92,7 @@ export function readNestModules(scan: NestScan): NestModules {
   const registry: ModuleRegistry = {
     get: (key) => modules.get(key),
     create: (key, owner) => {
-      const created: NestModule = { key, owner, routerRegistrations: [], controllers: [], imports: [], unresolvedControllerLists: 0, unresolvedImportLists: 0 };
+      const created = emptyModule(key, owner);
       modules.set(key, created);
       return created;
     },
@@ -307,14 +307,67 @@ function dynamicModule(scan: NestScan, call: ts.CallExpression, registry: Module
   // 순환 import(`forwardRef`)는 위에서 등록한 모듈을 다시 만나 멈춘다.
   const decorator = moduleDecoratorArgument(scan, base);
   if (decorator !== undefined) readMetadata(scan, module, decorator.expression, registry, depth + 1);
-  const metadata = returned === undefined ? undefined : sameMetadata(returned);
-  if (metadata === undefined) {
+  if (returned === undefined) {
     module.unresolvedControllerLists += 1;
     module.unresolvedImportLists += 1;
   } else {
-    readMetadata(scan, module, metadata, registry, depth + 1);
+    mergeBranchMetadata(module, returned.map((metadata) => {
+      const branch = emptyModule(key, base);
+      readMetadata(scan, branch, metadata, registry, depth + 1);
+      return branch;
+    }));
   }
   return key;
+}
+
+/**
+ * 아직 아무것도 읽지 않은 모듈을 만든다(등록하지 않는다).
+ *
+ * @param key 모듈 열쇠
+ * @param owner 바탕 클래스
+ * @returns 빈 모듈
+ */
+function emptyModule(key: ModuleKey, owner: ts.ClassDeclaration | undefined): NestModule {
+  return { key, owner, routerRegistrations: [], controllers: [], imports: [], unresolvedControllerLists: 0, unresolvedImportLists: 0 };
+}
+
+/**
+ * return마다 따로 읽은 메타데이터를 모듈 하나에 합친다. 모든 return이 싣는 컨트롤러·import는 그대로 싣고, 일부 return만 싣는 것은
+ * 어느 갈래가 실행되는지 모르므로 **조건부**로 싣는다. 비교는 식의 글자가 아니라 풀어낸 클래스·모듈로 한다: 갈래마다 따로 선언한
+ * 같은 이름(`const controllers = [A]` / `const controllers = [B]`)은 글자가 같아도 다른 값이다. 예전에는 글자가 같으면 첫 return을
+ * 읽어, 실제 `/b/x` 대신 없는 `/a/x`를 선언으로 냈다(재검토 4차 H6).
+ *
+ * @param module 모듈(갱신)
+ * @param branches return마다 읽은 메타데이터
+ */
+function mergeBranchMetadata(module: NestModule, branches: readonly NestModule[]): void {
+  module.controllers.push(...sharedOrConditional(branches.map((branch) => branch.controllers), (entry) => entry.declaration));
+  module.imports.push(...sharedOrConditional(branches.map((branch) => branch.imports), (entry) => entry.module));
+  module.routerRegistrations.push(...sharedOrConditional(branches.map((branch) => branch.routerRegistrations), (entry) => entry.call));
+  if (branches.some((branch) => branch.unresolvedControllerLists > 0)) module.unresolvedControllerLists += 1;
+  if (branches.some((branch) => branch.unresolvedImportLists > 0)) module.unresolvedImportLists += 1;
+}
+
+/**
+ * 갈래마다의 목록을 하나로 합친다. 모든 갈래에 있는 항목은 (어느 갈래에서든 조건부였으면 조건부로) 한 번 싣고, 일부 갈래에만 있는
+ * 항목은 조건부로 싣는다.
+ *
+ * @param lists 갈래마다의 목록
+ * @param identity 항목이 가리키는 대상(같은 대상인지 비교한다)
+ * @returns 합친 목록
+ */
+function sharedOrConditional<T extends { readonly conditional: boolean }>(lists: readonly (readonly T[])[], identity: (entry: T) => unknown): T[] {
+  const merged = new Map<unknown, T>();
+  for (const list of lists) {
+    for (const entry of list) {
+      const id = identity(entry);
+      const everywhere = lists.every((other) => other.some((candidate) => identity(candidate) === id));
+      const seen = merged.get(id);
+      const conditional = !everywhere || entry.conditional || seen?.conditional === true;
+      merged.set(id, { ...(seen ?? entry), conditional });
+    }
+  }
+  return [...merged.values()];
 }
 
 /**
@@ -332,20 +385,6 @@ function commonModuleBase(scan: NestScan, returned: readonly ts.Expression[], ow
   const bases = new Set(returned.map((expression) => dynamicModuleBase(scan, expression, owner)));
   const [only] = bases;
   return bases.size === 1 ? only : undefined;
-}
-
-/**
- * 모든 return이 같은 메타데이터를 돌려주면 그 식이다(return 하나, 또는 글자가 같은 식 여럿). 갈래마다 다른 메타데이터는 어느 쪽이
- * 실행되는지 몰라 읽지 않는다 — 호출자가 그 모듈의 컨트롤러·import 목록을 불완전하다고 센다.
- *
- * @param returned 반환 식 목록
- * @returns 메타데이터 식, 하나로 정하지 못하면 undefined
- */
-function sameMetadata(returned: readonly ts.Expression[]): ts.Expression | undefined {
-  const [first, ...rest] = returned;
-  if (first === undefined) return undefined;
-  const text = first.getText();
-  return rest.every((expression) => expression.getText() === text) ? first : undefined;
 }
 
 /**
