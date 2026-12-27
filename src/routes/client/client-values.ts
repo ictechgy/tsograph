@@ -121,6 +121,8 @@ export class ClientValues {
   readonly #mutatedPackages = new Set<string>();
   /** 분석하는 소스에 요청 interceptor를 다룰 수 있는 `interceptors` 접근이 있는지다({@link requestInterceptorsSeen}). */
   #requestInterceptorsSeen = false;
+  /** 분석하는 소스에 기본 method를 바꿀 수 있는 `defaults` 접근이 있는지다({@link defaultMethodSeen}). */
+  #defaultMethodSeen = false;
   readonly #mutatedThisFields = new Set<ts.Symbol>();
   readonly #mutatedPrototypes = new Set<ts.Symbol>();
   #mutationAnalysisIncomplete = false;
@@ -227,7 +229,8 @@ export class ClientValues {
           } else this.#indexAssignmentSources(initializer, node.expression, null);
         }
         if (ts.isNewExpression(node)) constructions.push(node);
-        if (readsRequestInterceptors(node)) this.#requestInterceptorsSeen = true;
+        if (readsMember(project.checker, node, 'interceptors') && !continuesOnlyWith(project.checker, node, 'response', true)) this.#requestInterceptorsSeen = true;
+        if (readsMember(project.checker, node, 'defaults') && !continuesOnlyWith(project.checker, node, 'method', false)) this.#defaultMethodSeen = true;
         ts.forEachChild(node, indexAliases);
       };
       indexAliases(source);
@@ -304,6 +307,9 @@ export class ClientValues {
           if (node.expression.name.text === 'assign' && ts.isIdentifier(node.expression.expression) && node.expression.expression.text === 'Object') target = node.arguments[0];
           if (hasInterceptorAccess(node.expression)) target = node.expression.expression;
         }
+        // `const d = axios.defaults; d.baseURL = …`: 통째로 꺼낸 `defaults`는 별칭을 거쳐 바뀔 수 있어 그 클라이언트의 변경으로 센다
+        // (재검토 2차 H7을 재현하다 찾았다: 별칭으로 바꾼 기본 URL·method가 다른 호출에 전해지지 않았다).
+        if (ts.isPropertyAccessExpression(node) && node.name.text === 'defaults' && takenAsValue(node)) target = node;
         if (target !== undefined) {
           const value = unwrap(target);
           const access = ts.isPropertyAccessExpression(value) || ts.isElementAccessExpression(value);
@@ -1201,6 +1207,14 @@ export class ClientValues {
    * 볼 수 없다.
    */
   get requestInterceptorsSeen(): boolean { return this.#requestInterceptorsSeen; }
+
+  /**
+   * 프로젝트가 axios의 기본 method를 바꿀 수 있는지다(`local.defaults.method = 'post'` 뒤의 `axios('/users')`는 POST다).
+   * `defaults` 속성을 읽는 자리 가운데 `method`가 아닌 이름 있는 속성으로 바로 이어지는 접근(`defaults.baseURL`·
+   * `defaults.headers`)을 뺀 것 — `defaults.method`, 통째로 꺼내거나 넘긴 `defaults`, 구조 분해, 모르는 키 — 이 분석하는 소스에
+   * 하나라도 있으면 true다. 변경·유출된 클라이언트에서 method를 쓰지 않은 호출은 GET으로 확정할 수 없다.
+   */
+  get defaultMethodSeen(): boolean { return this.#defaultMethodSeen; }
 
   /** 속성 접근의 루트 식별자에 붙은 심볼이다. */
   rootSymbol(expression: ts.Expression): ts.Symbol | undefined {
@@ -2134,25 +2148,131 @@ function bindingSources(declaration: ts.BindingElement): readonly {
 }
 
 /**
- * 노드가 요청 interceptor에 닿을 수 있는 `interceptors` 읽기인지 본다: `x.interceptors`·`x['interceptors']`(바로 `.response`로
- * 이어지는 접근은 응답 쪽이라 제외)와 구조 분해 `const { interceptors } = x`다.
+ * 노드가 이름이 `name`일 수 있는 속성을 읽는지 본다: `x.name`, `x['name']`, 상수 키 `x[key]`(`const key = 'name' as const`),
+ * 구조 분해 선언 `const { name } = x`와 구조 분해 대입 `({ name: local } = x)`다. 값을 정하지 못한 키는 그 이름일 수 있다
+ * (재검토 2차 H7: 구조 분해 대입과 상수 키로 꺼낸 `interceptors`를 놓쳐 method를 GET으로 확정했다).
  *
+ * @param checker 타입 검사기
  * @param node 노드
- * @returns 맞으면 true
+ * @param name 속성 이름
+ * @returns 읽을 수 있으면 true
  */
-function readsRequestInterceptors(node: ts.Node): boolean {
+function readsMember(checker: ts.TypeChecker, node: ts.Node, name: string): boolean {
+  if (ts.isPropertyAccessExpression(node)) return node.name.text === name;
+  if (ts.isElementAccessExpression(node)) return keyMayBe(checker, node.argumentExpression, name, node.expression);
   if (ts.isBindingElement(node)) {
-    const name = node.propertyName ?? node.name;
-    return (ts.isIdentifier(name) || ts.isStringLiteralLike(name)) && name.text === 'interceptors';
+    if (!ts.isObjectBindingPattern(node.parent) || node.dotDotDotToken !== undefined) return false;
+    const key = node.propertyName ?? node.name;
+    return ts.isObjectBindingPattern(key) || ts.isArrayBindingPattern(key) ? false : propertyNameMayBe(checker, key, name);
   }
-  const named = (ts.isPropertyAccessExpression(node) && node.name.text === 'interceptors')
-    || (ts.isElementAccessExpression(node) && ts.isStringLiteralLike(node.argumentExpression) && node.argumentExpression.text === 'interceptors');
-  if (!named) return false;
+  if (ts.isShorthandPropertyAssignment(node)) return node.name.text === name && isAssignmentPattern(node.parent);
+  return ts.isPropertyAssignment(node) && isAssignmentPattern(node.parent) && propertyNameMayBe(checker, node.name, name);
+}
+
+/**
+ * 속성 이름 노드가 `name`일 수 있는지 본다(계산된 이름은 키 식으로 따진다).
+ *
+ * @param checker 타입 검사기
+ * @param key 속성 이름
+ * @param name 속성 이름
+ * @returns 그럴 수 있으면 true
+ */
+function propertyNameMayBe(checker: ts.TypeChecker, key: ts.PropertyName, name: string): boolean {
+  if (ts.isComputedPropertyName(key)) return keyMayBe(checker, key.expression, name, undefined);
+  const text = staticName(key);
+  return text === undefined || text === name;
+}
+
+/**
+ * 키 식의 값이 `name`일 수 있는지 본다. 리터럴과 리터럴 타입(`const key = 'interceptors' as const`)은 값으로 정하고, 숫자 키는
+ * 아니다. 그 밖의 모르는 키는 수신자 타입에 그 속성이 있거나 타입을 모를 때(`any`)만 그럴 수 있다고 본다.
+ *
+ * @param checker 타입 검사기
+ * @param key 키 식
+ * @param name 속성 이름
+ * @param receiver 수신자 식(구조 분해의 계산된 키처럼 없으면 undefined)
+ * @returns 그럴 수 있으면 true
+ */
+function keyMayBe(checker: ts.TypeChecker, key: ts.Expression, name: string, receiver: ts.Expression | undefined): boolean {
+  const keys = literalKeys(checker, key);
+  if (keys !== undefined) return keys.includes(name);
+  if (receiver === undefined) return true;
+  const type = checker.getTypeAtLocation(receiver);
+  return (type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0 || type.getProperty(name) !== undefined;
+}
+
+/**
+ * 키 식이 가질 수 있는 문자열 값이다(리터럴·리터럴 타입·그 유니언). 숫자 타입은 속성 이름이 아니라 빈 목록이다.
+ *
+ * @param checker 타입 검사기
+ * @param key 키 식
+ * @returns 값 목록, 정하지 못하면 undefined
+ */
+function literalKeys(checker: ts.TypeChecker, key: ts.Expression): readonly string[] | undefined {
+  const node = unwrap(key);
+  if (ts.isStringLiteralLike(node)) return [node.text];
+  if (ts.isNumericLiteral(node)) return [];
+  const type = checker.getTypeAtLocation(node);
+  const keys: string[] = [];
+  for (const part of type.isUnion() ? type.types : [type]) {
+    if (part.isStringLiteral()) keys.push(part.value);
+    else if ((part.flags & ts.TypeFlags.NumberLike) === 0) return undefined;
+  }
+  return keys;
+}
+
+/**
+ * 객체 리터럴이 구조 분해 대입의 대상 자리에 있는지 본다(`({ a: b } = x)`, 중첩 패턴, `for ({ a } of xs)`).
+ *
+ * @param literal 객체 리터럴
+ * @returns 대상 자리면 true
+ */
+function isAssignmentPattern(literal: ts.Node): boolean {
+  let current = literal;
+  for (;;) {
+    const parent = current.parent;
+    if (ts.isParenthesizedExpression(parent) || ts.isArrayLiteralExpression(parent) || ts.isSpreadElement(parent) || ts.isSpreadAssignment(parent)) current = parent;
+    else if (ts.isPropertyAssignment(parent) && parent.initializer === current) current = parent.parent;
+    else if (ts.isBinaryExpression(parent)) {
+      if (parent.operatorToken.kind !== ts.SyntaxKind.EqualsToken || parent.left !== current) return false;
+      // `{ a: { b } = {} }`의 안쪽 `=`는 기본값이라 바깥 패턴으로 더 올라간다.
+      if (!ts.isPropertyAssignment(parent.parent) || parent.parent.initializer !== parent) return true;
+      current = parent;
+    } else return (ts.isForOfStatement(parent) || ts.isForInStatement(parent)) && parent.initializer === current;
+  }
+}
+
+/**
+ * 속성 읽기가 바로 이어지는 접근으로 범위가 좁혀지는지 본다. `only`가 true면 `name`으로만 이어질 때(`interceptors.response`),
+ * false면 `name`이 아닌 것으로만 이어질 때(`defaults.baseURL`) 좁혀진 것이다. 이어지는 접근이 없거나 키를 모르면 좁혀지지 않는다.
+ *
+ * @param checker 타입 검사기
+ * @param node 속성 읽기
+ * @param name 이어지는 속성 이름
+ * @param only `name`으로만 이어지는지(true) `name`을 피해 이어지는지(false)
+ * @returns 좁혀지면 true
+ */
+function continuesOnlyWith(checker: ts.TypeChecker, node: ts.Node, name: string, only: boolean): boolean {
+  if (!ts.isPropertyAccessExpression(node) && !ts.isElementAccessExpression(node)) return false;
   let parent = node.parent;
   while (ts.isParenthesizedExpression(parent) || ts.isNonNullExpression(parent) || ts.isAsExpression(parent)) parent = parent.parent;
-  const response = (ts.isPropertyAccessExpression(parent) && parent.name.text === 'response')
-    || (ts.isElementAccessExpression(parent) && ts.isStringLiteralLike(parent.argumentExpression) && parent.argumentExpression.text === 'response');
-  return !response;
+  const keys = ts.isPropertyAccessExpression(parent) ? [parent.name.text]
+    : ts.isElementAccessExpression(parent) && unwrap(parent.expression) === unwrap(node as ts.Expression) ? literalKeys(checker, parent.argumentExpression) : undefined;
+  if (keys === undefined) return false;
+  return only ? keys.length > 0 && keys.every((key) => key === name) : !keys.includes(name);
+}
+
+/**
+ * 속성 접근의 값이 더 좁은 속성으로 이어지지 않고 통째로 쓰이는지 본다(별칭에 담기, 인자로 넘기기).
+ *
+ * @param node 속성 접근
+ * @returns 통째로 쓰이면 true
+ */
+function takenAsValue(node: ts.PropertyAccessExpression): boolean {
+  let current: ts.Node = node;
+  while (ts.isParenthesizedExpression(current.parent) || ts.isNonNullExpression(current.parent) || ts.isAsExpression(current.parent)) current = current.parent;
+  const parent = current.parent;
+  return !((ts.isPropertyAccessExpression(parent) || ts.isElementAccessExpression(parent)) && parent.expression === current);
 }
 
 /** 소스 trivia에 영향받지 않고 interceptor 속성 접근 사슬을 찾는다. */

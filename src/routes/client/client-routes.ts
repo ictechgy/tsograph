@@ -341,6 +341,9 @@ function extractClientContext(project: NodeProject, service: string | undefined,
           // 요청 interceptor는 config를 바꿔 돌려줄 수 있어, 변경·유출된 axios 클라이언트의 호출은 method도 선언대로가 아닐 수 있다.
           const intercepted = sink.library === 'axios' && (sink.unsafe || options.unsafe) && values.requestInterceptorsSeen;
           if (intercepted) limitations.add('route-call-coverage: axios request interceptors can replace the request method; calls through a client that is mutated or escapes use methodDynamic');
+          // 기본 method(`defaults.method = 'post'`)는 method를 쓰지 않은 호출(`axios('/users')`·`axios({ url })`)에 적용된다.
+          const defaulted = sink.library === 'axios' && sink.forcedMethod === undefined && methodExpression === undefined && (sink.unsafe || options.unsafe) && values.defaultMethodSeen;
+          if (defaulted) limitations.add('route-call-coverage: axios defaults can set the request method; calls without a method through a client that is mutated or escapes use methodDynamic');
           if (sink.unsafe) {
             uncertainReceiverCount++;
             if (uncertainReceivers.length < 8) {
@@ -351,7 +354,7 @@ function extractClientContext(project: NodeProject, service: string | undefined,
           const factService = sink.typedService ?? service;
           const id = scopeIdOf(node, path);
           facts.push({ kind: 'route-call', ...url,
-            ...(method !== undefined && methods.has(method) && !intercepted ? { method: method as HttpMethod } : { methodDynamic: true }),
+            ...(method !== undefined && methods.has(method) && !intercepted && !defaulted ? { method: method as HttpMethod } : { methodDynamic: true }),
             ...(factService === undefined ? {} : { service: factService }), ...(test ? { testSource: true } : {}),
             location: project.locationOf(node), symbol: { qualifiedName: id, usr: id } });
         }

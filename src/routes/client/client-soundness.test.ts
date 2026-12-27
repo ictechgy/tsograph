@@ -28,7 +28,7 @@ const INSTALLED_AXIOS: Record<string, string> = {
   'node_modules/axios/package.json': '{"name":"axios","version":"1.20.0","types":"index.d.ts"}',
   'node_modules/axios/index.d.ts': [
     'export interface AxiosInstance {',
-    '  defaults: { baseURL?: string; headers: Record<string, string> };',
+    '  defaults: { baseURL?: string; method?: string; headers: Record<string, string> };',
     '  interceptors: { request: { use(handler: (value: any) => any): number }; response: { use(handler: (value: any) => any): number } };',
     '  get(url: string, config?: object): Promise<unknown>;',
     '  request(config: object): Promise<unknown>;',
@@ -182,4 +182,36 @@ test('fetch 옵션이 __proto__로 물려받을 수 있으면 method를 GET으�
     ].join('\n'),
   });
   assert.deepEqual(facts.map(([channel, method]) => [channel, method]), [[null, 'dynamic'], [null, 'dynamic'], [null, 'dynamic'], ['/null', 'GET']]);
+});
+
+test('구조 분해 대입·상수 키로 꺼낸 interceptors와 바뀐 defaults.method도 axios 호출의 method를 모르는 값으로 만든다', async () => {
+  const config = { 'tsconfig.json': '{"compilerOptions":{"module":"commonjs","esModuleInterop":true,"target":"ES2022","strict":true}}' };
+  const api = "import axios from 'axios';\nimport './init';\naxios.get('/users');\naxios('/plain');\naxios({ url: '/cfg' });\naxios({ url: '/explicit', method: 'put' });\n";
+  const init = (lines: readonly string[]): string => ['export {};', "const local = require('axios');", ...lines, ''].join('\n');
+  const use = "((c: any) => ({ ...c, url: '/other', method: 'post' }));";
+  const held = (methods: readonly string[]): [null, string, string][] => methods.map((method) => [null, method, 'base']);
+  for (const installed of [{}, INSTALLED_AXIOS]) {
+    const label = Object.keys(installed).length === 0 ? 'not installed' : 'installed';
+    const scan = (lines: readonly string[]): Promise<[string | null, string, string][]> => scanCalls({ ...installed, ...config, 'src/init.ts': init(lines), 'src/api.ts': api });
+    // 실제 axios 1.20.0(재검토 2차 H7): 네 호출 모두 POST `/other`다. 예전에는 URL만 보류하고 GET·PUT을 확정했다.
+    for (const lines of [
+      ['let hooks: any;', '({ interceptors: hooks } = local);', `hooks.request.use${use}`],
+      ['let interceptors: any;', '({ interceptors } = local);', `interceptors.request.use${use}`],
+      ["const key = 'interceptors' as const;", `local[key].request.use${use}`],
+      ["let key: string = 'interceptors';", `local[key].request.use${use}`],
+    ]) assert.deepEqual(await scan(lines), held(['dynamic', 'dynamic', 'dynamic', 'dynamic']), `${label}: ${lines.join(' ')}`);
+    // 실제: `axios('/plain')`·`axios({ url: '/cfg' })`는 POST다. method를 쓴 호출(`get`, `method: 'put'`)은 그대로다.
+    for (const lines of [
+      ["local.defaults.method = 'post';"],
+      ['const d = local.defaults;', "d.method = 'post';"],
+      ['const { defaults } = local;', "defaults.method = 'post';"],
+      ["const key = 'defaults' as const;", "local[key].method = 'post';"],
+    ]) assert.deepEqual((await scan(lines)).slice(0, 3), held(['GET', 'dynamic', 'dynamic']), `${label}: ${lines.join(' ')}`);
+    assert.deepEqual(await scan(["local.defaults.method = 'post';"]), held(['GET', 'dynamic', 'dynamic', 'PUT']), label);
+    // 기본 URL만 바꾸면 method는 선언대로이고, 별칭에 꺼낸 `defaults`로 바꾼 기본 URL도 다른 호출에 전한다.
+    assert.deepEqual(await scan(["local.defaults.baseURL = 'https://example.test/v2';"]), held(['GET', 'GET', 'GET', 'PUT']), label);
+    assert.deepEqual((await scan(['const d = local.defaults;', "d.baseURL = 'https://example.test/v2';"])).map((fact) => fact[2]), ['base', 'base', 'base', 'base'], label);
+    // 읽기만 하면 그대로 확정한다.
+    assert.deepEqual(await scan(['void local.defaults.baseURL;']), [['/users', 'GET', 'root'], ['/plain', 'GET', 'root'], ['/cfg', 'GET', 'root'], ['/explicit', 'PUT', 'root']], label);
+  }
 });

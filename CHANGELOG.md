@@ -44,6 +44,14 @@
   `Feature.register()`가 `const target = Actual; return { module: target };`을 돌려주면 실제로는 `Actual`의 `/b/x`가 등록되는데
   `Feature`의 `/a/x`만 나왔다. 이제 `module`의 `const` 별칭을 따라가 `Actual`로 풀고, 다시 대입한 변수·호출 결과·뒤따르는
   전개·읽지 못한 반환값처럼 정하지 못하면 그 imports 목록을 읽지 못한 것으로 세어 `route-coverage:`를 낸다.
+- routes(client, axios): 구조 분해 대입·상수 키로 꺼낸 `interceptors`와 바뀐 `defaults.method`를 놓쳐 method를 확정하던
+  문제를 고쳤다(재검토 2차 H7). `({ interceptors: hooks } = local); hooks.request.use(…)`, `const key = 'interceptors' as const;
+  local[key].request.use(…)`는 요청 interceptor를 등록하는데 `interceptors` 읽기로 세지 않아 다른 파일의 `axios.get('/users')`가
+  URL만 보류되고 GET으로 남았다(실제 POST `/other`). `local.defaults.method = 'post'` 뒤의 `axios('/users')`도 GET이었다(실제
+  POST). 이제 구조 분해 대입·리터럴 타입 키·값을 모르는 키를 `interceptors` 읽기로 세고, `defaults`를 `method`를 피하지 않는
+  방식으로 읽는 소스에서는 변경·유출된 클라이언트의 method 없는 호출을 `methodDynamic`으로 낸다. 재현하다 찾은 것:
+  `const d = axios.defaults; d.baseURL = …`처럼 통째로 꺼낸 `defaults`로 한 변경이 그 클라이언트의 호출에 전해지지 않아
+  root 경로가 확정되던 것도 그 클라이언트의 변경으로 센다.
 - routes: 같은 원인의 범위 있는 한계 둘이 하나로 줄면서 `limitationScopes`를 잃던 문제를 고쳤다(재검토 2차 H12, 회귀).
   `app.use('/a', f)`와 `app.use('/b', f)`(f는 404일 수도 있는 함수)가 같은 문장 "1 registration(s) …" 둘을 만들었고, 문서
   조립이 스코프가 다른 같은 문장을 스코프 없는 한 줄로 합쳐 무관한 `fetch('/z')`의 오류까지 경고로 낮췄다. 이제 제공 경로

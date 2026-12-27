@@ -63,8 +63,11 @@ axios 1.20.0·ky 1.10.0(`prefixUrl`)·ky 2.1.0(`prefix`/`baseUrl`) 결합을 ist
 (`axios.defaults.baseURL = …`, `axios.interceptors.request.use(…)`)은 패키지 이름으로 맞추므로, 패키지를
 설치했든 안 했든 모든 파일의 axios 호출과 `axios.create()` 인스턴스에 전해진다(TypeScript 파일의
 `const local = require('axios')`로 한 변경 포함). 요청 interceptor는 다른 config를 돌려줄 수 있으므로, 분석하는
-소스가 `interceptors`를 읽으면(`interceptors.response`만 쓰는 접근 제외) 변경·유출된 클라이언트의 axios 호출은
-`methodDynamic`이기도 하다. `axios(arg)`·
+소스가 `interceptors`를 읽으면(`interceptors.response`만 쓰는 접근 제외; 구조 분해 대입과 상수 키·값을 모르는
+대괄호 키도 읽기로 센다) 변경·유출된 클라이언트의 axios 호출은 `methodDynamic`이기도 하다. `defaults.method`는
+method를 쓰지 않은 호출에 적용되므로, 소스가 `defaults`를 `method`가 아닌 이름 있는 속성(`defaults.baseURL`)으로
+이어지지 않게 읽으면 변경·유출된 클라이언트의 그런 호출(`axios('/users')`, `axios({ url })`)은 `methodDynamic`이다.
+`defaults`를 통째로 꺼내면(`const d = axios.defaults`) 그 클라이언트의 변경으로 센다. `axios(arg)`·
 `axios.request(arg)`의 인자가 문자열 URL임을 증명하지 못하면 설정 객체일 수 있어 `methodDynamic`이고,
 `__proto__: 값`이 있는 옵션 객체는 `method`를 물려받을 수 있어 역시 모르는 설정이다. 다시 대입한 함수 선언
 (`request = other`)은 래퍼로 따라가지 않고, `require('axios')`는 `require`가 매개변수·반복문 변수·지역 선언이
