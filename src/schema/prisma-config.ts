@@ -328,18 +328,36 @@ function isValueUse(node: ts.Identifier): boolean {
 }
 
 /**
- * 값 참조가 속성을 읽기만 하는 자리(`c.schema`, `c.typedSql.path`)인지 본다.
+ * 값 참조가 속성을 읽기만 하는 자리(`c.schema`, `c.typedSql.path`)인지 본다. 사슬을 감싼 괄호·타입 단언·non-null은 값을
+ * 바꾸지 않으므로 벗기고 본다. 예전에는 괄호에서 멈춰 `delete (module.exports.schema)`·`(c.schema)++`·
+ * `(module.exports).schema = …`를 읽기로 봤다(재검토 3차 H10).
  *
  * @param node 식별자
  * @returns 읽기만 하면 true
  */
 function isPlainRead(node: ts.Identifier): boolean {
   let top: ts.Expression = node;
-  while ((ts.isPropertyAccessExpression(top.parent) || ts.isElementAccessExpression(top.parent)) && top.parent.expression === top) top = top.parent;
-  if (top === node || isAssignmentTarget(top)) return false;
+  let accessed = false;
+  for (;;) {
+    const parent = top.parent;
+    if ((ts.isPropertyAccessExpression(parent) || ts.isElementAccessExpression(parent)) && parent.expression === top) accessed = true;
+    else if (!isTransparentWrapper(parent)) break;
+    top = parent;
+  }
+  if (!accessed || isAssignmentTarget(top)) return false;
   const parent = top.parent;
   if (ts.isDeleteExpression(parent) || ts.isPrefixUnaryExpression(parent) || ts.isPostfixUnaryExpression(parent)) return false;
   return !(ts.isCallExpression(parent) && parent.expression === top);
+}
+
+/**
+ * 노드가 안의 식을 그대로 내놓는 껍질(괄호, `as`·`satisfies`·`<T>` 단언, non-null `!`)인지 본다.
+ *
+ * @param node 노드
+ * @returns 껍질이면 true
+ */
+function isTransparentWrapper(node: ts.Node): node is ts.ParenthesizedExpression | ts.AsExpression | ts.SatisfiesExpression | ts.TypeAssertion | ts.NonNullExpression {
+  return ts.isParenthesizedExpression(node) || ts.isAsExpression(node) || ts.isSatisfiesExpression(node) || ts.isTypeAssertionExpression(node) || ts.isNonNullExpression(node);
 }
 
 /**
@@ -357,7 +375,7 @@ function isAssignmentTarget(expression: ts.Node): boolean {
       return parent.left === current && operator >= ts.SyntaxKind.FirstAssignment && operator <= ts.SyntaxKind.LastAssignment;
     }
     if (ts.isForOfStatement(parent) || ts.isForInStatement(parent)) return parent.initializer === current;
-    if (ts.isParenthesizedExpression(parent) || ts.isNonNullExpression(parent) || ts.isArrayLiteralExpression(parent) || ts.isSpreadElement(parent)) current = parent;
+    if (isTransparentWrapper(parent) || ts.isArrayLiteralExpression(parent) || ts.isSpreadElement(parent)) current = parent;
     else if ((ts.isPropertyAssignment(parent) && parent.initializer === current) || ts.isSpreadAssignment(parent)) current = parent.parent;
     else return false;
   }
@@ -403,8 +421,10 @@ function touchesModuleExports(node: ts.Identifier): boolean {
   if (isModuleExportsAssignment(assignment as ts.Expression) && (assignment as ts.BinaryExpression).left === access
     && ts.isExpressionStatement(assignment.parent) && ts.isSourceFile(assignment.parent.parent)) return false;
   // `module.exports` 자체를 값으로 쓰면(별칭·인자) 그 뒤의 변경을 따라가지 못한다. 멤버는 읽기만 할 때 괜찮다.
-  const member = access.parent;
-  const readsMember = (ts.isPropertyAccessExpression(member) || ts.isElementAccessExpression(member)) && member.expression === access;
+  let holder: ts.Node = access;
+  while (isTransparentWrapper(holder.parent)) holder = holder.parent;
+  const member = holder.parent;
+  const readsMember = (ts.isPropertyAccessExpression(member) || ts.isElementAccessExpression(member)) && member.expression === holder;
   return !readsMember || !isPlainRead(node);
 }
 

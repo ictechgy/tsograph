@@ -46,6 +46,15 @@
   않고, 펼친 인자(`update(...[opts])`)도 남은 매개변수에 묶는다(예전에는 펼친 인자에서 멈췄다). `if (false) { var s = 'v2'; }`
   뒤의 `'/api/' + s`는 실제 `/api/undefined`인데 `/api/v2`였다. 초기값이 있는 `var`는 선언이 함수 본문·모듈 최상위(또는 읽는
   자리를 품은 블록)에 있고 같은 함수에서 읽기보다 앞일 때만 읽는다. Drizzle 등 ORM 이름에도 같은 규칙을 적용했다.
+- schema(Prisma): `prisma.config.*`의 쓰기 대상을 괄호나 타입 단언으로 감싸면 읽기로 보던 문제를 고쳤다(재검토 3차 H10, 회귀).
+  `module.exports = { schema: 'old.prisma' }; delete (module.exports.schema);`는 실제 로더가 `old.prisma`를 읽지 않는데 그 경로로
+  확정했다. `delete (…)`, `(…)++`, `--(…)`, `(module.exports).schema = …`, `(c.schema as string) = …`, `c!.schema = …`를 모두
+  쓰기로 보고 `unresolved-prisma-config:`로 낸다. 괄호로 감싸 읽기만 하는 자리는 그대로 읽기다.
+- schema(Prisma): 패키지가 패키지 밖 파일에서 다시 내보내는 함수를 그 패키지의 스키마로 확정하던 문제를 고쳤다(재검토 3차 H11,
+  회귀). `tools/list.ts`의 `list(db)`를 `packages/sql/src/list.ts`가 다시 내보내고 pg 패키지가 `@fixture/sql/src/list`로 가져와 제
+  클라이언트를 넘기면 `db.order`는 `orders2`인데 `Order`를 냈다(상대 경로 import는 이미 dynamic이었다). 워크스페이스 패키지 이름의
+  하위 경로를 그 패키지 디렉터리의 소스 파일로 풀어 import 묶음에 잇고, 그래도 풀리지 않는 import로 건너온 패키지는 그 소스와
+  import로 이어진 패키지 밖 파일까지 정하지 않는다.
 - routes(Fastify): 뒤늦은 skip-override 쓰기의 순서를 두 군데에서 잘못 확정하던 문제를 고쳤다(재검토 2차 H4).
   `app.register(routes, { prefix: '/v1' }); fp(routes, { name: (await app.ready(), 'late') })`는 `fp()`가 인자를 다 평가한 뒤에
   쓰므로 실제 경로가 `/v1/x`인데, `await`가 쓰는 식 안에 있어 늦은 쓰기로 보지 않고 `/x`를 냈다. 다른 모듈의 도우미에

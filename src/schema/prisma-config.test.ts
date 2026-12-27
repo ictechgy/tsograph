@@ -126,6 +126,25 @@ test('구조 분해 대입의 대상으로 쓴 설정 속성은 쓰기다', () =
     "module.exports['schema'] = 'live.prisma';",
     "if (process.env.LIVE) module.exports = { schema: 'live.prisma' };",
   ]) assert.deepEqual(readPrismaConfig('prisma.config.cjs', `module.exports = { schema: 'old.prisma' };\n${change}\n`).schema, unresolved, change);
+  // 재검토 3차 H10: 피연산자·대상을 괄호나 타입 단언으로 감싸도 쓰기다(실제 로더는 `old.prisma`를 읽지 않는다).
+  for (const change of [
+    'delete (module.exports.schema);',
+    'delete ((module.exports).schema);',
+    '(module.exports.schema)++;',
+    '--(module.exports.schema);',
+    "(module.exports).schema = 'live.prisma';",
+    "(module.exports.schema) = 'live.prisma';",
+    'delete (exports.schema);',
+    "(exports).schema = 'live.prisma';",
+    "(module).exports.schema = 'live.prisma';",
+  ]) assert.deepEqual(readPrismaConfig('prisma.config.cjs', `module.exports = { schema: 'old.prisma' };\n${change}\n`).schema, unresolved, change);
+  for (const change of ['delete (c.schema);', '(c.schema)++;', "(c).schema = 'live.prisma';", "(c.schema as string) = 'live.prisma';", "c!.schema = 'live.prisma';", 'delete (<any>c).schema;']) {
+    assert.deepEqual(readPrismaConfig('prisma.config.ts', `const c = { schema: 'old.prisma' };\n${change}\nexport default c;\n`).schema, unresolved, change);
+  }
+  // 괄호로 감싸 읽기만 하는 것은 값을 바꾸지 않는다.
+  for (const read of ['console.log((module.exports.schema));', 'console.log((module.exports).schema, typeof (exports.schema));']) {
+    assert.deepEqual(readPrismaConfig('prisma.config.cjs', `module.exports = { schema: 'old.prisma' };\n${read}\n`).schema, { kind: 'literal', value: 'old.prisma' }, read);
+  }
   // export 객체의 멤버를 읽기만 하거나 `module`의 다른 멤버를 읽는 것은 값을 바꾸지 않는다.
   for (const read of ['console.log(module.exports.schema);', 'console.log(module.id, exports.schema);']) {
     assert.deepEqual(readPrismaConfig('prisma.config.cjs', `module.exports = { schema: 'old.prisma' };\n${read}\n`).schema, { kind: 'literal', value: 'old.prisma' }, read);

@@ -12,6 +12,8 @@
  * (`import { PrismaClient } from './packages/sql/generated/client'`).
  */
 
+import { dirname, relative, sep } from 'node:path';
+
 import { isWithinDirectory, type ModuleResolver } from './module-resolver.ts';
 import type { PrismaCatalog } from './prisma-catalog.ts';
 
@@ -64,6 +66,8 @@ interface ComponentEvidence {
   readonly scopes: Set<SchemaScope>;
   /** 어느 범위에도 속하지 않는 파일이 기본 위치 클라이언트를 가져오는지다. */
   unownedAmbient: boolean;
+  /** 묶음 안에 소스 파일(generator output 제외)이 있는 범위다. */
+  readonly sourceOwners: Set<SchemaScope>;
 }
 
 /** 범위를 건너는 import와, import로 이어진 파일 묶음을 모아 파일마다 쓸 스키마를 정한다. */
@@ -108,7 +112,7 @@ export class ScopeIsolation {
   observe(importer: string, specifier: string): void {
     this.components = undefined;
     const from = owningScope(this.scopes, importer);
-    const resolved = this.resolver.resolve(specifier, importer);
+    const resolved = this.resolver.resolve(specifier, importer) ?? this.resolveThroughPackage(importer, specifier);
     const targets = this.targets(importer, specifier, resolved);
     let known = this.fileTargets.get(importer);
     if (known === undefined) this.fileTargets.set(importer, known = new Set());
@@ -116,11 +120,30 @@ export class ScopeIsolation {
       known.add(target);
       if (target === from) continue;
       this.reached.add(target);
-      // 파일로 풀리지 않은 소스 import(`@fixture/sql/src/list`)는 묶음으로 잇지 못하므로 그 범위 전체를 건너온 것으로 본다.
+      // 파일로 풀리지 않은 소스 import(패키지 `exports`로만 풀리는 하위 경로 등)는 묶음으로 잇지 못하므로 그 범위 전체를 건너온 것으로 본다.
       if (source && resolved === undefined) this.opaquelyEntered.add(target);
     }
     if (AMBIENT_CLIENT.test(specifier)) this.ambient.add(importer);
     this.join(importer, resolved ?? importer);
+  }
+
+  /**
+   * 워크스페이스 패키지 이름으로 쓴 지정자(`@fixture/sql/src/list`)를 그 패키지 디렉터리 아래의 소스 파일로 푼다. 설치된
+   * `node_modules` 링크가 없어도 이름과 디렉터리는 안다. 예전에는 이런 import를 묶음으로 잇지 못해, 그 파일이 다시 내보내는
+   * 패키지 밖 파일(`tools/list.ts`)이 가져간 쪽과 이어지지 않았다(재검토 3차 H11).
+   *
+   * @param importer 가져오는 파일 절대 경로
+   * @param specifier import 지정자
+   * @returns 소스 절대 경로, 풀지 못하면 undefined
+   */
+  private resolveThroughPackage(importer: string, specifier: string): string | undefined {
+    for (const pkg of this.packages) {
+      if (specifier !== pkg.name && !specifier.startsWith(`${pkg.name}/`)) continue;
+      const offset = relative(dirname(importer), `${pkg.directory}${specifier.slice(pkg.name.length)}`).split(sep).join('/');
+      const resolved = this.resolver.resolve(offset.startsWith('.') ? offset : `./${offset}`, importer);
+      if (resolved !== undefined) return resolved;
+    }
+    return undefined;
   }
 
   /**
@@ -152,6 +175,9 @@ export class ScopeIsolation {
     const evidence = this.componentsByRoot().get(this.find(path));
     if (evidence === undefined) return owner;
     if (evidence.scopes.size !== 1 || evidence.unownedAmbient) return undefined;
+    // 묶음 안에 "풀지 못한 import로 밖에서 가져간" 범위의 소스가 있으면, 그 소스가 다시 내보내는 이 파일의 함수도 밖에서 불릴 수
+    // 있다(`packages/sql/src/list.ts`가 `tools/list.ts`를 다시 내보낸다). 그 범위에 속하지 않은 파일도 정하지 않는다.
+    if ([...evidence.sourceOwners].some((scope) => this.opaquelyEntered.has(scope))) return undefined;
     const [only] = evidence.scopes;
     return only;
   }
@@ -167,9 +193,10 @@ export class ScopeIsolation {
     for (const path of this.parents.keys()) {
       const root = this.find(path);
       let evidence = components.get(root);
-      if (evidence === undefined) components.set(root, evidence = { scopes: new Set(), unownedAmbient: false });
+      if (evidence === undefined) components.set(root, evidence = { scopes: new Set(), unownedAmbient: false, sourceOwners: new Set() });
       const owner = owningScope(this.scopes, path);
       if (owner !== undefined) evidence.scopes.add(owner);
+      if (owner !== undefined && !owner.outputDirectories.some((directory) => isWithinDirectory(path, directory))) evidence.sourceOwners.add(owner);
       else if (this.ambient.has(path)) evidence.unownedAmbient = true;
       for (const target of this.fileTargets.get(path) ?? []) evidence.scopes.add(target);
     }

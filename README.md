@@ -772,7 +772,9 @@ A non-literal config value (`path.join(...)`, environment variables) is not gues
 that is changed after its declaration (`c.schema = …`, `Object.assign(c, …)`, a destructuring
 assignment such as `({ schema: c.schema } = …)`) or handed to other code. In a CommonJS config any
 use of `module` or `exports` other than the top-level `module.exports = …` and plain member reads
-(`const cfg = module.exports; cfg.schema = …`, `module['exports'].schema = …`) counts as such a change. `require('prisma/config')`
+(`const cfg = module.exports; cfg.schema = …`, `module['exports'].schema = …`) counts as such a change.
+Parentheses and type assertions around the target do not hide a write (`delete (module.exports.schema)`,
+`(c.schema)++`). `require('prisma/config')`
 counts only when the file does not declare its own `require` (a `require` made by `createRequire`
 from `module`/`node:module` is still the loader). A configured path that does not exist:
 `missing-prisma-schemas:`.
@@ -789,8 +791,11 @@ name, or through its generator `output` — and every generator `output` of the 
 string literal. The files connected to the file by imports (in either direction) must also stay
 inside that one package: a client can arrive as the return value of an imported module or as an
 argument from a caller, so `list(db)` in one package that another package imports and calls with its
-own client keeps `db.order` `dynamic` (an import of that package's sources that does not resolve to
-a file counts against every file of the package). A file outside every package uses the schema its
+own client keeps `db.order` `dynamic`. A workspace package name with a subpath
+(`@fixture/sql/src/list`) is followed into that package's directory, so a function the package only
+re-exports from a file outside it (`tools/list.ts`) is connected to the caller too; an import of that
+package's sources that still does not resolve to a file counts against every file of the package and
+every file its sources are connected to. A file outside every package uses the schema its
 import group points at when that is exactly one — `import { PrismaClient } from
 './packages/sql/generated/client'` — unless such a file also imports the default-location client
 (`@prisma/client`), whose schema the specifier does not tell. Otherwise the name alone does not pick

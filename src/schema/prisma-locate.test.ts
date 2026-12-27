@@ -363,6 +363,19 @@ test('다른 패키지가 클라이언트를 넘겨 부르는 함수는 제 패�
     const crossed = { ...packages, 'packages/pg/src/main.ts': `import { PrismaClient } from '../generated/client';\nimport { list } from '${specifier}';\nexport const rows = () => list(new PrismaClient());\n` };
     assert.deepEqual(usageLines(crossed, 'packages/sql/src/list.ts'), ['db.order dyn'], specifier);
   }
+  // 재검토 3차 H11: 함수가 패키지 밖 파일(`tools/list.ts`)에 있고 sql 패키지가 다시 내보내기만 해도 같다. 예전에는 패키지 이름으로
+  // 쓴 하위 경로 import를 묶음으로 잇지 못해 `tools/list.ts`의 `db.order`를 sql 스키마의 `Order`로 확정했다(pg가 넘기면 `orders2`).
+  const outside = "import type { PrismaClient } from '../packages/sql/generated/client';\nexport function list(db: PrismaClient) { return db.order.findMany({ select: { id: true } }); }\n";
+  const reexported = { ...packages, 'tools/list.ts': outside, 'packages/sql/src/list.ts': "export { list } from '../../../tools/list';\n" };
+  for (const specifier of ['../../sql/src/list', '@fixture/sql/src/list', '@fixture/sql/src/list.ts', '@fixture/sql/lib/unbuilt']) {
+    const crossed = { ...reexported, 'packages/pg/src/main.ts': `import { PrismaClient } from '../generated/client';\nimport { list } from '${specifier}';\nexport const rows = () => list(new PrismaClient());\n` };
+    assert.deepEqual(usageLines(crossed, 'tools/list.ts'), ['db.order dyn'], specifier);
+  }
+  // 한 겹 더 다시 내보내도(`index.ts` → `list.ts` → `tools/list.ts`) 이어진다.
+  const chained = { ...reexported, 'packages/sql/src/index.ts': "export * from './list';\n", 'packages/pg/src/main.ts': "import { PrismaClient } from '../generated/client';\nimport { list } from '@fixture/sql/src/index';\nexport const rows = () => list(new PrismaClient());\n" };
+  assert.deepEqual(usageLines(chained, 'tools/list.ts'), ['db.order dyn']);
+  // 건너오는 import가 없으면 패키지 밖 파일도 가져온 생성 클라이언트의 스키마를 쓴다.
+  assert.deepEqual(usageLines({ ...reexported, 'packages/pg/src/main.ts': own }, 'tools/list.ts'), ['Order', 'Order.id']);
   // 묶음 밖의 파일은 그대로 제 패키지의 테이블이고, 건너오는 import가 없으면 list.ts도 그렇다.
   const apart = { ...packages, 'packages/pg/src/main.ts': own, 'packages/sql/src/own.ts': own };
   assert.deepEqual(usageLines(apart, 'packages/sql/src/list.ts'), ['Order', 'Order.id']);

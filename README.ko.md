@@ -601,7 +601,8 @@ package.json이 있는 패키지마다:
 바뀌거나(`c.schema = …`, `Object.assign(c, …)`, `({ schema: c.schema } = …)` 같은 구조 분해 대입) 다른 코드로
 넘어간 설정 객체도 마찬가지다. CommonJS 설정에서는 모듈 최상위의 `module.exports = …`와 멤버를 읽기만 하는 자리가
 아닌 `module`·`exports` 사용(`const cfg = module.exports; cfg.schema = …`, `module['exports'].schema = …`)이 모두 그런
-변경이다. `require('prisma/config')`는 파일이 `require`를 따로 선언하지 않았을 때만
+변경이다. 대상을 괄호나 타입 단언으로 감싸도 쓰기다(`delete (module.exports.schema)`, `(c.schema)++`).
+`require('prisma/config')`는 파일이 `require`를 따로 선언하지 않았을 때만
 인정한다(`module`·`node:module`의 `createRequire`로 만든 `require`는 그대로 로더다).
 설정한 경로가 없으면 `missing-prisma-schemas:`.
 
@@ -614,8 +615,10 @@ package.json이 있는 패키지마다:
 다른 스키마의 generator `output`이 모두 문자열 리터럴일 때만 그렇게 한다. 그 파일과 import로 이어진 파일 묶음
 (가져오는 쪽·가져온 쪽 모두)도 그 패키지 하나 안에 있어야 한다: 클라이언트는 가져온 모듈이 돌려주는 값으로도,
 부르는 쪽이 넘기는 인자로도 건너오므로, 다른 패키지가 가져다 제 클라이언트로 부르는 `list(db)`의 `db.order`는
-`dynamic`으로 남는다(그 패키지의 소스를 가져오지만 파일로 풀리지 않는 import는 그 패키지의 모든 파일에 그렇게
-센다). 어느 패키지에도 속하지 않는 파일은 그 묶음이 가리키는 범위가 하나일 때 그 스키마를 쓴다
+`dynamic`으로 남는다. 워크스페이스 패키지 이름에 하위 경로를 붙인 import(`@fixture/sql/src/list`)는 그 패키지
+디렉터리 안의 파일로 풀어 따라가므로, 그 패키지가 패키지 밖 파일(`tools/list.ts`)에서 다시 내보내기만 하는 함수도
+부르는 쪽과 이어진다. 그래도 파일로 풀리지 않는 그 패키지 소스 import는 그 패키지의 모든 파일과, 그 소스와 import로
+이어진 모든 파일에 그렇게 센다. 어느 패키지에도 속하지 않는 파일은 그 묶음이 가리키는 범위가 하나일 때 그 스키마를 쓴다
 (`import { PrismaClient } from './packages/sql/generated/client'`). 단 그런 파일이 지정자만으로는 스키마를 알 수
 없는 기본 위치 클라이언트(`@prisma/client`)도 가져오면 정하지 않는다. 아니면 이름만으로 스키마를 고르지 않고
 `dynamic`으로 둔다. `mongodb` 패키지 안의 사용은 사실로 내지 않는다.
