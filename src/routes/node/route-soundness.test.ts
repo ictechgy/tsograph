@@ -770,3 +770,41 @@ test('조건 없이 실행되는 블록의 var 초기값은 그대로 읽고, �
     { methods: ['GET'], templates: ['/break', '/cond', '/dead', '/early', '/loop', '/switch', '/try'] },
   ]);
 });
+
+test('구조 분해 원소의 기본값도 라우터 후보이고, 컨테이너에 담았다 꺼낸 별칭은 원본의 변경을 본다', async () => {
+  // PR #64 재검토 4차 H3: `let { r = a } = { r: false ? b : undefined }; if (false) r = b; r.get('/ping', h)`는 실제 `/a/ping`인데
+  // 기본값을 후보에 넣지 않아 범위가 `/b/ping`뿐이었다.
+  const routers = ['const h = (req, res) => res.end();', 'const a = express.Router();', 'const b = express.Router();', "app.use('/a', a);", "app.use('/b', b);"];
+  for (const lines of [
+    ["let { r = a } = { r: false ? b : undefined }; if (false) r = b; r.get('/ping', h);"],
+    ["const { r = a } = { r: false ? b : undefined }; r.get('/ping', h);"],
+    ["const box = { r: process.env.X ? b : undefined }; const { r: s = a } = box; s.get('/ping', h);"],
+  ]) {
+    const document = await scanNodeProject(expressApp([...routers, ...lines]));
+    assert.deepEqual(factLines(document), [], lines.join(' '));
+    assert.deepEqual(limitationsWith(document, 'route-coverage: ').map((entry) => [entry.text.includes('run only under a condition'), entry.scope]), [[true, { methods: ['GET'], templates: ['/a/ping', '/b/ping'] }]], lines.join(' '));
+  }
+  // 속성이 아예 없으면 기본값이 값이고, 속성이 조건 없이 라우터면 기본값은 쓰이지 않는다(과잉 보수 방지).
+  const absent = await scanNodeProject(expressApp([...routers, "const { r = a } = {}; r.get('/ping', h);", "const { s = a } = { s: b }; s.get('/pong', h);"]));
+  assert.deepEqual(factLines(absent).map((line) => line.split(' ').slice(0, 3).join(' ')), ['GET root /a/ping', 'GET root /b/pong']);
+  assert.deepEqual(limitationsWith(absent, 'route-coverage: '), []);
+
+  // 원본을 객체·배열에 담았다가 꺼낸 별칭은 원본과 같은 객체다: 원본 이름으로 바꾼 속성을 별칭으로 읽어도 초기값의 함수가 아니다.
+  // 예전에는 `alias.h`를 초기값의 통과 미들웨어로 보고 실제 종료 처리기의 경로를 한계 없이 뺐다.
+  const handlers = await scanNodeProject(expressApp([
+    'const first = (q, s, next) => next();',
+    'const box = { h: first }; const holder = { box }; const alias = holder.box; box.h = (q, s) => s.end();',
+    "app.use('/held', alias.h);",
+    'const item = { h: first }; const list = [item]; const picked = list[0]; item.h = (q, s) => s.end();',
+    "app.use('/listed', picked.h);",
+    'const leaf = { h: first }; const mid = { leaf }; const top = { mid }; const deep = top.mid.leaf; leaf.h = (q, s) => s.end();',
+    "app.use('/deep', deep.h);",
+    'const named = { h: first }; const wrap = { inner: named }; const { inner } = wrap; named.h = (q, s) => s.end();',
+    "app.use('/named', inner.h);",
+    // 바뀌지 않는 원본은 컨테이너를 거쳐도 그대로 읽는다.
+    'const kept = { h: (q, s) => s.end() }; const keeper = { kept }; const same = keeper.kept;',
+    "app.use('/kept', same.h);",
+  ]));
+  assert.deepEqual(factLines(handlers).map((line) => line.split(' ').slice(0, 3).join(' ')), ['ANY root /kept', 'ANY root /kept/{**}']);
+  assert.deepEqual(limitationsWith(handlers, 'route-coverage: 4 registration(s) of a value passed to use() that tsograph could not resolve').map((entry) => entry.scope), [{ templatePrefixes: ['/deep', '/held', '/listed', '/named'] }]);
+});

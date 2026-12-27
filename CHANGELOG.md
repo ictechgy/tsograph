@@ -59,6 +59,12 @@
   `@fixture/sql/list`의 `list(db)`에 제 클라이언트를 넘기면 `db.order`는 `orders2`인데 `Order`를 냈다. `package.json`에 `exports`가
   있으면 그 표를 먼저 읽는다: 문자열 대상과, `types`를 뺀 조건이 모두 같은 파일을 가리키는 조건 객체만 풀고, 없는 키·`*` 패턴·
   조건마다 다른 대상은 풀지 않아 그 import로 건너온 패키지를 정하지 않는다. `exports`가 없는 패키지만 디렉터리의 파일로 푼다.
+- routes(Express 등): 구조 분해 원소의 기본값을 라우터 후보에서 빼고, 객체·배열에 담았다가 꺼낸 별칭이 원본의 변경을 보지
+  못하던 문제를 고쳤다(재검토 4차 H3). `let { r = a } = { r: false ? b : undefined }; if (false) r = b; r.get('/ping', h)`는 실제
+  `/a/ping`인데 범위가 `/b/ping`뿐이었다. 속성이 없으면 기본값이 값이고, 속성의 값이 조건 없이 라우터가 아니면 기본값과 함께
+  조건부 후보다. `const holder = { box }; const alias = holder.box; box.h = nextFn;` 뒤의 `app.use('/held', alias.h)`는 통과
+  미들웨어인데 초기값의 종료 처리기로 보아 그 아래 경로가 한계 없이 빠졌다. 쓰기 색인은 원본이 바뀌면 그것을 담은 컨테이너의
+  안쪽이 바뀐 것으로 보고, 깊게 바뀐 원본의 일부·복사본을 가리키는 이름도 바뀔 수 있다고 본다.
 - routes: 한계마다의 스코프는 상한 안인데 문서 전체로는 isthmus 상한을 넘어 문서째 거부되던 문제를 고쳤다(재검토 3차 H12).
   서로 다른 패키지의 미들웨어 6개를 리터럴 경로 1,667개에 붙이면(`app.use(['/p0', …, '/p1666'], m0, …, m5)`) 스코프 경로 원소가
   10,002개가 되어 isthmus가 `Too many scoped channels or path templates.`로 끝났다. 이제 문서 전체에서 스코프 항목 1,000개와 경로

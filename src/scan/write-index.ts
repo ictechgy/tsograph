@@ -885,7 +885,7 @@ class WriteCollector {
 
   /**
    * 원본 → 그 원본을 가리키는 별칭 목록을 만든다. 같은 객체를 가리키는 이름들은 한 동치류라서, 원본으로 쓴 변형은 별칭으로
-   * 읽을 때도 보여야 한다.
+   * 읽을 때도 보여야 한다. 원본을 담은 컨테이너(`const holder = { box }`)와 얕은 복사본도 원본의 변형을 안쪽에서 본다.
    *
    * @returns 원본 키 → (별칭 키, 관계) 목록
    */
@@ -893,7 +893,6 @@ class WriteCollector {
     const holders = new Map<ts.Node, AliasSource[]>();
     for (const [alias, sources] of this.aliases) {
       for (const source of sources) {
-        if (source.kind !== 'same' && source.kind !== 'part') continue;
         const known = holders.get(source.key);
         if (known === undefined) holders.set(source.key, [{ key: alias, kind: source.kind }]);
         else known.push({ key: alias, kind: source.kind });
@@ -905,7 +904,9 @@ class WriteCollector {
   /**
    * 원본의 변형 상태를 그 원본을 가리키는 별칭 하나에 반영한다. 같은 객체를 가리키는 별칭은 원본과 상태가 같고, 원본의 일부를
    * 가리키는 별칭(`const inner = box.inner`)은 원본 안쪽이 바뀌면 어느 속성이든 바뀔 수 있다. 예전에는 별칭 → 원본으로만 옮겨
-   * `const alias = box; box.h = next;` 뒤의 `alias.h`를 초기값으로 읽었다(재검토 3차 H3).
+   * `const alias = box; box.h = next;` 뒤의 `alias.h`를 초기값으로 읽었다(재검토 3차 H3). 원본을 담은 컨테이너는 원본이 조금이라도
+   * 바뀌면 안쪽이 바뀐 것이고, 얕은 복사본은 원본 안쪽이 바뀔 때 그렇다. 예전에는 컨테이너 쪽으로 옮기지 않아
+   * `const holder = { box }; const alias = holder.box; box.h = next;` 뒤의 `alias.h`를 초기값으로 읽었다(재검토 4차 H3).
    *
    * @param source 원본의 변형 상태
    * @param holder 별칭과 관계
@@ -921,10 +922,14 @@ class WriteCollector {
         else for (const name of source.names) target.names?.add(name);
         target.deep ||= source.deep;
       }
-    } else if (source.deep) {
-      const target = this.mutation(holder.key);
-      target.names = null;
-      target.deep = true;
+    } else if (holder.kind === 'part') {
+      if (source.deep) {
+        const target = this.mutation(holder.key);
+        target.names = null;
+        target.deep = true;
+      }
+    } else if (source.deep || (holder.kind === 'inside' && (source.names === null || source.names.size > 0))) {
+      this.mutation(holder.key).deep = true;
     }
     const after = this.mutations.get(holder.key);
     return (after === undefined ? '' : `${after.names === null ? '*' : after.names.size}:${after.deep}`) !== snapshot;

@@ -541,6 +541,10 @@ class RouterInterpreter implements InterpreterContext {
    * 변수 선언의 객체 구조 분해 원소(`const { r } = box`)가 가리키는 대상이다. 원본 객체의 그 속성을 읽는 것과 같다. 속성이
    * 바뀔 수 있으면 조회가 "정하지 못함"을 알려 그 위의 등록이 범위 없는 한계가 된다.
    *
+   * 원소에 기본값이 있으면(`{ r = a }`) 속성이 없을 때는 기본값이 값이고, 속성이 있어도 그 값이 `undefined`일 수 있으므로 속성의
+   * 값과 기본값이 모두 **조건부** 후보다. 예전에는 기본값을 보지 않아 `let { r = a } = { r: false ? b : undefined }`의 실제 라우터
+   * `a`가 후보에서 빠졌다(재검토 4차 H3).
+   *
    * @param element 구조 분해 원소
    * @param frame 프레임
    * @returns 대상 목록
@@ -554,7 +558,12 @@ class RouterInterpreter implements InterpreterContext {
     const evaluation = frameForDeclaration(this, declaration, frame);
     if (evaluation === undefined) return [];
     const lookup = lookupProperty(this, declaration.initializer, key.text, evaluation);
-    return lookup.kind === 'found' ? this.resolveTargets(lookup.expression, lookup.frame) : [];
+    const fallback = element.initializer === undefined ? [] : this.resolveTargets(element.initializer, evaluation);
+    if (lookup.kind === 'absent') return fallback;
+    const found = lookup.kind === 'found' ? this.resolveTargets(lookup.expression, lookup.frame) : [];
+    // 속성의 값이 조건 없이 라우터면 `undefined`가 아니므로 기본값은 쓰이지 않는다.
+    if (fallback.length === 0 || (found.length > 0 && found.every((target) => target.conditional !== true))) return found;
+    return conditionalTargets([...new Set([...found, ...fallback])]);
   }
 
   /**
