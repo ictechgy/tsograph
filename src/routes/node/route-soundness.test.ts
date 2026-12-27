@@ -585,3 +585,25 @@ test('바뀔 수 있는 속성에서 옮겨 담은 라우터·핸들러는 아�
   assert.deepEqual(factLines(handlers).map((line) => line.split(' ').slice(0, 3).join(' ')), ['ANY root /kept', 'ANY root /kept/{**}']);
   assert.deepEqual(limitationsWith(handlers, 'route-coverage: 2 registration(s) of a value passed to use() that tsograph could not resolve').map((entry) => entry.scope), [{ templatePrefixes: ['/copied', '/held'] }]);
 });
+
+test('스코프의 경로 원소 합이 문서 상한을 넘으면 넘기는 스코프만 문서 전체 한계로 두어 isthmus가 문서를 받게 한다', async () => {
+  // 재검토 3차 H12: 패키지 미들웨어 6개 × 리터럴 경로 1,667개 = 10,002개는 isthmus의 문서당 상한(10,000)을 넘어 문서째 거부됐다.
+  const paths = Array.from({ length: 1667 }, (_, index) => `'/p${index}'`).join(', ');
+  const app = (count: number): Record<string, string> => {
+    const names = Array.from({ length: count }, (_, index) => `m${index}`);
+    return {
+      'package.json': packageJson({ express: '5.2.1', ...Object.fromEntries(names.map((name) => [`pkg-${name}`, '1.0.0'])) }),
+      'server.js': ["const express = require('express');", ...names.map((name) => `const ${name} = require('pkg-${name}');`), 'const app = express();', `app.use([${paths}], ${names.join(', ')});`, 'app.listen(3000);'].join('\n'),
+    };
+  };
+  const size = (document: NodeDocumentView): number => (document.limitationScopes ?? []).reduce((sum, scope) => sum + ((scope['templatePrefixes'] as string[] | undefined)?.length ?? 0), 0);
+  const six = await scanNodeProject(app(6));
+  const provided = limitationsWith(six, 'framework-provided-routes: 1667 registration(s) of middleware from pkg-m');
+  assert.equal(provided.length, 6);
+  assert.equal(provided.filter((entry) => entry.scope !== undefined).length, 5);
+  assert.equal(size(six), 5 * 1667);
+  // 상한 안이면 모두 좁힌다.
+  const five = await scanNodeProject(app(5));
+  assert.equal(limitationsWith(five, 'framework-provided-routes: 1667 registration(s) of middleware from pkg-m').filter((entry) => entry.scope !== undefined).length, 5);
+  assert.equal(size(five), 5 * 1667);
+});

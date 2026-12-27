@@ -536,7 +536,9 @@ reporting a false error. Limitations carry counts and project-relative names onl
 **Limitation scopes.** A limitation without a scope applies to every call in the document.
 When tsograph can prove an upper bound for what a framework-provided route can serve, it adds
 a `limitationScopes` entry (isthmus "http limitation scopes") so that only calls inside it
-become `-unverified`:
+become `-unverified`. A document carries at most 1,000 scope entries and 10,000 scoped path elements
+(`templates` + `templatePrefixes` + `templateSuffixes`, the limits isthmus accepts); a scope that would
+exceed either is left out and its limitation applies to the whole document:
 
 | Limitation | Scope | Condition |
 |---|---|---|

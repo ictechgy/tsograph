@@ -407,7 +407,9 @@ Next.js route 파일은 TypeScript 파서로 읽기만 하고, Node 백엔드는
 
 **limitation 스코프.** 스코프 없는 한계는 문서의 모든 호출에 적용된다. framework 제공 경로가 받을 수 있는
 요청의 상한을 증명할 수 있으면 `limitationScopes` 항목(isthmus "http limitation 스코프")을 더해, 그 안의
-호출만 `-unverified`가 되게 한다.
+호출만 `-unverified`가 되게 한다. 문서 하나는 스코프 항목 1,000개와 스코프 경로 원소(`templates` +
+`templatePrefixes` + `templateSuffixes`) 10,000개까지만 싣는다(isthmus가 받는 상한). 넘기게 되는 스코프는 빼고 그 한계는
+문서 전체에 적용한다.
 
 | 한계 | 스코프 | 조건 |
 |---|---|---|

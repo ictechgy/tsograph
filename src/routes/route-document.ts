@@ -367,11 +367,40 @@ function assembleLimitations(unsorted: readonly LimitationEntry[]): Pick<RouteDe
   // 스코프의 `limitationIndex`가 다른 문장을 가리키고, 원래 문장은 스코프 없는 전역 한계가 된다.
   const selection = gitignoreSelectionLimitation();
   const entries = mergeLimitationEntries(selection === undefined ? unsorted : [...unsorted, { text: selection }]).sort((left, right) => compareStrings(left.text, right.text));
-  const limitationScopes = entries.flatMap((entry, limitationIndex) => scopeOf(entry, limitationIndex));
+  const limitationScopes = capLimitationScopes(entries.flatMap((entry, limitationIndex) => scopeOf(entry, limitationIndex)));
   return {
     limitations: entries.map((entry) => entry.text),
     ...(limitationScopes.length === 0 ? {} : { limitationScopes }),
   };
+}
+
+/** 문서 하나가 실을 수 있는 스코프 항목 수다(isthmus `MAX_LIMITATION_SCOPES`와 같다). */
+export const MAX_LIMITATION_SCOPES = 1_000;
+
+/** 문서 하나의 스코프가 실을 수 있는 경로 원소(`templates`·`templatePrefixes`·`templateSuffixes`) 수의 합이다(isthmus `MAX_SCOPED_CHANNELS`와 같다). */
+export const MAX_TOTAL_SCOPED_ITEMS = 10_000;
+
+/**
+ * 문서 전체의 스코프를 isthmus가 받는 상한 안으로 줄인다. 항목을 더하면 스코프 수가 {@link MAX_LIMITATION_SCOPES}를 넘거나 경로
+ * 원소의 누적 합이 {@link MAX_TOTAL_SCOPED_ITEMS}를 넘으면 그 스코프를 통째로 뺀다 — 문장은 `limitations`에 그대로 남아 문서
+ * 전체 한계가 된다(거짓 error가 생기지 않는 쪽). 일부 원소만 남기면 남은 범위 밖의 경로가 한계에서 빠져 거짓 error가 난다.
+ *
+ * 상한은 항목마다가 아니라 문서 전체에 걸린다. 예전에는 항목 하나의 크기만 보아, 미들웨어 6개를 리터럴 경로 1,667개에 건
+ * 문서가 6 × 1,667 = 10,002개를 싣고 isthmus에서 통째로 거부됐다(재검토 3차 H12).
+ *
+ * @param scopes `limitationIndex` 순서의 스코프
+ * @returns 상한 안에 드는 스코프(순서 유지)
+ */
+export function capLimitationScopes(scopes: readonly HttpLimitationScope[]): HttpLimitationScope[] {
+  const kept: HttpLimitationScope[] = [];
+  let items = 0;
+  for (const scope of scopes) {
+    const size = (scope.templates?.length ?? 0) + (scope.templatePrefixes?.length ?? 0) + (scope.templateSuffixes?.length ?? 0);
+    if (kept.length >= MAX_LIMITATION_SCOPES || items + size > MAX_TOTAL_SCOPED_ITEMS) continue;
+    kept.push(scope);
+    items += size;
+  }
+  return kept;
 }
 
 /**
