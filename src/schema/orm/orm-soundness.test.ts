@@ -664,6 +664,13 @@ test('선택적 사슬을 거친 값의 대체값과 nullish일 수 있는 열 �
   assert.deepEqual(table(['declare const flag: boolean;', "export const t = pgTable('t', { live: text(flag ? 'old' : undefined), kept: text() });"]), ['t', 't.kept']);
   // nullish가 확실한 인자는 키가 열 이름이고, 문자열 인자는 그 문자열이다.
   assert.deepEqual(table(["export const t = pgTable('t', { id: text(undefined), other: text(void 0), named: text('col') });"]), ['t', 't.id', 't.other', 't.col']);
+  // 재검토 6차 H8: `undefined`는 지역 변수로 가릴 수 있다(실제 Drizzle 0.44.0의 열은 `id`). 예전에는 이름만 보고 값 없음으로
+  // 읽어 키 `logical`을 열 이름으로 확정했다. 가려진 파일에서는 보통 변수처럼 따라간다.
+  assert.deepEqual(table(["function make() { const undefined = 'id'; return pgTable('t', { logical: text(undefined) }); }", 'export const t = make();']), ['t', 't.id']);
+  assert.deepEqual(table(["function make(undefined: string) { return pgTable('t', { logical: text(undefined), kept: text() }); }", "export const t = make('id');"]), ['t', 't.kept']);
+  assert.deepEqual(table(["function make() { const undefined = 'old'; return pgTable(undefined ?? 'live', { id: text() }); }", 'export const t = make();']), ['old', 'old.id']);
+  // 속성 이름으로만 쓴 `undefined`는 값을 가리지 않는다.
+  assert.deepEqual(table(["const bag = { undefined: 'x' };", "export const t = pgTable('t', { id: text(undefined), tag: text(bag.undefined) });"]), ['t', 't.id', 't.x']);
   // TypeORM·Sequelize의 이름 인자도 같은 값 읽기를 쓴다: nullish 갈래가 있는 이름은 확정하지 않는다.
   const entity = extractProject({ 'src/a.ts': [typeormImport, 'declare const flag: boolean;', "@Entity(flag ? 'old' : undefined) export class Row { @PrimaryColumn() id!: number; }", ''].join('\n') });
   assert.ok(usrLines(entity).every((line) => !line.includes(' old')), usrLines(entity).join());

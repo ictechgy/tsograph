@@ -1562,12 +1562,58 @@ function isFallbackOperator(kind: ts.SyntaxKind): boolean {
 /**
  * 식이 null·undefined 리터럴(`null`, `undefined`, `void 0`)인지 본다. 괄호·타입 단언 같은 껍질은 벗기고 본다.
  *
+ * `undefined`는 예약어가 아니라 전역 이름이라 지역 변수로 가릴 수 있다: `const undefined = 'id'; text(undefined)`의 인자는
+ * 문자열 `'id'`다. 예전에는 이름만 보고 값 없음으로 읽어 실제 열 `id`를 객체 키로 확정했다(재검토 6차 H8). 같은 파일이 그 이름을
+ * 선언하면({@link declaresUndefined}) 리터럴로 보지 않고 보통 변수처럼 따라간다.
+ *
  * @param expression 식
  * @returns null·undefined면 true
  */
 export function isNullish(expression: ts.Expression): boolean {
   const node = skipExpressionWrappers(expression);
-  return node.kind === ts.SyntaxKind.NullKeyword || (ts.isIdentifier(node) && node.text === 'undefined') || ts.isVoidExpression(node);
+  if (node.kind === ts.SyntaxKind.NullKeyword || ts.isVoidExpression(node)) return true;
+  return ts.isIdentifier(node) && node.text === 'undefined' && !declaresUndefined(node.getSourceFile());
+}
+
+/** 소스 파일 → `undefined`라는 이름을 선언하는지 기억이다. */
+const undefinedShadows = new WeakMap<ts.SourceFile, boolean>();
+
+/**
+ * 파일이 `undefined`라는 이름의 값을 선언하는지 본다(변수·매개변수·구조 분해 원소·함수·클래스·import). 스코프를 따지지 않고
+ * 파일 어디든 선언이 있으면 그렇다고 답한다: 가려지지 않은 자리의 `undefined`까지 변수로 읽혀도 "값을 모름"이 늘 뿐이다.
+ * 속성 이름(`{ undefined: 1 }`, `x.undefined`)은 값을 가리지 않는다.
+ *
+ * @param sourceFile 소스 파일
+ * @returns 선언하면 true
+ */
+function declaresUndefined(sourceFile: ts.SourceFile): boolean {
+  const known = undefinedShadows.get(sourceFile);
+  if (known !== undefined) return known;
+  let found = false;
+  const visit = (node: ts.Node): void => {
+    if (found) return;
+    if (ts.isIdentifier(node) && node.text === 'undefined' && bindsValueName(node)) found = true;
+    else ts.forEachChild(node, visit);
+  };
+  visit(sourceFile);
+  undefinedShadows.set(sourceFile, found);
+  return found;
+}
+
+/**
+ * 식별자가 값 이름을 새로 묶는 선언의 이름 자리인지 본다.
+ *
+ * @param node 식별자
+ * @returns 선언의 이름이면 true
+ */
+function bindsValueName(node: ts.Identifier): boolean {
+  const parent = node.parent;
+  if (ts.isVariableDeclaration(parent) || ts.isParameter(parent) || ts.isBindingElement(parent) || ts.isFunctionDeclaration(parent)
+    || ts.isFunctionExpression(parent) || ts.isClassDeclaration(parent) || ts.isClassExpression(parent) || ts.isEnumDeclaration(parent)
+    || ts.isModuleDeclaration(parent) || ts.isImportEqualsDeclaration(parent) || ts.isNamespaceImport(parent) || ts.isImportSpecifier(parent)) {
+    return parent.name === node;
+  }
+  return ts.isImportClause(parent) && parent.name === node;
 }
 
 /**
