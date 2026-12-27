@@ -78,7 +78,10 @@ counts as a change to that client. A constant key is read from its initializer e
 widens its type (`const key: string = 'defaults'; axios[key]`), and a key whose value is unknown
 (`axios[key]`, but not a direct call such as `axios[method]('/x')`) may be `defaults` as well. A key whose initializer cannot
 be read is judged by its type (`const key: 'defaults' = JSON.parse(…)`), and a receiver widened to a string index type
-(`const bag: Record<string, any> = axios; bag[key]`) may hand out `defaults` under any such key. A `method` given to `axios.create()` is an instance default too, so
+(`const bag: Record<string, any> = axios; bag[key]`) may hand out `defaults` under any such key (a dictionary of
+primitives such as `Record<string, string>` cannot, so a lookup in one does not count). An annotation or assertion written over an
+`any` value is not checked by the compiler, so `const key: 'get' = JSON.parse(…)` is an unknown key, while
+`declare const key: 'get'` and a typed initializer are trusted. A `method` given to `axios.create()` is an instance default too, so
 `api.defaults.method = 'post'` makes `api('/users')` `methodDynamic` as well. `axios(arg)`/`axios.request(arg)` whose argument is not proven to be a
 string URL may carry a config object, so its method is `methodDynamic`; an options object with
 `__proto__: value` may inherit `method`, so it is unknown too. A function declaration that is
@@ -784,7 +787,9 @@ assignment such as `({ schema: c.schema } = …)`) or handed to other code. In a
 use of `module` or `exports` other than the top-level `module.exports = …` and plain member reads
 (`const cfg = module.exports; cfg.schema = …`, `module['exports'].schema = …`) counts as such a change.
 Parentheses and type assertions around the target do not hide a write (`delete (module.exports.schema)`,
-`(c.schema)++`). Handing an object-valued member to other code or keeping it in an alias counts too
+`(c.schema)++`). A method called on the config object (`module.exports.configure()`) may change any field, and a
+method, accessor or function member of the config literal that writes through `this` (`configure() { this.schema = …;
+this.typedSql.path = …; }`) counts as a change to those fields wherever it is called from. Handing an object-valued member to other code or keeping it in an alias counts too
 (`Object.assign((module.exports).typedSql, { path: 'live' })`, `const t = config.typedSql; t.path = 'live'`):
 only members holding a primitive such as a string, and positions that merely test the value
 (`if (config.typedSql)`), are plain reads. Changes are counted per top-level field: writing to or aliasing
@@ -826,7 +831,12 @@ every file its sources are connected to. A file outside every package uses the s
 import group points at when that is exactly one — `import { PrismaClient } from
 './packages/sql/generated/client'` — unless such a file also imports the default-location client
 (`@prisma/client`), whose schema the specifier does not tell. Otherwise the name alone does not pick
-a schema and the use stays `dynamic`. A `mongodb` package's own uses are not emitted.
+a schema and the use stays `dynamic`. A `mongodb` package's own uses are not emitted. When another package's
+schema could not be read, that package's uses are still emitted as `dynamic` (with its `unresolved-prisma-config:` or
+`missing-prisma-schemas:` line) even if every schema that was read is `mongodb`. A relative import or `require` that ends in
+`.js`, `.cjs` or `.mjs` is connected to the file as written and, when both exist, to the TypeScript source of the same
+name as well (`require('./bridge.js')` with `bridge.js` and `bridge.ts` side by side): which of the two runs depends on
+how the project is run.
 
 ### Prisma naming rules
 

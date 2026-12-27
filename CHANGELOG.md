@@ -10,6 +10,7 @@
 세 번째 재검토(Astra R3, 2026-12-27, `b259c95` 기준)의 항목은 "재검토 3차 H1"처럼 적었다.
 네 번째 재검토(Astra R4, 2026-12-27, `a523be5` 기준)의 항목은 "재검토 4차 H1"처럼 적었다.
 다섯 번째 재검토(Astra R5, 2026-12-27, `d341ada` 기준)의 항목은 "재검토 5차 H1"처럼 적었다.
+여섯 번째 재검토(Astra R6, 2026-12-27, `2347b1d` 기준)의 항목은 "재검토 6차 H1"처럼 적었다.
 
 ### Security
 
@@ -32,6 +33,67 @@
 
 ### Fixed
 
+- routes(Express): `for await` 반복문과 `await using` 선언을 중단 지점으로 세지 않던 문제를 고쳤다(재검토 6차 H1).
+  `res.status(404).sendFile(path); for await (const _ of [done]) {} res.status(200);`은 실제 404인데 뒤의 쓰기를 같은 틱의 쓰기로
+  읽어 200 라우트로 확정했다. `for await`는 돌 때마다, 그리고 끝날 때도 다음 값을 기다리므로 `await`와 같게 본다: 나중에 보내는
+  호출 뒤에 그런 반복문을 지나 쓴 상태는 `route-coverage:`다.
+- routes(Node 공통)·schema(ORM): 초기값·대입보다 먼저 불릴 수 있는 함수의 읽기를 뒤의 값으로 확정하던 두 경로를 고쳤다(재검토 6차
+  H2·H6). (가) 내보낸 함수·클래스는 다른 모듈이 부른다: `import './setup.js'; var part; export function mount(a) { a.get('/api/' +
+  part, h); } part = 'old';`에서 `setup.js`가 이 모듈을 되불러 `mount()`를 부르면 `part`는 아직 `undefined`인데 `/api/old`를 냈다.
+  이제 파일이 그 대입보다 먼저 불러오는 모듈(정적 import는 자리와 상관없이, `require()`·`import()`는 앞에 있는 것)이 import를
+  따라 그 파일로 되돌아오면(풀지 못한 상대 경로 포함) 내보낸 이름으로 닿는 함수의 읽기와 다른 파일에서의 읽기를 모르는 값으로
+  둔다. Nest의 `static register()`가 읽는 모듈 수준 값도 같은 규칙이다. (나) 클래스의 `static {}` 블록과 정적 필드 초기값은 클래스를
+  정의하는 자리에서 실행된다: `class C { static { this.mount(); } static mount() { … part … } } part = 'old';`와 `static { this.mount(); }
+  static part = 'old';`의 읽기를 확정하지 않는다. 바뀌는 동작: 순환 import가 있는 모듈의 내보낸 함수가 읽는 `var`·한 번 대입한
+  `let`은 dynamic이 될 수 있다(`let`·`const` 초기값은 그대로다).
+- routes(Express 계열): 라우터 후보 가운데 일부만 풀었을 때 푼 후보의 경로만으로 한계 범위를 좁히던 문제를 고쳤다(재검토 6차 H3).
+  `const routers = [b]; let { r } = false ? { r: a } : { r: routers[0] }; r.get('/ping', h);`는 실제 `/b/ping`인데 범위가 `/a/ping`
+  뿐이었다. 속성을 찾고도 값을 라우터로 풀지 못한 갈래, 조건식·`||`·`??`의 풀지 못한 한쪽(`flag ? a : routers[0]`), 풀지 못한
+  초기값·대입값(`let r = a; if (flag) r = routers[0]`)이 있으면 범위 없는 `route-coverage:`를 함께 낸다. `null`·`undefined`(전역
+  값일 때만)·리터럴처럼 라우터가 아님이 보이는 값은 세지 않는다.
+- routes(Fastify): 순환 import가 아니면 다른 파일의 `fp(routes)`를 언제나 등록보다 앞선 쓰기로 보던 문제를 고쳤다(재검토 6차 H4).
+  `entry.js`가 `import './mount.js'; import { routes } from './routes.js'; fp(routes);`이고 `mount.js`가 `routes.js`에서 바로 가져와
+  `app.register(routes, { prefix: '/v1' }); await app.ready();`를 하면 실제 `/v1/x`인데 `/x`를 냈다. 쓰는 파일이 플러그인을 선언한
+  파일이 아니면 등록하는 파일이 그 파일을 불러올 때만(`export default fp(routes)`를 가져와 등록) 쓰기가 앞이라고 보고, 아니면
+  접두사를 모르는 값으로 둔다.
+- routes(Nest): 구조 분해 **대입**의 기본값을 늘 실행되는 자리로 보던 문제를 고쳤다(재검토 6차 H5). `({ x = apply(app) } = { x: true })`·
+  `[x = apply(app)] = [true]`·`({ k: x = cfg() } = opts)`의 기본값은 값이 없을 때만 평가하므로 그 안의 `setGlobalPrefix()`는 조건
+  아래 호출이다(`unresolved-route-prefix:`). 예전에는 선언 패턴의 기본값만 조건으로 보았다.
+- client-facts(axios): 검사되지 않은 값 위의 리터럴 타입 표기를 믿던 문제와 원시값 사전 조회를 변경으로 세던 문제를 고쳤다(재검토
+  6차 H7). `const key: 'get' = JSON.parse('"defaults"'); axios[key].baseURL = …`의 키는 실제 `defaults`인데 표기 `'get'`만 보고
+  변경 가능성을 지웠다. `any` 값을 초기값·단언 대상으로 가진 키는 모르는 키로 본다(`declare const key: 'get'`과 타입이 정해진
+  초기값은 그대로 믿는다). 반대로 `Record<string, string>`처럼 원시값만 담는 사전의 `bag[key]`는 `defaults`를 내줄 수 없으므로
+  세지 않는다 — 예전에는 axios와 무관한 사전 조회 하나가 그 파일의 호출을 미확정으로 만들었다.
+- schema(ORM): 지역 변수로 가린 `undefined`를 값 없음으로 읽던 문제를 고쳤다(재검토 6차 H8). `const undefined = 'id';
+  text(undefined)`의 인자는 문자열 `'id'`인데 이름만 보고 인자가 없는 것으로 읽어 객체 키를 컬럼 이름으로 확정했다. 같은 파일이
+  `undefined`라는 이름을 선언하면(변수·매개변수·구조 분해 원소·함수·클래스·import) 그 이름을 보통 변수처럼 따라간다.
+- schema(Drizzle): 갈래로 고른 옵션에서 꺼낸 `schema`와 객체 하나로 준 갈래 인자를 "스키마 없음"으로 읽던 문제를 고쳤다(재검토 6차
+  H9). `const opts = flag ? { schema: { row: actual } } : {}; drizzle(client, { schema: opts.schema })`와 `drizzle(opts!)`는 한
+  갈래가 스키마를 주는데 export 이름을 키로 삼아 `db.query.decoy`를 `decoy` 테이블로 확정했다. 스키마·옵션 값의 후보(조건식·
+  `??`·`||`·`&&`의 갈래, 변수의 초기값과 모든 대입값, 그런 객체에서 꺼낸 속성)를 모아, 후보가 둘 이상이거나 객체 리터럴이 있으면
+  읽지 못한 스키마로 본다(dynamic 사실과 `orm-naming-unverified:`).
+- schema(Prisma): 설정 객체의 메서드가 바꾼 필드와, 읽은 스키마가 모두 MongoDB일 때의 읽지 못한 패키지를 놓치던 문제를 고쳤다
+  (재검토 6차 H10). (가) `module.exports = { schema: 'old.prisma', typedSql: { path: 'old' }, configure() { this.schema = …;
+  this.typedSql.path = …; } }; module.exports.configure();`는 부른 멤버 이름 `configure`만 건드린 것으로 적어 두 경로를 옛 값으로
+  확정했다. 설정 객체의 메서드 호출은 모든 필드를, 설정 리터럴의 메서드·접근자·함수 멤버가 `this`로 쓰는 자리는 그 필드를 바뀐
+  것으로 센다(`unresolved-prisma-config:`·`unresolved-typed-sql:`). (나) 읽은 스키마가 MongoDB 하나뿐이면 프로젝트 전체의 delegate
+  접근을 건너뛰어, 설정을 풀지 못한 PostgreSQL 패키지의 `db.order.findMany()`가 사실 없이 사라졌다. 제 스키마를 읽지 못한 패키지가
+  있으면 건너뛰지 않는다: 그 패키지의 호출은 dynamic 사실이고, 읽은 MongoDB 스키마의 모델·delegate는 여전히 내지 않는다
+  (`non-relational-stores:` 문장은 "1 of 1 Prisma schema(s) …"가 된다).
+- schema(Prisma): `.js`로 끝나는 상대 import를 옆의 `.ts`에만 잇던 문제를 고쳤다(재검토 6차 H11). 진입점 `list.js`가
+  `require('./bridge.js')`로 넘기고 `bridge.js`가 패키지 밖 `tools/list.ts`를 다시 내보내는데 옆에 `bridge.ts`가 있으면, TypeScript
+  해석대로 `bridge.ts`에만 이어 `tools/list.ts`가 가져간 패키지와 이어지지 않았고 그 함수의 `db.order`를 다른 패키지의 테이블로
+  확정했다. `.js`·`.cjs`·`.mjs`로 끝나는 상대 지정자(`exports`가 없는 패키지의 하위 경로 포함)는 적힌 파일이 스캔한 소스면 그
+  파일과 TypeScript가 고른 파일을 **모두** import 그래프에 잇고, tsconfig가 고른 프로그램의 소스 닫힘도 두 파일을 다 따라간다.
+  클라이언트 바인딩의 출처를 따라가는 해석은 그대로 TypeScript 해석을 쓴다.
+- routes(Next): 논리 대입으로 옮겨 담은 설정 별칭을 놓치던 문제를 고쳤다(재검토 6차 M2). `let alias; alias ??= config;
+  alias.basePath = '/new';`(`||=`·`&&=` 포함)의 쓰기가 `config`에 닿지 않아 `basePath`를 옛 값으로 확정했다. `+=` 같은 계산 대입은
+  새 값을 만들므로 별칭이 아니다.
+- schema(Sequelize): 옵션 객체의 속성을 단언한 인자를 연결 문자열로 읽던 문제를 고쳤다(재검토 6차 M6). `const cfg = { db: flag ?
+  { define: { underscored: true } } : 'sqlite::memory:' }; new Sequelize(cfg.db as string)`의 인자는 옵션 객체일 수 있는데 단언만
+  보고 전역 `define`이 없다고 확정했다. `cfg.db`·`cfg['db']`는 `cfg`의 객체 리터럴에서 그 속성 값을 찾아 같은 규칙으로 보고, 찾지
+  못하면(바뀌는 객체, 전개, 호출 결과) `cfg`가 `any`로 선언됐을 때만 옵션 객체일 수 있다고 본다. `process.env.X as string`은 그대로
+  연결 문자열이다.
 - routes(Express): 나중에 보내는 응답 호출을 호출한 자리에서 상태가 고정된 것으로 보던 문제를 고쳤다(재검토 5차 H1, 회귀).
   `app.use((q, res) => { res.sendFile(path); res.status(404); })`는 실제 404인데 `ANY /{**}` 선언이 됐다. `sendFile`·`sendfile`·
   `download`와 콜백 없는 `render`는 파일·템플릿을 처리한 뒤에 헤더를 쓰므로, 같은 틱에 뒤따라 쓴 상태가 보낸 상태다. 그런 호출

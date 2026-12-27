@@ -24,7 +24,7 @@ Prisma 규칙은 [README](../README.ko.md#tsograph-schema)에 있다. 출력은 
   속성은 리터럴의 값으로 읽지 않는다. 조건 아래 블록에서 초기화한 `var`(`if (flag) { var t = 'x'; }`)와 같은 함수에서 읽기보다
   뒤에 초기화한 `var`는 읽는 값이 아닐 수 있어 모르는 값이다(그냥 블록 `{ var t = 'x'; }`와 `if (true) { … }`처럼 조건 없이
   실행되는 자리의 초기값은 그대로 읽는다). 다른 함수 안에서 읽는 `var`는 그 함수가 초기값보다 먼저 불릴 수 있으면 모르는 값이다
-  (`const db = make(); var extra = { row }; function make() { … extra … }`; 판정은 `docs/NODE-ROUTES.md`의 `var` 규칙과 같다). `left ?? right`·`left || right`는 왼쪽이 `null`·`undefined` 리터럴이면 오른쪽,
+  (`const db = make(); var extra = { row }; function make() { … extra … }`; 판정은 `docs/NODE-ROUTES.md`의 `var` 규칙과 같다). `left ?? right`·`left || right`는 왼쪽이 `null`·`undefined` 리터럴이면 오른쪽(같은 파일이 `undefined`라는 이름을 선언하면 — `const undefined = 'id'` — 그 이름은 리터럴이 아니라 변수로 읽는다),
   왼쪽을 알면 왼쪽이다. 단 아는 왼쪽이 nullish일 수 있으면(`const maybe = flag ? 'old' : null`처럼 nullish 갈래가 있는
   조건식, 그런 값을 받은 변수, 그런 값을 담은 객체 속성 `names.table`, 이름공간 import(`import * as names`)·기본 import로 읽은
   다른 모듈의 그런 내보낸 값, 그런 값을 돌려주거나 값 없이 끝날 수 있는 프로젝트
@@ -101,7 +101,9 @@ tsograph는 기본 스키마(`public`)를 추측하지 않는다.
   가린 `schema`, 다시 대입·변형한 변수나 그 변수에서 꺼낸 속성(`{ schema: opts.schema }`, 지역 변수에 옮겨 담은
   `const schema = opts.schema`·`const { schema } = opts` 포함)·초기값을 거쳤는지 모르는 `var`
   (`if (flag) { var schema = { row: actual }; }`)·끝까지 읽지 못한 객체로 준 스키마,
-  갈래로 고른 스키마·옵션(`schema: schema ?? { row: actual }`, `flag ? a : b`, `maybe || { … }`, 그런 값을 담은 변수)과 본문을 읽을 수
+  갈래로 고른 스키마·옵션(`schema: schema ?? { row: actual }`, `flag ? a : b`, `maybe || { … }`, 그런 값을 담은 변수, 그런 값에서
+  꺼낸 속성 `{ schema: opts.schema }`, 객체 하나로 준 `drizzle(opts!)`의 `opts`가 그런 값일 때 포함 — 갈래 하나가 스키마를 주면 다른
+  갈래가 비어 있어도 export 이름으로 대신하지 않는다)과 본문을 읽을 수
   있는 프로젝트 함수가 돌려줬지만 한 객체로 정해지지 않는 스키마(`schema: build()`),
   모르는 값이 앞의 키를 덮은 스키마(`{ ...{ row }, row: choice }`), 객체 리터럴을 받은 적이 있지만 다시 대입해 읽지 못한
   하나뿐인 인자(`let opts = { client, schema }; opts = …; drizzle(opts)`, 그 변수를 옮겨 담은 `const cfg = opts; drizzle(cfg)`)는 키를 export 이름으로 대신하지 않고
@@ -178,7 +180,9 @@ tsograph는 기본 스키마(`public`)를 추측하지 않는다.
   다시 쓰지 않는 변수·`: string`으로 선언한 변수와 매개변수 `const uri = process.env.DATABASE_URL as string`은 옵션이 아니다.
   `: string` 변수도 초기값과 다시 대입한 값이 모두 문자열로 보일 때만 그렇다 — `let uri: string = opts`나 `uri = opts`처럼
   `any` 값을 받으면 옵션 객체일 수 있다. `as string`·`<string>` 단언은 값을 바꾸지 않으므로 안의 값을 본다: 객체 리터럴이나
-  객체를 담은 변수를 단언한 `opts as string`은 옵션 객체일 수 있고, `process.env.DATABASE_URL as string`은 연결 문자열이다).
+  객체를 담은 변수를 단언한 `opts as string`은 옵션 객체일 수 있고, `process.env.DATABASE_URL as string`은 연결 문자열이다.
+  속성을 단언한 `cfg.db as string`·`cfg['db'] as string`은 `cfg`의 객체 리터럴에서 그 속성 값을 찾아 같은 규칙으로 보고, 찾지 못하면
+  `cfg`가 `any`로 선언됐을 때만 옵션 객체일 수 있다고 본다).
 - **테이블**: `tableName`, 없으면 `freezeTableName ? modelName : underscoredIf(pluralize(modelName), underscored)`.
   `pluralize`·`singularize`는 inflection 1.13.4의 규칙 데이터(`uncountable_words`·`plural_rules`·`singular_rules`,
   `src/schema/orm/inflection-rules.ts`에 스크립트로 옮김)와 `_apply_rules`를, `underscore`는 inflection `underscore`를,

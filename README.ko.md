@@ -71,7 +71,9 @@ method를 쓰지 않은 호출에 적용되므로, 소스가 `defaults`를 `meth
 클라이언트의 변경으로 센다. 키가 상수면 타입 표기로 넓혀도 초기값을 읽고(`const key: string = 'defaults'; axios[key]`), 값을
 모르는 키로 꺼낸 것(`axios[key]`, 바로 부르는 `axios[method]('/x')`는 제외)도 `defaults`일 수 있다고 본다. 초기값을 읽지 못한 키는
 타입으로 판정하고(`const key: 'defaults' = JSON.parse(…)`), 문자열 색인 타입으로 넓힌 수신 객체(`const bag: Record<string, any> = axios;
-bag[key]`)는 그런 키 어느 것으로도 `defaults`를 내줄 수 있다고 본다. `axios.create()`에 준 `method`도 인스턴스의 기본값이라, `api.defaults.method = 'post'`가
+bag[key]`)는 그런 키 어느 것으로도 `defaults`를 내줄 수 있다고 본다(`Record<string, string>`처럼 원시값만 담는 사전은 그럴 수
+없어 세지 않는다). `any` 값 위에 적은 타입 표기·단언은 컴파일러가 검사하지 않으므로 `const key: 'get' = JSON.parse(…)`는 모르는
+키이고, `declare const key: 'get'`과 타입이 정해진 초기값은 표기를 믿는다. `axios.create()`에 준 `method`도 인스턴스의 기본값이라, `api.defaults.method = 'post'`가
 있으면 `api('/users')`도 `methodDynamic`이다. `axios(arg)`·
 `axios.request(arg)`의 인자가 문자열 URL임을 증명하지 못하면 설정 객체일 수 있어 `methodDynamic`이고,
 `__proto__: 값`이 있는 옵션 객체는 `method`를 물려받을 수 있어 역시 모르는 설정이다. 다시 대입한 함수 선언
@@ -609,7 +611,9 @@ package.json이 있는 패키지마다:
 바뀌거나(`c.schema = …`, `Object.assign(c, …)`, `({ schema: c.schema } = …)` 같은 구조 분해 대입) 다른 코드로
 넘어간 설정 객체도 마찬가지다. CommonJS 설정에서는 모듈 최상위의 `module.exports = …`와 멤버를 읽기만 하는 자리가
 아닌 `module`·`exports` 사용(`const cfg = module.exports; cfg.schema = …`, `module['exports'].schema = …`)이 모두 그런
-변경이다. 대상을 괄호나 타입 단언으로 감싸도 쓰기다(`delete (module.exports.schema)`, `(c.schema)++`).
+변경이다. 대상을 괄호나 타입 단언으로 감싸도 쓰기다(`delete (module.exports.schema)`, `(c.schema)++`). 설정 객체의 메서드를
+부르면(`module.exports.configure()`) 어느 필드든 바뀔 수 있다고 보고, 설정 리터럴의 메서드·접근자·함수 멤버가 `this`로 쓰는
+필드(`configure() { this.schema = …; this.typedSql.path = …; }`)는 어디서 부르든 바뀐 것으로 센다.
 객체인 멤버를 다른 곳에 넘기거나 별칭에 담는 것도 그렇다(`Object.assign((module.exports).typedSql, { path: 'live' })`,
 `const t = config.typedSql; t.path = 'live'`): 문자열 같은 원시 값인 멤버와 판정에만 쓰는 자리(`if (config.typedSql)`)만 읽기다.
 변경은 최상위 필드별로 센다: `typedSql`을 바꾸거나 별칭에 담아도 `schema`는 그대로 읽고(스키마는 읽고 TypedSQL 파일만
@@ -639,7 +643,10 @@ TypeScript 소스로 푼다 — 표가 한 파일로 정하지 못하는 하위 
 이어진 모든 파일에 그렇게 센다. 어느 패키지에도 속하지 않는 파일은 그 묶음이 가리키는 범위가 하나일 때 그 스키마를 쓴다
 (`import { PrismaClient } from './packages/sql/generated/client'`). 단 그런 파일이 지정자만으로는 스키마를 알 수
 없는 기본 위치 클라이언트(`@prisma/client`)도 가져오면 정하지 않는다. 아니면 이름만으로 스키마를 고르지 않고
-`dynamic`으로 둔다. `mongodb` 패키지 안의 사용은 사실로 내지 않는다.
+`dynamic`으로 둔다. `mongodb` 패키지 안의 사용은 사실로 내지 않는다. 다른 패키지의 스키마를 읽지 못했으면, 읽은 스키마가 모두
+`mongodb`여도 그 패키지의 사용은 `dynamic` 사실로 낸다(`unresolved-prisma-config:`·`missing-prisma-schemas:`와 함께).
+`.js`·`.cjs`·`.mjs`로 끝나는 상대 import·`require`는 적힌 파일에 잇고, 같은 이름의 TypeScript 소스가 함께 있으면 그쪽에도
+잇는다(`bridge.js`와 `bridge.ts`가 나란히 있는 `require('./bridge.js')`): 둘 중 어느 쪽이 도는지는 실행 방식에 달렸다.
 
 ### Prisma 이름 규칙
 
