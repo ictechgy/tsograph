@@ -998,6 +998,30 @@ test('쓰는 식 안의 await와, 쓰기보다 앞에서 바인딩을 넘겨받�
   assert.deepEqual(factLines(await scanNodeProject(moduleApp([helper, 'await app.ready();', 'fp(routes);', 'mount(app, routes);'], mount))), ['GET root /x strict']);
 });
 
+test('쓰는 식의 인자 안에서 등록하거나 바인딩을 넘기면 쓰기보다 앞이라 접두사를 확정하지 않는다', async () => {
+  // PR #64 재검토 3차 H4. 실제 fastify 5: `fp()`는 인자를 다 평가한 뒤에 쓰므로, 인자 안의 `await mount(app, routes)`가 먼저
+  // 등록하고 `ready()`까지 기다려 플러그인이 `/v1` 아래에서 실행된다(`/v1/x`). 예전에는 쓰는 식의 시작 위치와 비교해 `/x`를 냈다.
+  const unproven = 'GET root {dynamic} - dynamic{"templatePrefixes":["/"]}';
+  const register = "app.register(routes, { prefix: '/v1' });";
+  const mount = { 'src/mount.js': "export async function mount(a, p) { a.register(p, { prefix: '/v1' }); await a.ready(); }\n" };
+  const helper = "import { mount } from './mount.js';";
+  for (const write of [
+    "fp(routes, { name: (await mount(app, routes), 'late') });",
+    "routes[Symbol.for('skip-override')] = (await mount(app, routes), true);",
+    "fp(routes, { name: (mount(app, routes), await app.ready(), 'late') });",
+    "fp((await mount(app, routes), routes));",
+  ]) assert.deepEqual(factLines(await scanNodeProject(moduleApp([helper, write], mount))), [unproven], write);
+  // 같은 파일의 등록이 쓰는 식의 인자 안에 있어도 쓰기보다 앞이다.
+  assert.deepEqual(factLines(await scanNodeProject(moduleApp(["fp(routes, { name: (" + register.slice(0, -1) + ", await app.ready(), 'late') });"]))), [unproven]);
+  // 쓰는 식이 직접 받는 대상은 넘긴 것이 아니다: 플러그인 파일이 `await` 뒤에 쓰고 다른 파일이 등록하면 쓰기가 먼저다.
+  const plugin = ["import fp from 'fastify-plugin';", "export async function routes(a) { a.get('/x', async () => 'x'); }", "fp(routes, { name: (await Promise.resolve(), 'late') });"].join('\n');
+  const main = ["import fastify from 'fastify';", "import { routes } from './plugin.js';", 'export const app = fastify();', register].join('\n');
+  const manifest = JSON.stringify({ type: 'module', dependencies: { fastify: '5.2.0', 'fastify-plugin': '5.0.0' } });
+  assert.deepEqual(factLines(await scanNodeProject({ 'package.json': manifest, 'src/plugin.js': plugin, 'src/main.js': main })), ['GET root /x strict']);
+  const keyed = plugin.replace("fp(routes, { name: (await Promise.resolve(), 'late') });", "await Promise.resolve();\nroutes[Symbol.for('skip-override')] = true;");
+  assert.deepEqual(factLines(await scanNodeProject({ 'package.json': manifest, 'src/plugin.js': keyed, 'src/main.js': main })), ['GET root /x strict']);
+});
+
 test('풀지 못한 플러그인의 route-coverage 범위를 등록 접두사 아래로 좁히지 않는다', async () => {
   // `fp(routes)` 쪽이면 캡슐화가 꺼져 `/x`가 루트에 등록된다. 접두사 `/tenant` 아래만 가리키면 `/x`를 "없는 경로"로 읽게 된다.
   const document = await scanNodeProject(pluginApp(["async function routes(a) { a.get('/x', async () => 'x'); }", 'const plugin = process.env.SHARED ? fp(routes) : routes;', "app.register(plugin, { prefix: '/tenant' });"]));

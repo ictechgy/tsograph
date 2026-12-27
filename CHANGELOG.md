@@ -61,6 +61,11 @@
   `route-coverage:`를 함께 낸다. 쓰기 색인은 같은 객체를 가리키는 이름을 한 동치류로 본다: `const alias = box; box.h = nextFn;` 뒤의
   `app.use('/held', alias.h)`를 초기값의 통과 미들웨어로 보지 않고(예전에는 종료 처리기의 경로가 한계 없이 빠졌다), 원본의 안쪽이
   바뀌면 그 일부를 가리키는 별칭(`const part = outer.inner`)의 속성도 바뀔 수 있다고 본다.
+- routes(Fastify): 쓰는 식의 인자 안에서 등록하거나 바인딩을 넘긴 뒤늦은 skip-override 쓰기를 등록보다 앞선 것으로 보던 문제를
+  고쳤다(재검토 3차 H4). `fp(routes, { name: (await mount(app, routes), 'late') })`에서 다른 모듈의 `mount`가
+  `a.register(p, { prefix: '/v1' }); await a.ready()`를 하면 실제 경로는 `/v1/x`인데 `/x`를 냈다. `fp()`는 인자를 다 평가한 뒤에
+  쓰므로 늦은 쓰기의 때를 쓰는 식의 끝으로 잡는다: 그 식 안의 등록·`mount(app, routes)`·`await`는 모두 쓰기보다 앞이고, 쓰는 식이
+  직접 받는 대상(`fp(routes)`의 `routes`, `routes[key] = true`의 `routes`)만 넘긴 것이 아니다.
 - routes(Fastify): 뒤늦은 skip-override 쓰기의 순서를 두 군데에서 잘못 확정하던 문제를 고쳤다(재검토 2차 H4).
   `app.register(routes, { prefix: '/v1' }); fp(routes, { name: (await app.ready(), 'late') })`는 `fp()`가 인자를 다 평가한 뒤에
   쓰므로 실제 경로가 `/v1/x`인데, `await`가 쓰는 식 안에 있어 늦은 쓰기로 보지 않고 `/x`를 냈다. 다른 모듈의 도우미에

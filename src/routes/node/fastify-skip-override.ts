@@ -46,10 +46,19 @@ export type SkipOverride = 'no' | 'yes' | 'unknown';
 type Level = 'yes' | 'off' | 'unknown' | LateYes;
 
 /**
- * 참을 쓰지만 그 파일의 최상위 `await` 뒤에 있는 자리다. 숫자는 그런 자리 중 가장 앞의 시작 위치다. 등록한 플러그인이 이미 실행된
- * 뒤일 수 있어, 등록 호출과의 순서를 알아야 참을 쓴 것으로 볼 수 있다({@link settleLate}).
+ * 참을 쓰지만 그 파일의 최상위 `await` 뒤에 있는 자리다. 숫자는 그런 자리 중 가장 먼저 끝나는 자리의 시작·끝 위치다. 쓰기는 그 식의
+ * 인자를 모두 평가한 뒤(끝 위치)에 일어난다. 등록한 플러그인이 이미 실행된 뒤일 수 있어, 등록 호출과의 순서를 알아야 참을 쓴 것으로
+ * 볼 수 있다({@link settleLate}).
  */
-type LateYes = `late:${number}`;
+type LateYes = `late:${number}:${number}`;
+
+/** 늦은 쓰기 하나의 범위다. */
+interface LateSite {
+  /** 쓰는 식의 시작 위치 */
+  readonly start: number;
+  /** 쓰는 식의 끝 위치(쓰기가 일어나는 때) */
+  readonly end: number;
+}
 
 /** 파일별 가장 강한 근거다. */
 type Evidence = Map<ts.SourceFile, Level>;
@@ -219,10 +228,12 @@ function verdictOf(census: SkipCensus, context: InterpreterContext, evidence: Ev
  * 늦은 쓰기(최상위 `await` 뒤에서 참을 쓰는 자리)를 등록 하나에 대해 참을 씀·모름으로 정한다.
  *
  * - 등록 호출과 같은 파일이면, 등록이 모듈 최상위에서 조건 없이 실행되고 그 쓰기보다 뒤에 있을 때만 참을 쓴 것이다. 등록이 쓰기보다
- *   앞이면 사이의 `await`에서 플러그인이 이미 실행됐을 수 있고, 등록이 함수 안이면 언제 불리는지 모른다.
+ *   앞이면 사이의 `await`에서 플러그인이 이미 실행됐을 수 있고, 등록이 함수 안이면 언제 불리는지 모른다. 쓰는 식의 인자 안에 있는
+ *   등록(`fp(routes, { name: (app.register(routes), await app.ready(), 'late') })`)도 쓰기보다 앞이다.
  * - 등록이 다른 파일에 있고 쓰기가 플러그인·바인딩을 선언한 파일에 있으면, 등록하는 쪽이 그 모듈을 불러와 끝까지 평가한 뒤다. 다만 그
  *   파일이 쓰기보다 앞에서 바인딩을 다른 곳에 넘기면(`mount(app, routes); await app.ready(); fp(routes)`) 넘겨받은 쪽이 `await`보다
- *   먼저 등록했을 수 있어 순서를 모른다.
+ *   먼저 등록했을 수 있어 순서를 모른다. 쓰는 식의 인자 안에서 넘기는 것(`fp(routes, { name: (await mount(app, routes), 'late') })`)도
+ *   쓰기보다 앞이다 — 예전에는 쓰는 식의 시작 위치와 비교해 이것을 쓰기 뒤로 봤다(재검토 3차 H4).
  * - 그 밖의 파일(등록 모듈을 불러온 뒤 `await app.ready()`를 하고 쓰는 진입 파일)은 순서를 모른다.
  *
  * @param level 근거
@@ -232,26 +243,27 @@ function verdictOf(census: SkipCensus, context: InterpreterContext, evidence: Ev
  * @returns 늦은 쓰기가 아니면 그대로, 늦은 쓰기면 참을 씀 또는 모름
  */
 function settleLate(level: Level, file: ts.SourceFile, call: ts.Node, order: LateOrder): 'yes' | 'off' | 'unknown' {
-  const position = latePosition(level);
-  if (position === undefined) return level as 'yes' | 'off' | 'unknown';
-  if (file === call.getSourceFile()) return runsOnceAtTopLevel(call) && call.pos >= position ? 'yes' : 'unknown';
-  return order.declarationFiles.has(file) && !handsOverBefore(order, file, position) ? 'yes' : 'unknown';
+  const site = lateSite(level);
+  if (site === undefined) return level as 'yes' | 'off' | 'unknown';
+  if (file === call.getSourceFile()) return runsOnceAtTopLevel(call) && call.pos >= site.end ? 'yes' : 'unknown';
+  return order.declarationFiles.has(file) && !handsOverBefore(order, file, site) ? 'yes' : 'unknown';
 }
 
 /**
- * 파일이 늦은 쓰기보다 앞에서 플러그인 바인딩을 다른 곳에 넘길 수 있는지 본다. 모듈 최상위에서 쓰기보다 앞에 있는 참조와, 언제 불리는지
- * 모르는 함수 안의 참조가 그렇다. 선언하는 이름과 `export { routes }`·`export default routes`는 실행 중에 값을 넘기지 않는다.
+ * 파일이 늦은 쓰기보다 앞에서 플러그인 바인딩을 다른 곳에 넘길 수 있는지 본다. 모듈 최상위에서 쓰기가 끝나기 전에 있는 참조와, 언제
+ * 불리는지 모르는 함수 안의 참조가 그렇다. 선언하는 이름과 `export { routes }`·`export default routes`는 실행 중에 값을 넘기지 않고,
+ * 쓰는 식이 직접 받는 대상(`fp(routes)`의 `routes`, `routes[key] = true`의 `routes`)은 쓰기 자신이다.
  *
  * @param order 늦은 쓰기의 순서를 정할 때 보는 것
  * @param file 늦은 쓰기가 있는 파일
- * @param position 늦은 쓰기의 위치
+ * @param site 늦은 쓰기의 범위
  * @returns 넘길 수 있으면 true
  */
-function handsOverBefore(order: LateOrder, file: ts.SourceFile, position: number): boolean {
+function handsOverBefore(order: LateOrder, file: ts.SourceFile, site: LateSite): boolean {
   let found = false;
   const visit = (node: ts.Node, inFunction: boolean): void => {
     if (found) return;
-    if (ts.isIdentifier(node) && (inFunction || node.getStart() < position) && isHandOverReference(order, node)) {
+    if (ts.isIdentifier(node) && (inFunction || node.getStart() < site.end) && !isWriteSubject(node, site) && isHandOverReference(order, node)) {
       found = true;
       return;
     }
@@ -260,6 +272,30 @@ function handsOverBefore(order: LateOrder, file: ts.SourceFile, position: number
   };
   visit(file, false);
   return found;
+}
+
+/**
+ * 식별자가 늦은 쓰기의 식이 직접 받는 대상인지 본다: `fp(routes, …)`의 첫 인자, `routes[key] = true`·`routes.x = true`의 대상 객체다.
+ * 쓰는 식 안의 다른 호출에 넘긴 참조(`fp(routes, { name: (mount(app, routes), 'x') })`의 둘째 `routes`)는 대상이 아니다.
+ *
+ * @param node 식별자
+ * @param site 늦은 쓰기의 범위
+ * @returns 쓰기의 대상이면 true
+ */
+function isWriteSubject(node: ts.Identifier, site: LateSite): boolean {
+  if (node.getStart() < site.start || node.end > site.end) return false;
+  let current: ts.Node = node;
+  for (;;) {
+    const parent = current.parent;
+    if (parent === undefined || parent.end > site.end || parent.getStart() < site.start) return false;
+    const atSite = parent.getStart() === site.start && parent.end === site.end;
+    if (atSite && ts.isCallExpression(parent)) return parent.arguments[0] === current;
+    if (atSite && ts.isBinaryExpression(parent)) return parent.left === current;
+    const passesThrough = ts.isParenthesizedExpression(parent) || ts.isAsExpression(parent) || ts.isNonNullExpression(parent) || ts.isSatisfiesExpression(parent)
+      || ((ts.isPropertyAccessExpression(parent) || ts.isElementAccessExpression(parent)) && parent.expression === current);
+    if (!passesThrough) return false;
+    current = parent;
+  }
 }
 
 /**
@@ -278,13 +314,15 @@ function isHandOverReference(order: LateOrder, node: ts.Identifier): boolean {
 }
 
 /**
- * 늦은 쓰기 근거의 위치다.
+ * 늦은 쓰기 근거의 범위다.
  *
  * @param level 근거
- * @returns 위치, 늦은 쓰기가 아니면 undefined
+ * @returns 범위, 늦은 쓰기가 아니면 undefined
  */
-function latePosition(level: Level | 'no'): number | undefined {
-  return level.startsWith('late:') ? Number(level.slice('late:'.length)) : undefined;
+function lateSite(level: Level | 'no'): LateSite | undefined {
+  if (!level.startsWith('late:')) return undefined;
+  const [start, end] = level.slice('late:'.length).split(':').map(Number) as [number, number];
+  return { start, end };
 }
 
 /**
@@ -297,7 +335,7 @@ function latePosition(level: Level | 'no'): number | undefined {
 function truthyWriteLevel(site: ts.Node): 'yes' | LateYes {
   const awaited = firstTopLevelAwaitEnd(site.getSourceFile());
   const late = (awaited !== undefined && awaited <= site.getStart()) || containsAwait(site);
-  return late ? `late:${site.getStart()}` : 'yes';
+  return late ? `late:${site.getStart()}:${site.end}` : 'yes';
 }
 
 /**
@@ -373,11 +411,11 @@ function addLevel(evidence: Evidence, file: ts.SourceFile, level: Level | 'no'):
  * @returns 합친 근거
  */
 function combinedLevel(left: Level, right: Level): Level {
-  const leftLate = latePosition(left);
-  const rightLate = latePosition(right);
-  if (leftLate !== undefined && rightLate !== undefined) return `late:${Math.min(leftLate, rightLate)}`;
+  const leftLate = lateSite(left);
+  const rightLate = lateSite(right);
+  if (leftLate !== undefined && rightLate !== undefined) return leftLate.end <= rightLate.end ? left : right;
   const [late, other] = leftLate !== undefined ? [left, right] : [right, left];
-  return latePosition(late) !== undefined && other === 'yes' ? 'yes' : 'unknown';
+  return lateSite(late) !== undefined && other === 'yes' ? 'yes' : 'unknown';
 }
 
 /**
