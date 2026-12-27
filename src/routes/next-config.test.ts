@@ -216,6 +216,18 @@ test('구조 분해 대입·delete·반복문 대상으로 바꾼 설정 객체�
     'delete alias.basePath;',
     "({ basePath: config.basePath } = { basePath: '/new' });",
   ]) assert.equal(read(`${config}${write}\nexport default config;`, 'next.config.mjs').unresolvedReason, 'non-literal-export', write);
+  // 재검토 5차 M2: 구조 분해 원소·매개변수의 기본값으로 들어간 객체도 별칭이다(Next는 `/new`를 읽는다). 예전에는 기본값을
+  // 별칭으로 잇지 않아 `/old`를 확정했다.
+  for (const write of [
+    "{ const { alias = config } = {}; ({ basePath: alias.basePath } = { basePath: '/new' }); }",
+    "{ const [alias = config] = []; alias.basePath = '/new'; }",
+    "{ const { nested: { alias = config } = {} } = {}; delete alias.basePath; }",
+    "function tweak(alias = config) { alias.basePath = '/new'; }\ntweak();",
+    "const tweak = ({ alias = config } = {}) => { alias.basePath = '/new'; };\ntweak();",
+    "{ let alias; ({ alias = config } = {}); alias.basePath = '/new'; }",
+  ]) assert.equal(read(`const config = { basePath: '/old' };\n${write}\nexport default config;`, 'next.config.mjs').unresolvedReason, 'non-literal-export', write);
+  // 기본값으로 들어가도 읽기만 하면 그대로 읽는다.
+  assert.equal(valueOf(read("const config = { basePath: '/old' };\n{ const { alias = config } = {}; console.log(alias.basePath); }\nexport default config;", 'next.config.mjs').basePath), '/old');
   // 재검토 3차 M2: 중첩 블록·함수 안에서 선언한 별칭, 속성·구조 분해로 꺼낸 일부, 대입으로 만든 별칭을 거친 쓰기도 같다.
   const base = "const config = { basePath: '/old', images: { path: '/img' } };\n";
   for (const write of [

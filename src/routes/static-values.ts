@@ -69,7 +69,7 @@ function withAliasedMutations(mutated: Set<string>, aliases: readonly (readonly 
  * 오른쪽이 객체·배열 리터럴이나 갈래가 있는 식이면 그 안에 담긴 이름이 모두 원본이다: `const { config: alias } = { config }`와
  * `({ config: alias } = { config })`의 `alias`는 `config`와 같은 객체다. 키를 맞춰 보지 않고 패턴이 묶는 모든 이름을 리터럴에 담긴
  * 모든 이름에 잇는다. 예전에는 오른쪽이 이름이나 속성 접근일 때만 이어, 리터럴에 담았다 꺼낸 별칭의 쓰기가 `config`에 닿지
- * 않았다(재검토 4차 M2).
+ * 않았다(재검토 4차 M2). 구조 분해 원소·매개변수의 기본값도 그 이름의 원본이다.
  *
  * @param sourceFile 파싱한 파일
  * @returns (별칭 이름, 원본 뿌리 이름) 목록
@@ -81,6 +81,10 @@ function collectAliasEdges(sourceFile: ts.SourceFile): [string, string][] {
   };
   const visit = (node: ts.Node): void => {
     if (ts.isVariableDeclaration(node)) add(boundNames(node.name), node.initializer);
+    // 기본값도 그 이름이 담을 수 있는 값이다: `const { alias = config } = {}`, `function f(alias = config)`, `({ alias = config } = {})`.
+    // 예전에는 선언·대입의 오른쪽만 이어 기본값으로 받은 별칭의 쓰기가 `config`에 닿지 않았다(재검토 5차 M2).
+    else if ((ts.isBindingElement(node) || ts.isParameter(node)) && node.initializer !== undefined) add(boundNames(node.name), node.initializer);
+    else if (ts.isShorthandPropertyAssignment(node) && node.objectAssignmentInitializer !== undefined) add([node.name.text], node.objectAssignmentInitializer);
     // 이름에 담는 대입만 별칭이다. `module.exports = config` 같은 속성 대입은 내보낸 뒤의 키별 쓰기 규칙이 따로 본다.
     else if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken) add(assignedNames(node.left, 0), node.right);
     ts.forEachChild(node, visit);

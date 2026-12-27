@@ -755,7 +755,12 @@ function looksLikeString(expression: ts.Expression, evaluator: OrmEvaluator, dep
   while (ts.isParenthesizedExpression(node) || ts.isNonNullExpression(node) || ts.isSatisfiesExpression(node)) node = node.expression;
   if (depth > 4) return false;
   if (ts.isStringLiteralLike(node) || ts.isTemplateExpression(node)) return true;
-  if (ts.isAsExpression(node)) return node.type.kind === ts.SyntaxKind.StringKeyword || looksLikeString(node.expression, evaluator, depth + 1);
+  if (ts.isAsExpression(node) || ts.isTypeAssertionExpression(node)) {
+    // `as string`은 값을 바꾸지 않는다: 안쪽이 눈에 보이는 객체면(`opts as string`) 단언을 믿지 않는다. 예전에는 단언만 보고
+    // `let uri: string = opts as string`의 옵션 객체를 연결 URI로 읽었다(재검토 5차 M6).
+    if (node.type.kind === ts.SyntaxKind.StringKeyword) return !holdsNonString(node.expression, evaluator, 0);
+    return looksLikeString(node.expression, evaluator, depth + 1);
+  }
   if (ts.isBinaryExpression(node)) {
     const operator = node.operatorToken.kind;
     if (operator === ts.SyntaxKind.PlusToken) return looksLikeString(node.left, evaluator, depth + 1) || looksLikeString(node.right, evaluator, depth + 1);
@@ -765,6 +770,38 @@ function looksLikeString(expression: ts.Expression, evaluator: OrmEvaluator, dep
   if (ts.isCallExpression(node)) return ts.isIdentifier(node.expression) && node.expression.text === 'String';
   if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) return isEnvironmentObject(node.expression);
   return ts.isIdentifier(node) && bindingLooksLikeString(node, evaluator, depth);
+}
+
+/**
+ * 식의 값이 문자열이 아님이 구문으로 보이는지 본다: 객체·배열 리터럴, `new`, 함수·클래스 식, 숫자·불리언·`null` 리터럴, 그리고
+ * 그런 값을 초기값·대입값으로 받은 변수와 그런 갈래가 있는 조건식·`??`·`||`다. 타입 단언과 괄호는 벗기고 본다. 호출 결과나
+ * 속성처럼 보이지 않는 값은 아니라고 답한다(단언을 믿는다).
+ *
+ * @param expression 식
+ * @param evaluator 평가기
+ * @param depth 따라간 깊이
+ * @returns 문자열이 아닌 값을 담을 수 있으면 true
+ */
+function holdsNonString(expression: ts.Expression, evaluator: OrmEvaluator, depth: number): boolean {
+  let node = expression;
+  while (ts.isParenthesizedExpression(node) || ts.isNonNullExpression(node) || ts.isSatisfiesExpression(node) || ts.isAsExpression(node) || ts.isTypeAssertionExpression(node)) node = node.expression;
+  if (depth > 8) return true;
+  if (ts.isObjectLiteralExpression(node) || ts.isArrayLiteralExpression(node) || ts.isNewExpression(node) || ts.isFunctionLike(node) || ts.isClassExpression(node)) return true;
+  if (ts.isNumericLiteral(node) || node.kind === ts.SyntaxKind.TrueKeyword || node.kind === ts.SyntaxKind.FalseKeyword || node.kind === ts.SyntaxKind.NullKeyword) return true;
+  if (ts.isConditionalExpression(node)) return holdsNonString(node.whenTrue, evaluator, depth + 1) || holdsNonString(node.whenFalse, evaluator, depth + 1);
+  if (ts.isBinaryExpression(node)) {
+    const operator = node.operatorToken.kind;
+    const fallback = operator === ts.SyntaxKind.QuestionQuestionToken || operator === ts.SyntaxKind.BarBarToken;
+    return fallback && (holdsNonString(node.left, evaluator, depth + 1) || holdsNonString(node.right, evaluator, depth + 1));
+  }
+  if (!ts.isIdentifier(node)) return false;
+  const origin = evaluator.binder.originOf(node);
+  const declaration = origin.kind === 'declaration' ? origin.declaration : undefined;
+  if (declaration === undefined || !ts.isVariableDeclaration(declaration)) return false;
+  const symbol = evaluator.binder.declaredSymbol(declaration);
+  const assigned = symbol === undefined ? [] : evaluator.binder.writes.writes(symbol)?.assignments ?? [];
+  const sources = [...(declaration.initializer === undefined ? [] : [declaration.initializer]), ...assigned.map((assignment) => assignment.right)];
+  return sources.some((source) => holdsNonString(source, evaluator, depth + 1));
 }
 
 /**

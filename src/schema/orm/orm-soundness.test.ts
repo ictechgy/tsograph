@@ -445,6 +445,26 @@ test('TypeORM·Sequelize: 다시 대입해 읽지 못한 옵션 변수로 entity
     const lines = sequelize(construct);
     assert.equal(lines.length === 1 && (lines[0] === 'Pet' || lines[0] === 'sequelize model Pet dyn'), true, `${construct.join(' ')} → ${lines.join()}`);
   }
+  // 재검토 5차 M6: `as string`·`<string>`·`satisfies`·괄호는 값을 바꾸지 않는다. 단언 안의 값이 옵션 객체면 옵션 객체다
+  // (실제 Sequelize 6: `Pet`). 예전에는 `opts as string`의 표기만 보고 연결 URI로 읽어 `Pets`를 냈다.
+  for (const construct of [
+    [`const opts: any = { dialect: 'postgres', define: { freezeTableName: true } };`, 'let uri: string = opts as string;', "if (false) uri = 'postgres://localhost';", 'const sequelize = new Sequelize(uri);'],
+    [`const opts: any = { dialect: 'postgres', define: { freezeTableName: true } };`, 'const uri: string = <string>opts;', 'const sequelize = new Sequelize(uri);'],
+    [`const opts: any = { dialect: 'postgres', define: { freezeTableName: true } };`, 'const uri: string = ((opts) as string);', 'const sequelize = new Sequelize(uri);'],
+    [`const opts: any = { dialect: 'postgres', define: { freezeTableName: true } };`, 'const sequelize = new Sequelize(opts as string);'],
+    [`const sequelize = new Sequelize(${frozen} as unknown as string);`],
+    [`const opts: any = ${frozen};`, "const uri: string = (process.env.LIVE ? opts : 'sqlite::memory:') as string;", 'const sequelize = new Sequelize(uri);'],
+    [`let opts: any = 'sqlite::memory:';`, `opts = ${frozen};`, 'const uri: string = opts as string;', 'const sequelize = new Sequelize(uri);'],
+  ]) {
+    const lines = sequelize(construct);
+    assert.equal(lines.length === 1 && (lines[0] === 'Pet' || lines[0] === 'sequelize model Pet dyn'), true, `${construct.join(' ')} → ${lines.join()}`);
+  }
+  // 단언 안의 값이 옵션 객체로 보이지 않으면(환경 변수, 문자열 변수) 그대로 연결 URI다.
+  for (const construct of [
+    ['const sequelize = new Sequelize(process.env.DATABASE_URL as string);'],
+    ['const raw = process.env.DATABASE_URL;', 'const uri: string = raw as string;', 'const sequelize = new Sequelize(uri);'],
+    ["const raw: unknown = 'sqlite::memory:';", 'const sequelize = new Sequelize(<string>raw);'],
+  ]) assert.deepEqual(sequelize(construct), ['Pets'], construct.join(' '));
   // 초기값이 문자열로 보이는 `: string` 변수와 초기값 없는 `: string` 선언은 그대로 연결 URI다.
   assert.deepEqual(sequelize(["const uri: string = process.env.DATABASE_URL ?? 'sqlite::memory:';", 'const sequelize = new Sequelize(uri);']), ['Pets']);
   assert.deepEqual(sequelize(['declare const uri: string;', 'const sequelize = new Sequelize(uri);']), ['Pets']);
