@@ -144,8 +144,10 @@ function persistenceSourceClosure(candidates: readonly SourceInput[], entries: R
     if (source === undefined) continue;
     selected.add(path);
     for (const imported of ts.preProcessFile(source.text, true, true).importedFiles) {
-      const dependency = resolver.resolve(imported.fileName, path);
-      if (dependency !== undefined && !selected.has(dependency)) pending.push(dependency);
+      // 런타임이 글자 그대로 여는 `.js`와 TypeScript가 바꿔 찾는 `.ts`가 함께 있으면 둘 다 따라간다(재검토 6차 H11).
+      for (const dependency of resolver.resolveCandidates(imported.fileName, path)) {
+        if (!selected.has(dependency)) pending.push(dependency);
+      }
     }
   }
   return candidates.filter(source => selected.has(source.absolutePath));

@@ -594,3 +594,48 @@ test('exports가 가리킨 .js 파일이 있으면 옆의 .ts가 아니라 그 �
   assert.deepEqual(usageLines({ ...unbuilt, 'packages/sql/src/list.ts': "export { list } from '../../../tools/list';\n" }), ['db.order dyn']);
   assert.deepEqual(usageLines({ ...unbuilt, 'packages/sql/src/list.ts': "export { list } from '../../../tools/list';\n", 'packages/pg/src/main.ts': "export const none = 1;\n" }), ['Order', 'Order.id']);
 });
+
+test('.js로 끝나는 상대 import는 적힌 파일과 옆의 .ts를 모두 import 그래프에 잇는다', () => {
+  // PR #64 재검토 6차 H11: 진입점 `list.js`가 `require('./bridge.js')`로 넘기고 `bridge.js`가 패키지 밖 `tools/list.ts`를 다시
+  // 내보내는데 옆에 `bridge.ts`(`decoy`)가 있으면, 예전에는 `./bridge.js`를 `bridge.ts`에만 이어 `tools/list.ts`가 pg와 이어지지
+  // 않았다. pg가 넘긴 클라이언트의 `db.order`(실제 `orders2`)를 sql의 `Order`로 확정했다.
+  const manifest = (name: string, extra: object = {}): string => JSON.stringify({ name, dependencies: { prisma: '6.19.2', '@prisma/client': '6.19.2' }, ...extra });
+  const schema = (body: string): string => `datasource db {\n  provider = "postgresql"\n}\ngenerator client {\n  provider = "prisma-client"\n  output = "../generated"\n}\n${body}`;
+  const crossing = (specifier: string): string => `import { PrismaClient } from '../generated/client';\nimport { list } from '${specifier}';\nexport const rows = () => list(new PrismaClient());\n`;
+  const own = "import { PrismaClient } from '../generated/client';\nexport const rows = () => new PrismaClient().order.findMany({ select: { id: true } });\n";
+  const files = {
+    'package.json': '{}',
+    'packages/sql/package.json': manifest('@fixture/sql', { exports: { './list': './src/list.js' } }),
+    'packages/sql/prisma/schema.prisma': schema(oneModel('Order')),
+    'packages/sql/src/list.js': "exports.list = require('./bridge.js').list;\n",
+    'packages/sql/src/bridge.js': "exports.list = require('../../../tools/list.ts').list;\n",
+    'packages/sql/src/bridge.ts': 'export const decoy = 1;\n',
+    'tools/list.ts': "import type { PrismaClient } from '../packages/sql/generated/client';\nexport function list(db: PrismaClient) { return db.order.findMany({ select: { id: true } }); }\n",
+    'packages/pg/package.json': manifest('@fixture/pg'),
+    'packages/pg/prisma/schema.prisma': schema('model Order {\n  id Int @id\n  @@map("orders2")\n}\n'),
+    'packages/pg/src/main.ts': crossing('@fixture/sql/list'),
+  };
+  const usageLines = (project: Record<string, string>): string[] => factLines(extractProject(project)).filter((line) => line.includes('tools/list.ts')).map((line) => line.slice(line.indexOf(' ') + 1, line.lastIndexOf(' @')));
+  assert.deepEqual(usageLines(files), ['db.order dyn']);
+  // tsconfig가 `files`로 고른 프로그램에서도 적힌 `.js`를 따라간다.
+  const tsconfig = JSON.stringify({
+    compilerOptions: { allowJs: true, noEmit: true, module: 'nodenext', moduleResolution: 'nodenext', allowImportingTsExtensions: true },
+    files: ['packages/sql/src/list.js', 'packages/sql/src/bridge.js', 'packages/sql/src/bridge.ts', 'tools/list.ts', 'packages/pg/src/main.ts'],
+  });
+  assert.deepEqual(usageLines({ ...files, 'tsconfig.json': tsconfig }), ['db.order dyn']);
+  // 확장자·문법이 달라도 같다: `.cjs`·`.mjs`, ESM `export … from`, 상대 경로로 바로 가져온 `.js`, `exports` 없는 패키지의 하위 경로.
+  const variants: Record<string, string>[] = [
+    { 'packages/sql/src/list.js': "exports.list = require('./bridge.cjs').list;\n", 'packages/sql/src/bridge.cjs': files['packages/sql/src/bridge.js'], 'packages/sql/src/bridge.cts': 'export const decoy = 1;\n' },
+    { 'packages/sql/src/list.js': "export { list } from './bridge.mjs';\n", 'packages/sql/src/bridge.mjs': "export { list } from '../../../tools/list.ts';\n", 'packages/sql/src/bridge.mts': 'export const decoy = 1;\n' },
+    { 'packages/sql/src/list.js': "export { list } from './bridge.js';\n", 'packages/sql/src/bridge.js': "export { list } from '../../../tools/list.ts';\n" },
+    { 'packages/pg/src/main.ts': crossing('../../sql/src/bridge.js') },
+    { 'packages/sql/package.json': manifest('@fixture/sql'), 'packages/pg/src/main.ts': crossing('@fixture/sql/src/bridge.js') },
+  ];
+  for (const variant of variants) assert.deepEqual(usageLines({ ...files, ...variant }), ['db.order dyn'], JSON.stringify(variant));
+  // 옆의 `.ts`가 다시 내보내는 쪽이어도(빌드 전 소스) 그대로 잇는다: 두 후보를 모두 본다.
+  const swapped = { ...files, 'packages/sql/src/bridge.js': 'exports.decoy = 1;\n', 'packages/sql/src/bridge.ts': "export { list } from '../../../tools/list';\n" };
+  assert.deepEqual(usageLines(swapped), ['db.order dyn']);
+  // 어느 후보도 패키지 밖 함수로 이어지지 않거나 건너오는 import가 없으면 가져온 생성 클라이언트의 스키마다.
+  assert.deepEqual(usageLines({ ...files, 'packages/sql/src/bridge.js': 'exports.decoy = 1;\n' }), ['Order', 'Order.id']);
+  assert.deepEqual(usageLines({ ...files, 'packages/pg/src/main.ts': own }), ['Order', 'Order.id']);
+});

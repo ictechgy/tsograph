@@ -162,7 +162,9 @@ export class ScopeIsolation {
   observe(importer: string, specifier: string): void {
     this.components = undefined;
     const from = owningScope(this.scopes, importer);
-    const resolved = this.resolver.resolve(specifier, importer) ?? this.resolveThroughPackage(importer, specifier);
+    const direct = this.resolver.resolveCandidates(specifier, importer);
+    const candidates = direct.length > 0 ? direct : this.resolveThroughPackage(importer, specifier);
+    const resolved = candidates[0];
     const targets = this.targets(importer, specifier, resolved);
     let known = this.fileTargets.get(importer);
     if (known === undefined) this.fileTargets.set(importer, known = new Set());
@@ -177,7 +179,9 @@ export class ScopeIsolation {
       }
     }
     if (AMBIENT_CLIENT.test(specifier)) this.ambient.add(importer);
-    this.join(importer, resolved ?? importer);
+    // 적힌 `.js`와 옆의 `.ts`가 함께 있으면 둘 다 잇는다: 어느 쪽이 돌든 그 파일이 다시 내보내는 함수가 가져간 쪽과 이어진다.
+    this.join(importer, importer);
+    for (const candidate of candidates) this.join(importer, candidate);
   }
 
   /**
@@ -194,23 +198,26 @@ export class ScopeIsolation {
    * `src/list.js`와 `src/list.ts`가 함께 있을 때 늘 `list.ts`에 이어, 실제 진입점 `list.js`가 다시 내보내는 패키지 밖 함수가
    * 가져간 쪽과 이어지지 않았다(재검토 5차 H11).
    *
+   * `exports`가 없는 패키지의 하위 경로(`@fixture/sql/src/list.js`)는 상대 import와 같게 적힌 파일과 바꿔 찾은 파일을 모두 준다
+   * (재검토 6차 H11).
+   *
    * @param importer 가져오는 파일 절대 경로
    * @param specifier import 지정자
-   * @returns 소스 절대 경로, 풀지 못하면 undefined
+   * @returns 소스 절대 경로 목록, 풀지 못하면 비어 있다
    */
-  private resolveThroughPackage(importer: string, specifier: string): string | undefined {
+  private resolveThroughPackage(importer: string, specifier: string): string[] {
     for (const pkg of this.packages) {
       if (specifier !== pkg.name && !specifier.startsWith(`${pkg.name}/`)) continue;
       const subpath = `.${specifier.slice(pkg.name.length)}`;
       const target = 'exports' in pkg ? exportTarget(pkg.exports, subpath) : subpath;
       if (target === undefined) continue;
       const literal = 'exports' in pkg ? this.resolver.literalFile(`${pkg.directory}${target.slice(1)}`, importer) : undefined;
-      if (literal !== undefined) return literal === 'unscanned' ? undefined : literal;
+      if (literal !== undefined) return literal === 'unscanned' ? [] : [literal];
       const offset = relative(dirname(importer), `${pkg.directory}${target.slice(1)}`).split(sep).join('/');
-      const resolved = this.resolver.resolve(offset.startsWith('.') ? offset : `./${offset}`, importer);
-      if (resolved !== undefined) return resolved;
+      const resolved = this.resolver.resolveCandidates(offset.startsWith('.') ? offset : `./${offset}`, importer);
+      if (resolved.length > 0) return resolved;
     }
-    return undefined;
+    return [];
   }
 
   /**
