@@ -58,6 +58,11 @@ export interface ValueEnvironment {
   readonly writes: WriteIndex;
   /** 파일의 모듈 프레임 */
   moduleFrame(sourceFile: ts.SourceFile): Frame;
+  /**
+   * 속성 조회가 "객체까지는 찾았지만 그 속성의 값을 정하지 못함"으로 끝났음을 알린다(바뀔 수 있는 속성, 전개·계산된 키).
+   * 조회한 쪽이 결과를 변수에 옮겨 담아도 "모르는 값이 섞였다"는 사실을 잃지 않게 하려는 것이다.
+   */
+  noteUnsettledProperty?(): void;
 }
 
 /**
@@ -307,7 +312,7 @@ function isRewrittenMember(environment: ValueEnvironment, declaration: ts.Declar
  * @param name 찾는 속성 이름
  * @returns 달라질 수 있으면 true
  */
-function mayHaveChanged(environment: ValueEnvironment, node: ts.Expression, name: string): boolean {
+export function mayHaveChanged(environment: Pick<ValueEnvironment, 'checker' | 'writes'>, node: ts.Expression, name: string): boolean {
   const { writes, checker } = environment;
   if (ts.isIdentifier(node)) {
     const symbol = valueSymbolAt(checker, node);
@@ -333,13 +338,29 @@ function mayHaveChanged(environment: ValueEnvironment, node: ts.Expression, name
  * @returns 조회 결과
  */
 export function lookupProperty(environment: ValueEnvironment, expression: ts.Expression, name: string, frame: Frame, depth = 0): PropertyLookup {
+  const lookup = lookupPropertyValue(environment, expression, name, frame, depth);
+  if (depth === 0 && lookup.kind === 'unknown' && lookup.settled === true) environment.noteUnsettledProperty?.();
+  return lookup;
+}
+
+/**
+ * {@link lookupProperty}의 본체다(알림 없이 조회만 한다).
+ *
+ * @param environment 환경
+ * @param expression 객체 식
+ * @param name 속성 이름
+ * @param frame 프레임
+ * @param depth 추적 깊이
+ * @returns 조회 결과
+ */
+function lookupPropertyValue(environment: ValueEnvironment, expression: ts.Expression, name: string, frame: Frame, depth: number): PropertyLookup {
   if (depth > MAX_VALUE_DEPTH) return { kind: 'unknown' };
   const node = unwrap(expression);
   if (ts.isObjectLiteralExpression(node)) return objectProperty(node, name, frame);
   if (mayHaveChanged(environment, node, name)) return { kind: 'unknown', settled: true };
   const reference = referencedExpression(environment, node, frame);
   if (reference === undefined) return { kind: 'unknown' };
-  return lookupProperty(environment, reference.expression, name, reference.frame, depth + 1);
+  return lookupPropertyValue(environment, reference.expression, name, reference.frame, depth + 1);
 }
 
 /**

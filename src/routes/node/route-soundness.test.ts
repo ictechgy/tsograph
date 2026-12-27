@@ -439,8 +439,8 @@ test('다시 대입한 핸들러 이름은 초기값의 함수로 판단하지 �
     "let once; once = (q, s) => s.end(); app.use('/once', once);",
   ]));
   assert.deepEqual(factLines(document), ['ANY root /once optional #0 ci prefix', 'ANY root /once/{**} - #0 ci']);
-  // 두 등록(`/api`·`/held`)은 선언이 아니라 풀지 못한 값의 한계다(같은 문장은 한 줄로 합친다).
-  assert.equal(limitationsWith(document, 'route-coverage: 1 registration(s) of a value passed to use() that tsograph could not resolve').length, 1);
+  // 두 등록(`/api`·`/held`)은 선언이 아니라 풀지 못한 값의 한계다. 한 문장으로 세고 범위는 두 접두사의 합집합이다(재검토 2차 H12).
+  assert.deepEqual(limitationsWith(document, 'route-coverage: 2 registration(s) of a value passed to use() that tsograph could not resolve').map((entry) => entry.scope), [{ templatePrefixes: ['/api', '/held'] }]);
 });
 
 test('라우트 없이 mount와 미들웨어만 곱으로 느는 DAG는 방문 상한에서 멈추고 그 원인을 알린다', async () => {
@@ -469,4 +469,119 @@ test('깊이가 얕은 미들웨어 전용 mount DAG는 예전처럼 성공한�
   for (let level = 1; level <= 8; level++) lines.push(`const r${level} = express.Router(); r${level}.use('/a', r${level - 1}); r${level}.use('/b', r${level - 1});`);
   const document = await scanNodeProject(expressApp([...lines, "app.use('/v1', r8);"]));
   assert.deepEqual(factLines(document), []);
+});
+
+/** 404를 쓰지만 모든 응답이 404인지 증명하지 못한 use() 함수의 한계 앞부분이다. */
+const UNCLEAR_404 = 'registration(s) of a use() function that writes a 404 status on some paths';
+
+test('같은 원인의 범위 있는 한계 둘은 범위를 합치고, 범위 없는 등록이 섞일 때만 문서 전체 한계다', async () => {
+  // PR #64 재검토 2차 H12: `/a`와 `/b`에 한 번씩 등록하면 같은 문장 둘이 하나로 줄면서 스코프가 사라져, 무관한 `/z` 호출의
+  // 오류까지 경고로 낮아졌다. 합친 스코프는 `/a`·`/b`뿐이라 `/z`는 여전히 한계 밖이다.
+  const uncertain = "(q, s) => s.status(q.query.t ? 404 : 200).end()";
+  const two = await scanNodeProject(expressApp([`app.use('/a', ${uncertain});`, `app.use('/b', ${uncertain});`]));
+  assert.deepEqual(limitationsWith(two, 'route-coverage: ').map((entry) => [entry.text.includes(`2 ${UNCLEAR_404}`), entry.scope]), [[true, { templatePrefixes: ['/a', '/b'] }]]);
+  const scopes = two.limitationScopes ?? [];
+  assert.equal(scopes.some((scope) => (scope.templatePrefixes ?? []).some((prefix) => prefix === '/' || '/z'.startsWith(prefix))), false);
+  // 하나일 때는 예전과 같다.
+  const one = await scanNodeProject(expressApp([`app.use('/a', ${uncertain});`]));
+  assert.deepEqual(limitationsWith(one, 'route-coverage: ').map((entry) => entry.scope), [{ templatePrefixes: ['/a'] }]);
+  // 접두사를 모르는 등록이 섞이면 어디를 덮는지 증명하지 못하므로 문서 전체 한계다.
+  const mixed = await scanNodeProject(expressApp([`app.use('/a', ${uncertain});`, `app.use(process.env.PREFIX, ${uncertain});`]));
+  assert.deepEqual(limitationsWith(mixed, 'route-coverage: ').filter((entry) => entry.text.includes(UNCLEAR_404)).map((entry) => [entry.text.includes(`2 ${UNCLEAR_404}`), entry.scope]), [[true, undefined]]);
+});
+
+test('use() 함수의 404 판정은 응답 별칭과 응답을 돌려주는 메서드를 따라가고 res.locals는 응답 상태로 보지 않는다', async () => {
+  // PR #64 재검토 2차 H1: `const out = res; out.status(404).end()`는 항상 404인데 ANY `/`·`/{**}` 선언이 됐고,
+  // `res.locals.status = 404; res.json(res.locals)`(200)은 선언도 한계도 없이 빠졌다.
+  const document = await scanNodeProject(expressApp([
+    "app.use('/report', (q, res) => { res.locals.status = 404; res.json(res.locals); });",
+    "app.use('/ok', (q, res) => { const out = res; out.json({}); });",
+    "app.use('/typed', (q, res) => { const out = res; const typed = out.type('txt'); typed.status(404).send('no'); });",
+    "app.use('/fluent', (q, res) => res.type('txt').set('X-A', '1').status(404).send('no'));",
+    'app.use((q, res) => { const out = res; out.status(404).end(); });',
+  ]));
+  assert.deepEqual(factLines(document).map((line) => line.split(' ').slice(0, 3).join(' ')), ['ANY root /ok', 'ANY root /ok/{**}', 'ANY root /report', 'ANY root /report/{**}']);
+  assert.deepEqual(limitationsWith(document, 'route-coverage: '), []);
+
+  // 별칭이 응답 객체인지 증명하지 못하면(재대입·조건식·늦은 대입) 끝이 열린 선언 대신 그 접두사의 한계다.
+  const unproven = await scanNodeProject(expressApp([
+    "app.use('/re', (q, res) => { let out = res; out = q.other; out.status(404).end(); });",
+    "app.use('/cond', (q, res) => { const out = q.x ? res : q.other; out.status(404).end(); });",
+    "app.use('/late', (q, res) => { let out; out = res; out.status(404).end(); });",
+  ]));
+  assert.deepEqual(factLines(unproven), []);
+  assert.deepEqual(limitationsWith(unproven, 'route-coverage: ').map((entry) => [entry.text.includes(`3 ${UNCLEAR_404}`), entry.scope]), [[true, { templatePrefixes: ['/cond', '/late', '/re'] }]]);
+});
+
+test('조건 아래 블록의 var 대입은 블록 밖의 읽기를 확정하지 않는다', async () => {
+  // PR #64 재검토 2차 H2: `if (false) { var suffix; suffix = 'v2'; }` 뒤의 `/api/` + suffix는 실제 `/api/undefined`인데 `/api/v2`였다.
+  const document = await scanNodeProject(expressApp([
+    'const h = (req, res) => res.end();',
+    "if (false) { var suffix; suffix = 'v2'; }",
+    "app.get('/api/' + suffix, h);",
+    "try { var tried; tried = 'v3'; } catch {}",
+    "app.get('/try/' + tried, h);",
+    // 같은 문장 목록 안의 읽기와 함수 본문의 var는 그대로 읽는다.
+    "let early; early = 'v1'; app.get('/top/' + early, h);",
+    "function setup() { var inner; inner = 'v4'; app.get('/fn/' + inner, h); }",
+    'setup();',
+  ]));
+  assert.deepEqual(factLines(document).map((line) => line.split(' ').slice(0, 3).join(' ')), ['GET root /api/{dynamic}', 'GET root /fn/v4', 'GET root /top/v1', 'GET root /try/{dynamic}']);
+});
+
+test('여러 겹의 컨테이너에 담아 넘긴 객체를 구조 분해한 매개변수로 바꾸면 Fastify 옵션의 prefix를 확정하지 않는다', async () => {
+  // PR #64 재검토 2차 H2: `update({ root: { options: opts } })`가 `{ root: { options } }`로 받아 `options.prefix = '/new'`로
+  // 바꾸는데 한 겹만 벗겨 `/old/x`를 냈다(실제는 `/new/x`).
+  const scan = (lines: readonly string[]): Promise<NodeDocumentView> => scanNodeProject({
+    'package.json': packageJson({ fastify: '5.2.1' }),
+    'tsconfig.json': ambientTypesFreeConfig,
+    'src/app.js': ["const fastify = require('fastify');", 'const app = fastify();', "async function routes(instance) { instance.get('/x', async () => 1); }", "const opts = { prefix: '/old' };", ...lines, 'app.register(routes, opts);', 'module.exports = app;'].join('\n'),
+  });
+  for (const lines of [
+    ["function update({ root: { options } }) { options.prefix = '/new'; }", 'update({ root: { options: opts } });'],
+    ["function update([[options]]) { options.prefix = '/new'; }", 'update([[opts]]);'],
+    ["function update({ a: { b: { c } } }) { c.prefix = '/new'; }", 'update({ a: { b: { c: opts } } });'],
+    ["function update({ root }) { root.options.prefix = '/new'; }", 'update({ root: { options: opts } });'],
+    ["function update(box) { box.root.options.prefix = '/new'; }", 'update({ root: { options: opts } });'],
+  ]) {
+    const document = await scan(lines);
+    assert.equal(factLines(document).some((line) => line.includes('/old')), false, lines.join(' '));
+    assert.equal(document.facts.length > 0 && document.facts.every((fact) => fact.dynamic === true || fact.pathAnchor === 'base'), true, lines.join(' '));
+  }
+  // 읽기만 하는 도우미는 그대로 확정한다(과잉 보수 방지).
+  const readOnly = await scan(['function peek({ root: { options } }) { return options.prefix; }', 'peek({ root: { options: opts } });']);
+  assert.deepEqual(factLines(readOnly).map((line) => line.split(' ').slice(0, 3).join(' ')), ['GET root /old/x']);
+});
+
+test('바뀔 수 있는 속성에서 옮겨 담은 라우터·핸들러는 아는 후보로 확정하거나 범위를 좁히지 않는다', async () => {
+  // PR #64 재검토 2차 H3: `alias.r = b` 뒤 `const r = box.r; r.get('/ping', h)`는 선언도 한계도 없었고, `let r = a; r = box.r`는
+  // `/a/ping`만 범위여서 실제 200인 `/b/ping`이 isthmus 오류로 남았다.
+  const routers = ['const h = (req, res) => res.end();', 'const a = express.Router();', 'const b = express.Router();', "app.use('/a', a);", "app.use('/b', b);", 'const box = { r: a }; const alias = box; alias.r = b;'];
+  for (const lines of [
+    ["const r = box.r; r.get('/ping', h);"],
+    ["const r = box.r; const s = r; s.get('/ping', h);"],
+    ["const { r } = box; r.get('/ping', h);"],
+    ["let r = a; r = box.r; r.get('/ping', h);"],
+    ["const r = process.env.X ? box.r : a; r.get('/ping', h);"],
+  ]) {
+    const document = await scanNodeProject(expressApp([...routers, ...lines]));
+    assert.deepEqual(factLines(document), [], lines.join(' '));
+    const unscoped = limitationsWith(document, UNFOLLOWED_WRITE);
+    assert.deepEqual(unscoped.map((entry) => entry.scope), [undefined], lines.join(' '));
+  }
+  // 바뀌지 않는 속성에서 옮겨 담은 라우터는 그대로 확정한다.
+  const clean = await scanNodeProject(expressApp([...routers.slice(0, 5), 'const box = { r: a };', "const r = box.r; r.get('/ping', h);", "const { r: again } = box; again.get('/pong', h);"]));
+  assert.deepEqual(factLines(clean).map((line) => line.split(' ').slice(0, 3).join(' ')), ['GET root /a/ping', 'GET root /a/pong']);
+  assert.equal(limitationsWith(clean, UNFOLLOWED_WRITE).length, 0);
+
+  // 별칭으로 바꾼 핸들러 속성은 초기값의 종료 함수로 판단하지 않는다(직접 읽기와 옮겨 담은 읽기 모두).
+  const handlers = await scanNodeProject(expressApp([
+    'const held = { h: (q, s) => s.end() }; const other = held; other.h = (q, s, next) => next();',
+    "app.use('/held', held.h);",
+    "const copied = held.h; app.use('/copied', copied);",
+    'const kept = { h: (q, s) => s.end() };',
+    "app.use('/kept', kept.h);",
+  ]));
+  assert.deepEqual(factLines(handlers).map((line) => line.split(' ').slice(0, 3).join(' ')), ['ANY root /kept', 'ANY root /kept/{**}']);
+  assert.deepEqual(limitationsWith(handlers, 'route-coverage: 2 registration(s) of a value passed to use() that tsograph could not resolve').map((entry) => entry.scope), [{ templatePrefixes: ['/copied', '/held'] }]);
 });

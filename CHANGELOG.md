@@ -6,6 +6,7 @@
 
 4개 모델 병렬 감사(2026-12-26, `8b762d5` 기준)에서 확인된 결함을 고쳤다. 항목 끝의 괄호는 감사 보고서의 발견 번호다.
 그 수정본(`f967195`)의 재검토(Astra R1, 2026-12-26)에서 확인된 결함도 고쳤고, 그 항목은 괄호에 "재검토 H1"처럼 적었다.
+두 번째 재검토(Astra R2, 2026-12-27, `10975b8` 기준)의 항목은 "재검토 2차 H1"처럼 적었다.
 
 ### Security
 
@@ -28,6 +29,26 @@
 
 ### Fixed
 
+- routes: 같은 원인의 범위 있는 한계 둘이 하나로 줄면서 `limitationScopes`를 잃던 문제를 고쳤다(재검토 2차 H12, 회귀).
+  `app.use('/a', f)`와 `app.use('/b', f)`(f는 404일 수도 있는 함수)가 같은 문장 "1 registration(s) …" 둘을 만들었고, 문서
+  조립이 스코프가 다른 같은 문장을 스코프 없는 한 줄로 합쳐 무관한 `fetch('/z')`의 오류까지 경고로 낮췄다. 이제 제공 경로
+  한계는 (종류, 설명)마다 한 문장으로 세고("2 registration(s) …") 스코프는 접두사·method의 합집합이다. 문서 조립도 같은 문장의
+  스코프를 합치며, 스코프를 증명하지 못한 항목이 하나라도 섞였을 때만 문서 전체 한계로 둔다.
+- routes(Express·Koa): `use()` 함수의 404 판정이 응답 별칭을 놓치고 `res.locals`를 응답으로 읽던 문제를 고쳤다(재검토 2차 H1,
+  회귀). `app.use((q, res) => { const out = res; out.status(404).end(); })`는 항상 404인데 `ANY /`·`/{**}` 선언이 됐고,
+  `app.use('/report', (q, res) => { res.locals.status = 404; res.json(res.locals); })`(200)은 선언도 한계도 없이 빠졌다. 이제
+  응답 객체는 매개변수 자신, 다시 대입하지 않는 지역 별칭, 응답을 돌려주는 메서드의 결과, Koa의 `ctx.response`·`ctx.res`뿐이다.
+  응답 객체가 증명하지 못하는 곳(재대입하는 변수·조건식)으로 넘어갔고 본문에 404 쓰기 모양이 있으면 `route-coverage:`다.
+- routes·schema: 조건 아래 블록의 `var` 대입과 여러 겹 컨테이너의 구조 분해를 놓치던 문제를 고쳤다(재검토 2차 H2).
+  `if (false) { var suffix; suffix = 'v2'; } app.get('/api/' + suffix, h)`가 `/api/v2`를, `function update({ root: { options } })
+  { options.prefix = '/new'; } update({ root: { options: opts } }); app.register(routes, opts)`가 `/old/x`를 냈다(실제
+  `/api/undefined`·`/new/x`). 이제 한 번만 대입한 변수의 값은 읽는 자리가 선언·대입의 문장 목록 안일 때만 쓰고, 쓰기 색인은
+  담은 깊이를 겹마다 세어 구조 분해가 벗긴 만큼만 원본으로 본다. `pgTable(opts.name, …)`도 같은 색인을 쓴다.
+- routes(Express 등): 바뀔 수 있는 속성에서 옮겨 담은 라우터·핸들러를 아는 후보로 확정하던 문제를 고쳤다(재검토 2차 H3).
+  `const box = { r: a }; const alias = box; alias.r = b;` 뒤의 `const r = box.r; r.get('/ping', h)`는 선언도 한계도 없었고,
+  `let r = a; r = box.r`는 `/a/ping`만 한계 범위여서 실제 200인 `/b/ping`이 오류로 남았다. 이제 대상 목록과 함께 "값을 정하지
+  못한 속성이 섞였다"는 표시를 변수 초기값·대입·인자·구조 분해 선언 너머로 옮기고, 표시가 있으면 그 등록을 범위 없는
+  `route-coverage:`로 알린다. `alias.h = (q, s, next) => next()`로 바꾼 `box.h`도 초기값의 종료 함수로 판단하지 않는다.
 - routes(Express·Koa): `use()` 함수의 404 판정이 응답이 아닌 값의 `.status = 404`를 응답으로 읽고, 늘 404로 끝나는 함수를
   라우트로 내던 문제를 고쳤다(재검토 H1). `app.use((req, res) => { res.status(404); res.send(x ? 'a' : 'b'); })`가 `ANY /`와
   `ANY /{**}`로 나왔고, `app.use((req, res) => { const row = {}; row.status = 404; res.json(row); })`는 사실이 없었다. 이제 응답

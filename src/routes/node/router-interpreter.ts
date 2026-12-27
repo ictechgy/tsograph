@@ -171,6 +171,13 @@ class RouterInterpreter implements InterpreterContext {
   private readonly events: RouterEvent[] = [];
   private readonly targetCache = new Map<ts.Node, Map<string, readonly RouterTarget[]>>();
   private readonly resolving = new Set<string>();
+  /**
+   * 지금 풀고 있는 라우터 대상에 "값을 정하지 못한 속성"이 섞였는지다. 바뀔 수 있는 속성(`alias.r = b` 뒤의 `box.r`)을 읽으면
+   * 선다. 대상 목록은 변수 초기값·대입·인자를 거치며 옮겨지므로, 목록과 따로 이 표시를 함께 옮긴다.
+   */
+  private unknownTarget = false;
+  /** 대상 캐시의 항목 중 모르는 값이 섞인 것(식 → 프레임 id)이다. */
+  private readonly unknownTargetCache = new Map<ts.Node, Set<string>>();
   private readonly callFrames = new Map<string, Frame>();
   private readonly interpretedFunctions = new Set<ts.Node>();
   private readonly activeFunctions = new Set<ts.Node>();
@@ -408,11 +415,21 @@ class RouterInterpreter implements InterpreterContext {
     const node = unwrap(expression);
     let byFrame = this.targetCache.get(node);
     const cached = byFrame?.get(frame.id);
-    if (cached !== undefined) return cached;
+    if (cached !== undefined) {
+      if (this.unknownTargetCache.get(node)?.has(frame.id) === true) this.unknownTarget = true;
+      return cached;
+    }
     const key = `${frame.id}\u0000${node.pos}:${node.end}:${node.getSourceFile().fileName}`;
     if (this.resolving.has(key)) return [];
     this.resolving.add(key);
+    const outer = this.unknownTarget;
+    this.unknownTarget = false;
     const targets = this.computeTargets(node, frame);
+    if (this.unknownTarget) {
+      const frames = this.unknownTargetCache.get(node) ?? new Set<string>();
+      this.unknownTargetCache.set(node, frames.add(frame.id));
+    }
+    this.unknownTarget ||= outer;
     this.resolving.delete(key);
     if (byFrame === undefined) {
       byFrame = new Map();
@@ -499,8 +516,36 @@ class RouterInterpreter implements InterpreterContext {
   private declaredTargets(declaration: ts.Declaration, frame: Frame, read: ts.Node): readonly RouterTarget[] {
     if (ts.isSourceFile(declaration)) return this.moduleDefaultTargets(declaration);
     if (ts.isParameter(declaration)) return this.opaqueTargets(declaration);
+    if (ts.isBindingElement(declaration)) return this.destructuredTargets(declaration, frame);
     const value = declarationValue(this, declaration, frame, read);
     return value === undefined ? [] : this.resolveTargets(value.expression, value.frame);
+  }
+
+  /**
+   * 변수 선언의 객체 구조 분해 원소(`const { r } = box`)가 가리키는 대상이다. 원본 객체의 그 속성을 읽는 것과 같다. 속성이
+   * 바뀔 수 있으면 조회가 "정하지 못함"을 알려 그 위의 등록이 범위 없는 한계가 된다.
+   *
+   * @param element 구조 분해 원소
+   * @param frame 프레임
+   * @returns 대상 목록
+   */
+  private destructuredTargets(element: ts.BindingElement, frame: Frame): readonly RouterTarget[] {
+    const pattern = element.parent;
+    const declaration = pattern.parent;
+    const key = element.propertyName ?? element.name;
+    if (!ts.isObjectBindingPattern(pattern) || !ts.isVariableDeclaration(declaration) || declaration.initializer === undefined) return [];
+    if (element.dotDotDotToken !== undefined || !(ts.isIdentifier(key) || ts.isStringLiteralLike(key))) return [];
+    const evaluation = frameForDeclaration(this, declaration, frame);
+    if (evaluation === undefined) return [];
+    const lookup = lookupProperty(this, declaration.initializer, key.text, evaluation);
+    return lookup.kind === 'found' ? this.resolveTargets(lookup.expression, lookup.frame) : [];
+  }
+
+  /**
+   * 속성 조회가 값을 정하지 못했음을 적는다({@link ValueEnvironment.noteUnsettledProperty}).
+   */
+  noteUnsettledProperty(): void {
+    this.unknownTarget = true;
   }
 
   /**
@@ -880,7 +925,10 @@ class RouterInterpreter implements InterpreterContext {
     this.callFrames.set(key, callFrame);
     this.interpretedFunctions.add(fn);
     this.activeFunctions.add(fn);
+    // 본문을 걷는 동안의 조회(경로·옵션의 속성)는 지금 풀고 있는 대상과 무관하다. 표시가 새지 않게 되돌린다.
+    const unknownTarget = this.unknownTarget;
     this.walkFunctionBody(fn, callFrame);
+    this.unknownTarget = unknownTarget;
     this.activeFunctions.delete(fn);
     return callFrame;
   }
@@ -1067,7 +1115,12 @@ class RouterInterpreter implements InterpreterContext {
     const member = memberNameOf(call.expression);
     if (member !== undefined && this.memberNames.has(member)) {
       const receivers = this.resolveTargets(receiverOf(call.expression)!, frame);
-      if (receivers.length === 0 && looksLikeRouteRegistration(call) && this.hasUnfollowedWrite(receiverOf(call.expression)!, frame)) this.unfollowedWriteRouters.add(call);
+      // 수신자를 푸는 길에 값을 정하지 못한 속성이 있었으면(`const r = box.r`, `r = box.r`, `const { r } = box`), 아는 후보가
+      // 있어도 그 후보의 경로만으로는 실제 라우터를 덮지 못한다. 예전에는 표시가 변수 하나를 건너면 사라져, 선언도 한계도 없이
+      // 빠지거나 아는 후보(`/a/ping`)만 범위가 됐다(재검토 2차 H3).
+      const unknownTarget = this.takeUnknownTarget(receiverOf(call.expression)!, frame);
+      if (unknownTarget && (receivers.length > 0 || looksLikeRouteRegistration(call))) this.unfollowedWriteRouters.add(call);
+      else if (receivers.length === 0 && looksLikeRouteRegistration(call) && this.hasUnfollowedWrite(receiverOf(call.expression)!, frame)) this.unfollowedWriteRouters.add(call);
       if (receivers.length > 0) {
         for (const receiver of receivers) this.adapterOf(receiver).record(receiver, member, call, this.site(call, frame, conditional || receiver.conditional === true), this);
         return;
@@ -1089,6 +1142,17 @@ class RouterInterpreter implements InterpreterContext {
     // (같은 이름의 프로젝트 메서드로 풀리면 센다).
     const routerApi = fn === undefined && member !== undefined && this.memberNames.has(member);
     if (!routerApi && (fn !== undefined || !this.isExternalCallee(call.expression)) && this.passesRouter(call, frame)) this.unfollowedRouterCalls.add(call);
+  }
+
+  /**
+   * 방금 푼 식의 대상에 값을 정하지 못한 속성이 섞였는지 캐시에서 읽는다.
+   *
+   * @param expression 방금 `resolveTargets`로 푼 식
+   * @param frame 프레임
+   * @returns 섞였으면 true
+   */
+  private takeUnknownTarget(expression: ts.Expression, frame: Frame): boolean {
+    return this.unknownTargetCache.get(unwrap(expression))?.has(frame.id) === true;
   }
 
   /**

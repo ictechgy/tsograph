@@ -83,6 +83,31 @@ type AliasKind =
 interface AliasSource {
   readonly key: ts.Node;
   readonly kind: AliasKind;
+  /** `inside`일 때 원본이 몇 겹 안에 담겼는지다(`{ a: o }`는 1, `{ root: { a: o } }`는 2). 없으면 1이다. */
+  readonly depth?: number;
+}
+
+/**
+ * 원본을 한 겹 더 담은 관계를 만든다. 이미 담긴 원본은 깊이가 하나 는다.
+ *
+ * @param source 원본
+ * @returns 한 겹 더 담은 원본
+ */
+function wrapped(source: AliasSource): AliasSource {
+  return { key: source.key, kind: 'inside', depth: source.kind === 'inside' ? (source.depth ?? 1) + 1 : 1 };
+}
+
+/**
+ * 구조 분해로 한 겹 벗긴 관계를 만든다. 한 겹 안에 담긴 원본은 원본 자신이고, 더 깊이 담긴 원본은 한 겹 덜 담긴 것이며,
+ * 그 밖에는 원본의 일부다.
+ *
+ * @param source 원본
+ * @returns 한 겹 벗긴 원본
+ */
+function unwrapped(source: AliasSource): AliasSource {
+  if (source.kind !== 'inside') return { key: source.key, kind: 'part' };
+  const depth = source.depth ?? 1;
+  return depth <= 1 ? { key: source.key, kind: 'same' } : { key: source.key, kind: 'inside', depth: depth - 1 };
 }
 
 /** 객체 하나의 변형 상태다. */
@@ -239,7 +264,25 @@ function soleAssignmentOf(checker: ts.TypeChecker, symbol: ts.Symbol, writes: Sy
   const assignment = writes.assignments[0]!;
   if (!ts.isVariableStatement(statement) || !ts.isExpressionStatement(assignment.parent)) return undefined;
   if (assignment.parent.parent !== statement.parent) return undefined;
+  if (read !== undefined && !dominatesRead(statement.parent, read)) return undefined;
   return read === undefined || runsBefore(assignment, read) ? assignment.right : undefined;
+}
+
+/**
+ * 선언과 대입이 놓인 문장 목록이 읽는 자리를 품는지 본다. `var`는 블록 밖에서도 읽을 수 있어서, `if (flag) { var s; s = 'v2'; }`
+ * 뒤의 읽기는 그 대입을 거쳤다고 볼 수 없다(예전에는 같은 함수 안에서 대입이 앞에 있기만 하면 그 값으로 확정했다 — 재검토 2차
+ * H2). 다른 파일의 읽기는 대입이 모듈 최상위 문장일 때만 거친다.
+ *
+ * @param block 선언과 대입의 부모(블록·소스 파일·case 절)
+ * @param read 읽는 자리
+ * @returns 읽기가 그 문장 목록 안이면 true
+ */
+function dominatesRead(block: ts.Node, read: ts.Node): boolean {
+  if (ts.isSourceFile(block)) return true;
+  if (read.getSourceFile() !== block.getSourceFile()) return false;
+  // 함수 본문은 그 함수 안의 모든 읽기를 품는다. 그 밖의 블록은 조건·반복·try 아래일 수 있으므로 읽기가 블록 안에 있어야 한다.
+  for (let current: ts.Node | undefined = read; current !== undefined; current = current.parent) if (current === block) return true;
+  return false;
 }
 
 /**
@@ -373,7 +416,7 @@ class WriteCollector {
       const key = root === undefined ? undefined : this.keyAt(root);
       const owner = isThis ? thisContainer(node) : key;
       if (depth === 1 && owner !== undefined) this.memberWrite(owner, name);
-      if (key !== undefined && assignment !== undefined) this.alias(key, this.sources(assignment.right, 0).map((source) => ({ key: source.key, kind: 'inside' as const })));
+      if (key !== undefined && assignment !== undefined) this.alias(key, this.sources(assignment.right, 0).map(wrapped));
       return;
     }
     if (ts.isObjectLiteralExpression(node)) {
@@ -523,7 +566,7 @@ class WriteCollector {
    * @param rest 남은 인자
    */
   private restArguments(parameter: ts.ParameterDeclaration, rest: readonly ts.Expression[]): void {
-    const inside = rest.flatMap((argument) => this.sources(ts.isSpreadElement(argument) ? argument.expression : argument, 0)).map((source) => ({ key: source.key, kind: 'inside' as const }));
+    const inside = rest.flatMap((argument) => this.sources(ts.isSpreadElement(argument) ? argument.expression : argument, 0)).map(wrapped);
     this.bind(parameter.name, inside);
   }
 
@@ -595,6 +638,8 @@ class WriteCollector {
    * 선언 이름(식별자·구조 분해 패턴)을 원본에 별칭으로 묶는다. 패턴의 원소는 원본의 일부다. 다만 원본을 **담은** 값
    * (`{ options: opts }`, `[opts]`)을 구조 분해하면 원소가 원본 자신일 수 있으므로 같은 객체로 묶는다 — 그래야
    * `function update({ options }) { options.prefix = …; }`에 `update({ options: opts })`로 넘긴 `opts`의 자기 속성 쓰기가 전파된다.
+   * 담은 깊이는 겹마다 하나씩 벗긴다: `update({ root: { options: opts } })`를 `{ root: { options } }`로 받으면 `options`가
+   * `opts` 자신이다(예전에는 한 겹만 벗겨 두 겹째부터 "일부"가 됐고, `options.prefix = …`가 `opts`의 안쪽 변경으로만 남았다).
    *
    * @param name 선언 이름
    * @param sources 원본 목록
@@ -606,7 +651,7 @@ class WriteCollector {
       if (key !== undefined) this.alias(key, sources);
       return;
     }
-    const parts = sources.map((source): AliasSource => ({ key: source.key, kind: source.kind === 'inside' ? 'same' : 'part' }));
+    const parts = sources.map(unwrapped);
     for (const element of name.elements) {
       if (!ts.isOmittedExpression(element)) this.bind(element.name, parts);
     }
@@ -633,7 +678,11 @@ class WriteCollector {
    * @returns 원본 목록
    */
   private sources(expression: ts.Expression, depth: number): AliasSource[] {
-    if (depth > 8) return [];
+    if (depth > 8) {
+      // 더 들어가지 않는다. 그 안의 바인딩이 몇 겹에 담겼는지 잃으므로, 어느 속성이든 바뀔 수 있다고 적어 초기값으로 접지 않게 한다.
+      this.mutateContained(expression);
+      return [];
+    }
     const node = skipOuter(expression);
     if (ts.isIdentifier(node)) {
       const key = this.keyAt(node);
@@ -646,7 +695,8 @@ class WriteCollector {
     }
     if (ts.isConditionalExpression(node)) return [...this.sources(node.whenTrue, depth + 1), ...this.sources(node.whenFalse, depth + 1)];
     if (ts.isBinaryExpression(node) && isValueJoin(node.operatorToken.kind)) return [...this.sources(node.left, depth + 1), ...this.sources(node.right, depth + 1)];
-    const contained = (child: ts.Expression, kind: AliasKind): AliasSource[] => this.sources(child, depth + 1).map((source) => ({ key: source.key, kind }));
+    const contained = (child: ts.Expression, kind: 'inside' | 'copy'): AliasSource[] =>
+      this.sources(child, depth + 1).map((source): AliasSource => (kind === 'inside' ? wrapped(source) : { key: source.key, kind }));
     if (ts.isArrayLiteralExpression(node)) {
       return node.elements.flatMap((element) => (ts.isOmittedExpression(element) ? [] : contained(ts.isSpreadElement(element) ? element.expression : element, 'inside')));
     }
@@ -660,6 +710,25 @@ class WriteCollector {
       });
     }
     return [];
+  }
+
+  /**
+   * 깊이 상한을 넘겨 따라가지 않은 식 안의 모든 바인딩을 "어느 속성이든 바뀔 수 있음"으로 적는다.
+   *
+   * @param expression 따라가지 않은 식
+   */
+  private mutateContained(expression: ts.Node): void {
+    const visit = (node: ts.Node): void => {
+      if (ts.isFunctionLike(node)) return;
+      const key = ts.isIdentifier(node) ? this.keyAt(node) : undefined;
+      if (key !== undefined) {
+        const mutation = this.mutation(key);
+        mutation.names = null;
+        mutation.deep = true;
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(expression);
   }
 
   /**

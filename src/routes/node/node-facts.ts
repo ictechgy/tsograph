@@ -377,23 +377,26 @@ function tallyLimitations(tally: Tally, registrationOrder: boolean): LimitationE
 }
 
 /**
- * 제공 경로 한계를 만든다. 같은 (접두사, 설명, 스코프)는 한 문장으로 센다.
+ * 제공 경로 한계를 만든다. 같은 (종류, 설명)은 한 문장으로 세고 스코프는 합집합으로 묶는다.
+ *
+ * 예전에는 스코프가 다르면 따로 세어, `/a`와 `/b`에 한 번씩 등록한 같은 원인이 "1 registration(s) …"이라는 같은 문장 둘이
+ * 됐다. 문서 조립이 같은 문장을 하나로 줄이면서 스코프를 버려, `/a`·`/b`로 좁혀야 할 한계가 문서 전체에 걸렸고 무관한
+ * `/z` 호출의 오류까지 경고로 낮췄다(재검토 2차 H12). 이제 스코프가 있는 등록끼리는 접두사·method를 합치고 건수를 더한다.
+ * 스코프를 증명하지 못한 등록이 하나라도 섞였을 때만 문서 전체 한계다.
  *
  * @param provided 제공 경로 목록
  * @returns 한계 목록
  */
 function providedLimitations(provided: readonly FlatProvided[]): LimitationEntry[] {
-  const grouped = new Map<string, { entry: FlatProvided; count: number }>();
+  const grouped = new Map<string, { readonly entry: FlatProvided; readonly scope: ScopeAccumulator }>();
   for (const entry of provided) {
-    const key = JSON.stringify([entry.prefixKind, entry.description, entry.scope ?? null]);
-    const existing = grouped.get(key);
-    if (existing === undefined) grouped.set(key, { entry, count: 1 });
-    else existing.count += 1;
+    const key = JSON.stringify([entry.prefixKind, entry.description]);
+    const group = grouped.get(key) ?? { entry, scope: new ScopeAccumulator() };
+    grouped.set(key, group);
+    group.scope.add(entry.scope === undefined ? undefined : { templatePrefixes: entry.scope.templatePrefixes }, entry.scope?.methods);
   }
-  return [...grouped.values()].map(({ entry, count }) => {
-    const text = `${entry.prefixKind}: ${count} registration(s) of ${entry.description} can answer requests that have no route declaration in the project`;
-    return entry.scope === undefined ? { text } : { text, range: { templatePrefixes: entry.scope.templatePrefixes, ...(entry.scope.methods === undefined ? {} : { methods: entry.scope.methods }) } };
-  });
+  return [...grouped.values()].map(({ entry, scope }) =>
+    scope.entry(`${entry.prefixKind}: ${scope.count} registration(s) of ${entry.description} can answer requests that have no route declaration in the project`));
 }
 
 /**

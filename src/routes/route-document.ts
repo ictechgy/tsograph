@@ -110,7 +110,7 @@ interface BasePathDecision {
 type LimitationRange = Omit<HttpLimitationScope, 'limitationIndex'>;
 
 /** limitation 문장 하나와, 상한을 증명했으면 그 범위다. */
-interface LimitationEntry {
+export interface LimitationEntry {
   readonly text: string;
   readonly range?: LimitationRange;
 }
@@ -357,25 +357,58 @@ function buildLimitations(input: NextDocumentPart, decision: BasePathDecision): 
 }
 
 /**
- * limitation 항목을 정렬해 문장과 스코프로 나눈다. 같은 문장은 하나로 줄인다(스코프가 다르면 스코프 없는 쪽이 이긴다).
+ * limitation 항목을 정렬해 문장과 스코프로 나눈다. 같은 문장은 {@link mergeLimitationEntries}로 하나로 줄인다.
  *
  * @param unsorted limitation 항목
  * @returns 정렬한 limitation 목록과 스코프
  */
 function assembleLimitations(unsorted: readonly LimitationEntry[]): Pick<RouteDeclDocument, 'limitations' | 'limitationScopes'> {
-  const byText = new Map<string, LimitationEntry>();
   // `--respect-gitignore`의 선택 설명은 색인을 만들기 전에 넣는다. 조립 뒤에 문장을 끼워 넣으면 정렬 위치가 밀려
   // 스코프의 `limitationIndex`가 다른 문장을 가리키고, 원래 문장은 스코프 없는 전역 한계가 된다.
   const selection = gitignoreSelectionLimitation();
-  for (const entry of selection === undefined ? unsorted : [...unsorted, { text: selection }]) {
-    const existing = byText.get(entry.text);
-    byText.set(entry.text, existing === undefined || (existing.range !== undefined && JSON.stringify(existing.range) === JSON.stringify(entry.range)) ? entry : { text: entry.text });
-  }
-  const entries = [...byText.values()].sort((left, right) => compareStrings(left.text, right.text));
+  const entries = mergeLimitationEntries(selection === undefined ? unsorted : [...unsorted, { text: selection }]).sort((left, right) => compareStrings(left.text, right.text));
   const limitationScopes = entries.flatMap((entry, limitationIndex) => scopeOf(entry, limitationIndex));
   return {
     limitations: entries.map((entry) => entry.text),
     ...(limitationScopes.length === 0 ? {} : { limitationScopes }),
+  };
+}
+
+/**
+ * 같은 문장의 limitation 항목을 하나로 줄인다: 모두 스코프가 있으면 스코프를 합집합으로 묶고, 하나라도 스코프가 없으면
+ * (문서 전체 한계) 스코프 없는 항목이 된다. 예전에는 스코프가 서로 다르기만 해도 스코프를 버려, 좁은 한계 둘이 문서 전체
+ * 한계 하나가 됐다(재검토 2차 H12).
+ *
+ * @param entries limitation 항목
+ * @returns 문장마다 하나인 항목(처음 나온 순서)
+ */
+export function mergeLimitationEntries(entries: readonly LimitationEntry[]): LimitationEntry[] {
+  const byText = new Map<string, LimitationEntry>();
+  for (const entry of entries) {
+    const existing = byText.get(entry.text);
+    if (existing === undefined) byText.set(entry.text, entry);
+    else byText.set(entry.text, existing.range === undefined || entry.range === undefined ? { text: entry.text } : { text: entry.text, range: mergeRanges(existing.range, entry.range) });
+  }
+  return [...byText.values()];
+}
+
+/**
+ * 같은 문장의 두 범위를 합집합으로 묶는다. method는 한쪽이라도 모든 method면 모든 method다.
+ *
+ * @param left 범위
+ * @param right 범위
+ * @returns 두 범위를 모두 덮는 범위
+ */
+function mergeRanges(left: LimitationRange, right: LimitationRange): LimitationRange {
+  const union = <T extends string>(a: readonly T[] | undefined, b: readonly T[] | undefined): T[] => [...new Set([...(a ?? []), ...(b ?? [])])].sort(compareStrings);
+  const templates = union(left.templates, right.templates);
+  const templatePrefixes = union(left.templatePrefixes, right.templatePrefixes);
+  const templateSuffixes = union(left.templateSuffixes, right.templateSuffixes);
+  return {
+    ...(templates.length === 0 ? {} : { templates }),
+    ...(templatePrefixes.length === 0 ? {} : { templatePrefixes }),
+    ...(templateSuffixes.length === 0 ? {} : { templateSuffixes }),
+    ...(left.methods === undefined || right.methods === undefined ? {} : { methods: union(left.methods, right.methods) }),
   };
 }
 

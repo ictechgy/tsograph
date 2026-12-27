@@ -8,7 +8,10 @@
  *
  * - 상태 쓰기는 응답 매개변수에서 시작한 수신자에만 있다: `res.status(n)`·`res.sendStatus(n)`·`res.writeHead(n)`·
  *   `res.statusCode = n`·`res.redirect(…)`, Koa의 `ctx.status = n`·`ctx.response.status = n`·`ctx.throw(n)`·`ctx.redirect(…)`.
- *   이름만 `status`인 다른 객체(`row.status = 404`)는 응답 상태가 아니다.
+ *   이름만 `status`인 다른 객체(`row.status = 404`)와 응답 객체의 하위 객체(`res.locals.status = 404`)는 응답 상태가 아니다.
+ * - 응답 객체는 매개변수 자신, 그 매개변수로 초기화하고 다시 대입하지 않는 지역 변수(`const out = res`), 응답 객체를 돌려주는
+ *   메서드의 결과(`res.type('txt')`, `res.set(…)`), Koa의 `ctx.response`·`ctx.res`다. 그 밖으로 응답 객체가 넘어갔는데 본문에
+ *   404 쓰기 모양이 있으면 누가 쓰는지 증명하지 못한 것이라 미확정이다.
  * - `.send(cond ? 'a' : 'b')`처럼 본문 값을 고르는 갈래는 상태를 바꾸지 않는다. 갈래 안에 상태 쓰기가 있을 때만 경로가 갈린다.
  *
  * 판정은 셋이다. 모든 종료 경로의 상태가 404면 `not-found`, 404를 쓰지 않거나 다른 상태로 끝나는 경로가 분명히 있으면
@@ -33,6 +36,13 @@ const OTHER = 4;
 const STATUS_CALLS: ReadonlySet<string> = new Set(['status', 'sendStatus', 'writeHead', 'throw']);
 /** 대입으로 상태를 정하는 속성이다. */
 const STATUS_PROPERTIES: ReadonlySet<string> = new Set(['status', 'statusCode']);
+/** 응답 객체 자신을 돌려주는 메서드다(Express 5 `response.js`의 `return this`, Node `writeHead`). */
+const FLUENT_CALLS: ReadonlySet<string> = new Set([
+  'status', 'type', 'contentType', 'set', 'header', 'append', 'cookie', 'clearCookie', 'links', 'location', 'vary', 'attachment',
+  'format', 'send', 'json', 'jsonp', 'sendStatus', 'writeHead',
+]);
+/** 응답 객체에서 또 다른 응답 객체로 가는 속성이다(Koa `ctx.response`, 그 아래 Node 응답 `ctx.res`). */
+const RESPONSE_PROPERTIES: ReadonlySet<string> = new Set(['response', 'res']);
 
 /**
  * 함수가 응답 매개변수에 쓰는 상태로 "찾지 못함" 처리기인지 판정한다.
@@ -50,7 +60,88 @@ export function classifyFallback(fn: ts.SignatureDeclaration, responseIndex: num
   // 응답 객체를 이름으로 받지 않으면(구조 분해·나머지 매개변수·매개변수 없음) 상태 쓰기를 따라갈 수 없다. 404 쓰기 모양이
   // 있으면 미확정이다.
   if (response === undefined || !ts.isIdentifier(response)) return mentionsNotFoundWrite(body) ? 'unclear' : 'responds';
-  return new StatusFlow(response.text).verdict(body);
+  return new StatusFlow(response.text, responseAliases(body, response.text)).verdict(body);
+}
+
+/**
+ * 응답 객체를 가리키는 지역 이름을 모은다: 매개변수 자신과, 응답 객체로 초기화하고 다시 대입하지 않는 변수다
+ * (`const out = res`, `const typed = out.type('txt')`). 본문에서 다시 대입하거나 두 번 선언한 이름은 넣지 않는다 — 그 이름이
+ * 언제 응답 객체인지 증명하지 못한다.
+ *
+ * @param body 함수 본문
+ * @param response 응답 매개변수 이름
+ * @returns 응답 객체를 가리키는 이름
+ */
+function responseAliases(body: ts.Node, response: string): Set<string> {
+  const declarations: ts.VariableDeclaration[] = [];
+  const declared = new Map<string, number>();
+  const unstable = new Set<string>();
+  const visit = (node: ts.Node): void => {
+    if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name)) {
+      declarations.push(node);
+      declared.set(node.name.text, (declared.get(node.name.text) ?? 0) + 1);
+    } else if (ts.isParameter(node) || ts.isBindingElement(node)) {
+      if (ts.isIdentifier(node.name)) unstable.add(node.name.text);
+    } else if (ts.isBinaryExpression(node) && node.operatorToken.kind >= ts.SyntaxKind.FirstAssignment && node.operatorToken.kind <= ts.SyntaxKind.LastAssignment) {
+      collectAssignedNames(node.left, unstable);
+    } else if ((ts.isForOfStatement(node) || ts.isForInStatement(node)) && !ts.isVariableDeclarationList(node.initializer)) {
+      collectAssignedNames(node.initializer, unstable);
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(body);
+  const aliases = new Set<string>([response]);
+  for (let grew = true; grew; ) {
+    grew = false;
+    for (const declaration of declarations) {
+      const name = (declaration.name as ts.Identifier).text;
+      if (aliases.has(name) || unstable.has(name) || declared.get(name) !== 1 || declaration.initializer === undefined) continue;
+      if (!isResponseExpression(declaration.initializer, aliases)) continue;
+      aliases.add(name);
+      grew = true;
+    }
+  }
+  return aliases;
+}
+
+/**
+ * 대입 대상(구조 분해 패턴 포함)에 직접 나오는 식별자 이름을 모은다.
+ *
+ * @param target 대입의 왼쪽
+ * @param names 이름 집합(갱신된다)
+ */
+function collectAssignedNames(target: ts.Node, names: Set<string>): void {
+  const node = ts.isExpression(target) ? unwrap(target) : target;
+  if (ts.isIdentifier(node)) names.add(node.text);
+  else if (ts.isArrayLiteralExpression(node)) node.elements.forEach((element) => collectAssignedNames(ts.isSpreadElement(element) ? element.expression : element, names));
+  else if (ts.isObjectLiteralExpression(node)) {
+    for (const property of node.properties) {
+      if (ts.isShorthandPropertyAssignment(property)) names.add(property.name.text);
+      else if (ts.isPropertyAssignment(property)) collectAssignedNames(property.initializer, names);
+      else if (ts.isSpreadAssignment(property)) collectAssignedNames(property.expression, names);
+    }
+  } else if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken) collectAssignedNames(node.left, names);
+}
+
+/**
+ * 식이 응답 객체 자신인지 본다: 응답 이름, 응답 객체를 돌려주는 메서드의 결과(`res.type('txt')`), Koa의 `ctx.response`·`ctx.res`다.
+ * `res.locals`처럼 응답 객체에 달린 다른 객체는 응답 객체가 아니다.
+ *
+ * @param expression 식
+ * @param names 응답 객체를 가리키는 이름
+ * @returns 응답 객체면 true
+ */
+function isResponseExpression(expression: ts.Expression, names: ReadonlySet<string>): boolean {
+  let node: ts.Expression = unwrap(expression);
+  for (;;) {
+    if (ts.isIdentifier(node)) return names.has(node.text);
+    if (ts.isCallExpression(node)) {
+      const callee = unwrap(node.expression);
+      if (!ts.isPropertyAccessExpression(callee) || !FLUENT_CALLS.has(callee.name.text)) return false;
+      node = unwrap(callee.expression);
+    } else if (ts.isPropertyAccessExpression(node) && RESPONSE_PROPERTIES.has(node.name.text)) node = unwrap(node.expression);
+    else return false;
+  }
 }
 
 /**
@@ -140,10 +231,15 @@ class StatusFlow {
   private readonly jumps: JumpTarget[] = [];
   /** 판정하는 함수의 본문(안쪽 함수가 들어올 때 바깥에서 쓸 수 있는 상태를 구한다) */
   private root: ts.Node | undefined;
-  private readonly response: string;
+  /** 응답 객체를 가리키는 이름(매개변수와 다시 대입하지 않는 지역 별칭)이다. */
+  private readonly responses: ReadonlySet<string>;
 
-  constructor(response: string) {
-    this.response = response;
+  /**
+   * @param response 응답 매개변수 이름
+   * @param responses 응답 객체를 가리키는 이름(매개변수 포함)
+   */
+  constructor(response: string, responses: ReadonlySet<string> = new Set([response])) {
+    this.responses = responses;
   }
 
   /**
@@ -155,7 +251,9 @@ class StatusFlow {
   verdict(body: ts.Node): FallbackVerdict {
     this.root = body;
     this.runFunction(body, UNSET);
-    if (!this.notFoundWritten) return 'responds';
+    // 응답 객체가 따라가지 못하는 곳(재대입하는 변수, 조건식, 다른 함수)으로 넘어갔고 본문에 404 쓰기 모양이 있으면, 그 쓰기가
+    // 응답의 상태일 수 있다. 예전에는 `const out = res; out.status(404).end()`를 정상 응답으로 보고 끝이 열린 ANY를 냈다.
+    if (!this.notFoundWritten) return this.escaped && mentionsNotFoundWrite(body) ? 'unclear' : 'responds';
     if (this.escaped || this.unmodeled || this.exits === 0) return 'unclear';
     if (this.exits === NOT_FOUND) return 'not-found';
     // 404가 아닌 종료가 분명히 있으면 정상 응답도 하는 처리기다. 값이 갈리는 쓰기(`cond ? 404 : 200`)나, 응답을 안쪽 함수에
@@ -349,7 +447,7 @@ class StatusFlow {
     }
     const written = statusArgument(node);
     if (written !== undefined && this.isResponse(written.receiver)) return this.write(node, written.value, state);
-    if (ts.isIdentifier(node) && node.text === this.response && !isPropertyNamePosition(node)) return this.use(node, state);
+    if (ts.isIdentifier(node) && this.responses.has(node.text) && !isPropertyNamePosition(node)) return this.use(node, state);
     let current = state;
     ts.forEachChild(node, (child) => { current = this.expression(child, current); });
     return current;
@@ -384,8 +482,21 @@ class StatusFlow {
     this.touched = true;
     const parent = node.parent;
     const isReceiver = parent !== undefined && (ts.isPropertyAccessExpression(parent) || ts.isElementAccessExpression(parent)) && parent.expression === node;
-    if (!isReceiver) this.escaped = true;
+    if (!isReceiver && !this.declaresAlias(node)) this.escaped = true;
     return state;
+  }
+
+  /**
+   * 식별자가 응답 별칭 선언의 초기값(`const out = res`)이거나 그 선언의 이름인지 본다. 그 자리는 다른 곳으로 넘기는 것이 아니다.
+   *
+   * @param node 응답 이름 식별자
+   * @returns 별칭 선언의 일부면 true
+   */
+  private declaresAlias(node: ts.Identifier): boolean {
+    let current: ts.Node = node;
+    while (ts.isParenthesizedExpression(current.parent) || ts.isAsExpression(current.parent) || ts.isNonNullExpression(current.parent) || ts.isSatisfiesExpression(current.parent)) current = current.parent;
+    const parent = current.parent;
+    return ts.isVariableDeclaration(parent) && ts.isIdentifier(parent.name) && this.responses.has(parent.name.text);
   }
 
   /**
@@ -398,24 +509,20 @@ class StatusFlow {
    */
   private nestedFunction(node: ts.SignatureDeclaration, state: number): number {
     const body = (node as { body?: ts.Node }).body;
-    if (body === undefined || node.parameters.some((parameter) => bindsName(parameter.name, this.response))) return state;
+    if (body === undefined || node.parameters.some((parameter) => [...this.responses].some((name) => bindsName(parameter.name, name)))) return state;
     this.runFunction(body, state | this.writtenBits(this.root ?? body));
     return state;
   }
 
   /**
-   * 수신자가 응답 객체에서 시작하는지 본다(`res`, `res.type('txt')`, `ctx.response`).
+   * 수신자가 응답 객체 자신인지 본다(`res`, 별칭 `out`, `res.type('txt')`, `ctx.response`). 예전에는 응답 이름에서 시작하는
+   * 모든 속성 접근을 응답 객체로 봐서 `res.locals.status = 404`를 응답 상태 쓰기로 셌다.
    *
    * @param receiver 수신자 식
    * @returns 그렇다면 true
    */
   private isResponse(receiver: ts.Expression): boolean {
-    let node: ts.Expression = unwrap(receiver);
-    for (;;) {
-      if (ts.isIdentifier(node)) return node.text === this.response;
-      if (ts.isPropertyAccessExpression(node) || ts.isCallExpression(node)) node = unwrap(node.expression);
-      else return false;
-    }
+    return isResponseExpression(receiver, this.responses);
   }
 }
 
