@@ -127,3 +127,40 @@ test('Node 응답·이벤트 메서드로 이은 체인의 404도 응답 상태�
   ];
   for (const source of responds) assert.equal(verdictOf(source), 'responds', source);
 });
+
+test('헤더를 보낸 뒤의 상태 쓰기는 보낸 상태를 바꾸지 못하고, 전송 전의 계산한 호출은 404를 증명하지 못하게 한다', () => {
+  const notFound = [
+    // 체인은 안쪽부터 실행된다: end()가 404를 보낸 뒤의 status(200)은 헤더에 닿지 않는다.
+    '(q, res) => res.status(404).end().status(200)',
+    "(q, res) => res.status(404).send('no').status(200)",
+    "(q, res) => { res.status(404).json({}); res.statusCode = 200; }",
+    '(q, res) => { res.sendStatus(404); res.status(200); }',
+    '(q, res) => { res.writeHead(404); res.statusCode = 200; res.end(); }',
+    "(q, res) => { res.statusCode = 404; res.write('no'); res.statusCode = 200; res.end(); }",
+  ];
+  for (const source of notFound) assert.equal(verdictOf(source), 'not-found', source);
+  const responds = [
+    // 기본 상태로 보낸 뒤에 쓴 404는 응답 상태가 아니다.
+    '(q, res) => res.end().status(404)',
+    "(q, res) => { res.send('ok'); res.status(404); }",
+    "(q, res) => { res.json({}).status(404); }",
+    "(q, res) => { res.write('ok'); res.statusCode = 404; res.end(); }",
+    "(q, res) => { res.redirect('/login'); res.status(404); }",
+    '(q, res) => { res.sendStatus(200).status(404); }',
+  ];
+  for (const source of responds) assert.equal(verdictOf(source), 'responds', source);
+  const unclear = [
+    // 전송 전에 어느 멤버인지 모르는 호출·대입이 끼면 404를 다른 상태로 되돌릴 수 있다.
+    "(q, res) => res.setHeader('X-Mode', 'x').status(404)[k](200).end()",
+    '(q, res) => { res.status(404); res[k](200); res.end(); }',
+    '(q, res) => { res.status(404); res[k] = 200; res.end(); }',
+    '(q, res) => { res.status(404); res.status.call(res, 200); res.end(); }',
+    // 한 갈래만 먼저 보냈다면 뒤의 쓰기는 보내지 않은 갈래에만 닿는다.
+    "(q, res) => { if (q.a) res.end(); res.status(q.b ? 404 : 200); res.end(); }",
+  ];
+  for (const source of unclear) assert.equal(verdictOf(source), 'unclear', source);
+  // Koa의 redirect()는 상태만 정하고 보내지 않으므로 뒤에 쓴 404가 응답 상태다. Node 응답을 직접 끝내면 거기서 고정된다.
+  assert.equal(verdictOf("(ctx) => { ctx.redirect('/login'); ctx.status = 404; }", 0), 'not-found');
+  assert.equal(verdictOf('(ctx) => { ctx.res.end(); ctx.status = 404; }', 0), 'responds');
+  assert.equal(verdictOf('(ctx) => { ctx.status = 404; ctx.res.end(); ctx.status = 200; }', 0), 'not-found');
+});

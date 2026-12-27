@@ -720,3 +720,17 @@ test('구조 분해로 선언하고 다시 대입한 라우터는 초기값도 �
   assert.deepEqual(factLines(handlers).map((line) => line.split(' ').slice(0, 3).join(' ')), ['ANY root /kept', 'ANY root /kept/{**}']);
   assert.deepEqual(limitationsWith(handlers, 'route-coverage: 3 registration(s) of a value passed to use() that tsograph could not resolve').map((entry) => entry.scope), [{ templatePrefixes: ['/held', '/part', '/third'] }]);
 });
+
+test('헤더를 보낸 뒤에 쓴 상태와 전송 전의 계산한 호출을 실행 순서대로 따져 404 처리기를 가린다', async () => {
+  // PR #64 재검토 4차 H1: `res.status(404).end().status(200)`은 404를 보내는데 `ANY /{**}` 선언이 됐고, `res.end().status(404)`는
+  // 200을 보내는데 선언에서 빠졌다. `res.status(404)[k](200).end()`는 실제 200인데 한계 없이 빠졌다.
+  const document = await scanNodeProject(expressApp([
+    "app.get('/x', (q, res) => res.end());",
+    "app.use('/sent', (q, res) => res.end().status(404));",
+    "const k = 'status';",
+    "app.use('/computed', (q, res) => res.setHeader('X-Mode', 'x').status(404)[k](200).end());",
+    'app.use((q, res) => res.status(404).end().status(200));',
+  ]));
+  assert.deepEqual(factLines(document).map((line) => line.split(' ').slice(0, 3).join(' ')), ['ANY root /sent', 'ANY root /sent/{**}', 'GET root /x']);
+  assert.deepEqual(limitationsWith(document, 'route-coverage: ').map((entry) => [entry.text.includes(`1 ${UNCLEAR_404}`), entry.scope]), [[true, { templatePrefixes: ['/computed'] }]]);
+});

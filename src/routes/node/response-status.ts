@@ -14,6 +14,10 @@
  *   그 밖으로 응답 객체가 넘어갔는데 본문에 404 쓰기 모양이 있으면 누가 쓰는지 증명하지 못한 것이라 미확정이다. 무엇을
  *   돌려주는지 모르는 메서드의 결과(`res.custom().status(404)`), 계산한 키(`res[k](404)`), `.call`·`.apply`로 쓴 404도 같다.
  * - `.send(cond ? 'a' : 'b')`처럼 본문 값을 고르는 갈래는 상태를 바꾸지 않는다. 갈래 안에 상태 쓰기가 있을 때만 경로가 갈린다.
+ * - 헤더를 보내는 호출(`end`·`send`·`json`·`sendStatus`·`writeHead`·`write`·Express `redirect` 등)이 실행되면 그때의 상태가
+ *   **전송된 상태로 고정**된다. 체인은 안쪽 수신자부터 실행 순서대로 따라가므로 `res.status(404).end().status(200)`은 404로,
+ *   `res.end().status(404)`는 기본 상태로 응답한다. 전송 전에 계산한 키로 부른 호출(`res.status(404)[k](200)`)은 상태를 다시
+ *   쓸 수 있어 404를 증명하지 못한다.
  *
  * 판정은 셋이다. 모든 종료 경로의 상태가 404면 `not-found`, 404를 쓰지 않거나 다른 상태로 끝나는 경로가 분명히 있으면
  * `responds`, 404를 쓰지만 모든 경로가 그런지 증명하지 못하면 `unclear`다(호출자가 `route-coverage:`로 알린다).
@@ -32,6 +36,10 @@ const UNSET = 1;
 const NOT_FOUND = 2;
 /** 마지막으로 쓴 상태가 404가 아니거나 값을 모른다. */
 const OTHER = 4;
+/** 아직 헤더를 보내지 않은 상태 비트 전체다. */
+const PENDING = UNSET | NOT_FOUND | OTHER;
+/** 헤더를 보낸 뒤의 상태는 같은 비트를 이만큼 올려 둔다(뒤의 상태 쓰기가 바꾸지 못한다). */
+const SENT_SHIFT = 3;
 
 /** 인자로 상태를 정하는 멤버다. */
 const STATUS_CALLS: ReadonlySet<string> = new Set(['status', 'sendStatus', 'writeHead', 'throw']);
@@ -52,6 +60,15 @@ const FLUENT_CALLS: ReadonlySet<string> = new Set([
 const VALUE_CALLS: ReadonlySet<string> = new Set([
   'get', 'getHeader', 'getHeaders', 'getHeaderNames', 'hasHeader', 'write', 'emit', 'listenerCount', 'listeners', 'eventNames', 'is',
 ]);
+/**
+ * 헤더를 보내는 메서드다. 실행되면 그때의 상태가 전송되고, 뒤에 이은 `status()`·`statusCode =`는 보낸 상태를 바꾸지 못한다
+ * (Express 5 `response.js`와 Node `ServerResponse`: `write`·`flushHeaders`도 암묵 헤더를 보낸다). 예전에는 체인 바깥쪽의
+ * 상태 쓰기를 마지막 상태로 봐서 `res.status(404).end().status(200)`을 정상 응답으로, `res.end().status(404)`를 404로 봤다
+ * (재검토 4차 H1).
+ */
+const SENDING_CALLS: ReadonlySet<string> = new Set([
+  'end', 'send', 'json', 'jsonp', 'sendStatus', 'sendFile', 'download', 'render', 'writeHead', 'write', 'flushHeaders',
+]);
 /** 응답 객체에서 또 다른 응답 객체로 가는 속성이다(Koa `ctx.response`, 그 아래 Node 응답 `ctx.res`). */
 const RESPONSE_PROPERTIES: ReadonlySet<string> = new Set(['response', 'res']);
 
@@ -71,7 +88,8 @@ export function classifyFallback(fn: ts.SignatureDeclaration, responseIndex: num
   // 응답 객체를 이름으로 받지 않으면(구조 분해·나머지 매개변수·매개변수 없음) 상태 쓰기를 따라갈 수 없다. 404 쓰기 모양이
   // 있으면 미확정이다.
   if (response === undefined || !ts.isIdentifier(response)) return mentionsNotFoundWrite(body) ? 'unclear' : 'responds';
-  return new StatusFlow(response.text, responseAliases(body, response.text)).verdict(body);
+  // Koa의 `ctx.redirect()`는 상태와 Location만 정하고 보내지 않는다. Express의 `res.redirect()`는 바로 보낸다.
+  return new StatusFlow(response.text, responseAliases(body, response.text), responseIndex !== 0).verdict(body);
 }
 
 /**
@@ -316,13 +334,17 @@ class StatusFlow {
   private root: ts.Node | undefined;
   /** 응답 객체를 가리키는 이름(매개변수와 다시 대입하지 않는 지역 별칭)이다. */
   private readonly responses: ReadonlySet<string>;
+  /** `redirect()`가 헤더를 바로 보내는지(Express는 보내고 Koa는 상태만 정한다) */
+  private readonly redirectSends: boolean;
 
   /**
    * @param response 응답 매개변수 이름
    * @param responses 응답 객체를 가리키는 이름(매개변수 포함)
+   * @param redirectSends `redirect()`가 헤더를 바로 보내면 true
    */
-  constructor(response: string, responses: ReadonlySet<string> = new Set([response])) {
+  constructor(response: string, responses: ReadonlySet<string> = new Set([response]), redirectSends = true) {
     this.responses = responses;
+    this.redirectSends = redirectSends;
   }
 
   /**
@@ -358,7 +380,9 @@ class StatusFlow {
     const end = ts.isBlock(body) ? this.statements(body.statements, entry) : this.expression(body, entry);
     if (this.touched) {
       if (this.exits !== 0) this.layered = true;
-      this.exits |= this.returns | end;
+      // 종료 지점의 응답 상태는 이미 보낸 상태이거나, 아직 보내지 않았다면 마지막으로 쓴 상태다.
+      const reached = this.returns | end;
+      this.exits |= (reached & PENDING) | (reached >> SENT_SHIFT);
     }
     this.touched = outer.touched;
     this.returns = outer.returns;
@@ -534,11 +558,13 @@ class StatusFlow {
       if (direct && written.proven) return this.write(node, written.value, state);
       // 응답 객체일 수 있는 수신자(무엇을 돌려주는지 모르는 메서드의 결과, 계산한 키, `.call`)에 404를 쓰는 모양이면 응답의 상태일
       // 수 있다. 증명하지 못하므로 미확정으로 남긴다(예전에는 응답과 무관하다고 보고 끝이 열린 ANY를 냈다).
-      if ((direct || mayBeResponseChain(written.receiver, this.responses)) && (valueBits(written.value) & NOT_FOUND) !== 0) {
-        this.notFoundWritten = true;
+      if (direct || mayBeResponseChain(written.receiver, this.responses)) {
+        if ((valueBits(written.value) & NOT_FOUND) !== 0) this.notFoundWritten = true;
+        // 404가 아닌 값이어도 어느 멤버를 부르는지 모르는 쓰기는 앞에서 쓴 404를 다른 상태로 되돌릴 수 있다
+        // (`res.status(404)[k](200).end()`). 예전에는 이 쓰기를 건너뛰어 실제 200인 처리기를 404로 보고 뺐다(재검토 4차 H1).
         this.unmodeled = true;
       }
-    }
+    } else if (this.sends(node)) return this.send(node, state);
     if (ts.isIdentifier(node) && this.responses.has(node.text) && !isPropertyNamePosition(node)) return this.use(node, state);
     let current = state;
     ts.forEachChild(node, (child) => { current = this.expression(child, current); });
@@ -557,10 +583,50 @@ class StatusFlow {
     let current = state;
     ts.forEachChild(node, (child) => { current = this.expression(child, current); });
     if (current === 0) return 0;
+    const sent = current & ~PENDING;
+    // 헤더를 이미 보낸 경로에서는 상태 쓰기가 보낸 상태를 바꾸지 못한다. 모든 경로가 그렇다면 이 쓰기는 없는 것과 같다.
+    if ((current & PENDING) === 0) return sent;
     const bits = valueBits(value);
     if ((bits & NOT_FOUND) !== 0) this.notFoundWritten = true;
     if (bits === (NOT_FOUND | OTHER)) this.mixedValue = true;
-    return bits;
+    return this.sendsWith(node) ? sent | (bits << SENT_SHIFT) : sent | bits;
+  }
+
+  /**
+   * 상태 쓰기 노드가 상태를 쓰면서 헤더도 보내는 호출인지 본다(`sendStatus(n)`·`writeHead(n)`·Express `redirect()`).
+   *
+   * @param node 상태 쓰기 노드
+   * @returns 헤더도 보내면 true
+   */
+  private sendsWith(node: ts.Node): boolean {
+    if (!ts.isCallExpression(node)) return false;
+    const name = memberOf(unwrap(node.expression))?.name;
+    return name !== undefined && (SENDING_CALLS.has(name) || (name === 'redirect' && this.redirectSends));
+  }
+
+  /**
+   * 노드가 응답 객체에 부른, 상태를 쓰지 않고 헤더를 보내는 호출인지 본다(`res.end()`, `res.type('txt').send(…)`).
+   *
+   * @param node 노드
+   * @returns 그렇다면 true
+   */
+  private sends(node: ts.Node): boolean {
+    if (!ts.isCallExpression(node)) return false;
+    const callee = memberOf(unwrap(node.expression));
+    return callee !== undefined && callee.name !== undefined && SENDING_CALLS.has(callee.name) && this.isResponse(callee.object);
+  }
+
+  /**
+   * 헤더를 보내는 호출을 반영한다. 수신자와 인자를 먼저 평가한 뒤, 아직 보내지 않은 상태가 보낸 상태로 고정된다.
+   *
+   * @param node 호출 노드
+   * @param state 들어올 때의 상태
+   * @returns 보낸 뒤의 상태
+   */
+  private send(node: ts.Node, state: number): number {
+    let current = state;
+    ts.forEachChild(node, (child) => { current = this.expression(child, current); });
+    return (current & ~PENDING) | ((current & PENDING) << SENT_SHIFT);
   }
 
   /**
