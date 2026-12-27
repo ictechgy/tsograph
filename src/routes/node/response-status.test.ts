@@ -87,3 +87,43 @@ test('404를 쓰지만 모든 경로가 그런지 증명하지 못하면 미확�
   for (const source of unclear) assert.equal(verdictOf(source), 'unclear', source);
   assert.equal(verdictOf('(req, { json }) => { json({}); }'), 'responds');
 });
+
+test('Node 응답·이벤트 메서드로 이은 체인의 404도 응답 상태이고, 무엇을 돌려주는지 모르는 체인의 404는 미확정이다', () => {
+  // PR #64 재검토 3차 H1: `res.setHeader(…).status(404).end()`와 `res.on('finish', …).status(404).end()`는 항상 404인데
+  // 수신자를 응답 객체로 보지 못해 정상 응답(끝이 열린 ANY)이 됐다.
+  const notFound = [
+    "(q, res) => res.setHeader('X-Mode', 'x').status(404).end()",
+    "(q, res) => res.on('finish', () => {}).status(404).end()",
+    "(q, res) => res.once('close', done).appendHeader('X-A', '1').removeHeader('X-B').status(404).end()",
+    "(q, res) => { const out = res.setTimeout(10).prependListener('finish', done); out.sendStatus(404); }",
+    "(q, res) => res['setHeader']('X-Mode', 'x')['status'](404).end()",
+    "(q, res) => { res['statusCode'] = 404; res.end(); }",
+    "(q, res) => { res.status(404); const type = res.get('Content-Type'); res.end(type); }",
+  ];
+  for (const source of notFound) assert.equal(verdictOf(source), 'not-found', source);
+  const unclear = [
+    // 프로젝트가 붙인 메서드가 응답 객체를 돌려주는지 모른다.
+    "(q, res) => res.custom('x').status(404).end()",
+    "(q, res) => { res.custom().helper.sendStatus(404); }",
+    "(q, res) => { const out = res.custom(); out.status(404).end(); }",
+    "(q, res) => { let out; out = res.type('txt'); out.status(404).end(); }",
+    '(q, res) => { (await res.prepare()).status(404).end(); }'.replace('(q, res)', 'async (q, res)'),
+    // 계산한 키와 `.call`·`.apply`는 어느 멤버를 누구에게 부르는지 확정하지 못한다.
+    '(q, res) => { res[q.method](404); res.end(); }',
+    '(q, res) => { res[q.key] = 404; res.end(); }',
+    '(q, res) => { res.status.call(res, 404); res.end(); }',
+    '(q, res) => { res.status.apply(res, [404]); res.end(); }',
+  ];
+  for (const source of unclear) assert.equal(verdictOf(source), 'unclear', source);
+  const responds = [
+    // 404가 없는 체인과 응답 객체에 달린 다른 객체는 그대로 정상 응답이다.
+    "(q, res) => res.setHeader('X-Mode', 'x').status(200).end()",
+    "(q, res) => res.custom('x').status(200).end()",
+    '(q, res) => { res.locals.status = 404; res.json(res.locals); }',
+    '(q, res) => { res[q.method](200); res.end(); }',
+    "(q, res) => { const type = res.get('Content-Type'); res.end(type); }",
+    '(q, res) => { other.status.call(other, 404); res.end(); }',
+    '(q, res) => { res.end.call(res); }',
+  ];
+  for (const source of responds) assert.equal(verdictOf(source), 'responds', source);
+});

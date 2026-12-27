@@ -10,8 +10,9 @@
  *   `res.statusCode = n`·`res.redirect(…)`, Koa의 `ctx.status = n`·`ctx.response.status = n`·`ctx.throw(n)`·`ctx.redirect(…)`.
  *   이름만 `status`인 다른 객체(`row.status = 404`)와 응답 객체의 하위 객체(`res.locals.status = 404`)는 응답 상태가 아니다.
  * - 응답 객체는 매개변수 자신, 그 매개변수로 초기화하고 다시 대입하지 않는 지역 변수(`const out = res`), 응답 객체를 돌려주는
- *   메서드의 결과(`res.type('txt')`, `res.set(…)`), Koa의 `ctx.response`·`ctx.res`다. 그 밖으로 응답 객체가 넘어갔는데 본문에
- *   404 쓰기 모양이 있으면 누가 쓰는지 증명하지 못한 것이라 미확정이다.
+ *   메서드의 결과(`res.type('txt')`, `res.set(…)`, Node의 `res.setHeader(…)`·`res.on(…)`), Koa의 `ctx.response`·`ctx.res`다.
+ *   그 밖으로 응답 객체가 넘어갔는데 본문에 404 쓰기 모양이 있으면 누가 쓰는지 증명하지 못한 것이라 미확정이다. 무엇을
+ *   돌려주는지 모르는 메서드의 결과(`res.custom().status(404)`), 계산한 키(`res[k](404)`), `.call`·`.apply`로 쓴 404도 같다.
  * - `.send(cond ? 'a' : 'b')`처럼 본문 값을 고르는 갈래는 상태를 바꾸지 않는다. 갈래 안에 상태 쓰기가 있을 때만 경로가 갈린다.
  *
  * 판정은 셋이다. 모든 종료 경로의 상태가 404면 `not-found`, 404를 쓰지 않거나 다른 상태로 끝나는 경로가 분명히 있으면
@@ -36,10 +37,20 @@ const OTHER = 4;
 const STATUS_CALLS: ReadonlySet<string> = new Set(['status', 'sendStatus', 'writeHead', 'throw']);
 /** 대입으로 상태를 정하는 속성이다. */
 const STATUS_PROPERTIES: ReadonlySet<string> = new Set(['status', 'statusCode']);
-/** 응답 객체 자신을 돌려주는 메서드다(Express 5 `response.js`의 `return this`, Node `writeHead`). */
+/**
+ * 응답 객체 자신을 돌려주는 메서드다: Express 5 `response.js`의 `return this`, Node `ServerResponse`·`OutgoingMessage`의
+ * 헤더·소켓 메서드, `EventEmitter`의 리스너 메서드다. 예전에는 Express 메서드만 알아서 `res.setHeader(…).status(404).end()`의
+ * 404 쓰기를 응답과 무관한 호출로 봤다(재검토 3차 H1).
+ */
 const FLUENT_CALLS: ReadonlySet<string> = new Set([
   'status', 'type', 'contentType', 'set', 'header', 'append', 'cookie', 'clearCookie', 'links', 'location', 'vary', 'attachment',
   'format', 'send', 'json', 'jsonp', 'sendStatus', 'writeHead',
+  'setHeader', 'removeHeader', 'appendHeader', 'flushHeaders', 'setTimeout', 'cork', 'uncork', 'end',
+  'on', 'once', 'addListener', 'off', 'removeListener', 'removeAllListeners', 'prependListener', 'prependOnceListener', 'setMaxListeners',
+]);
+/** 응답 객체가 아닌 값을 돌려주는 조회 메서드다(결과를 변수에 담아도 응답 객체가 넘어간 것이 아니다). */
+const VALUE_CALLS: ReadonlySet<string> = new Set([
+  'get', 'getHeader', 'getHeaders', 'getHeaderNames', 'hasHeader', 'write', 'emit', 'listenerCount', 'listeners', 'eventNames', 'is',
 ]);
 /** 응답 객체에서 또 다른 응답 객체로 가는 속성이다(Koa `ctx.response`, 그 아래 Node 응답 `ctx.res`). */
 const RESPONSE_PROPERTIES: ReadonlySet<string> = new Set(['response', 'res']);
@@ -135,11 +146,50 @@ function isResponseExpression(expression: ts.Expression, names: ReadonlySet<stri
   let node: ts.Expression = unwrap(expression);
   for (;;) {
     if (ts.isIdentifier(node)) return names.has(node.text);
-    if (ts.isCallExpression(node)) {
-      const callee = unwrap(node.expression);
-      if (!ts.isPropertyAccessExpression(callee) || !FLUENT_CALLS.has(callee.name.text)) return false;
-      node = unwrap(callee.expression);
-    } else if (ts.isPropertyAccessExpression(node) && RESPONSE_PROPERTIES.has(node.name.text)) node = unwrap(node.expression);
+    const member = memberOf(node);
+    if (member !== undefined && member.name !== undefined && RESPONSE_PROPERTIES.has(member.name)) node = unwrap(member.object);
+    else if (ts.isCallExpression(node)) {
+      const callee = memberOf(unwrap(node.expression));
+      if (callee === undefined || callee.name === undefined || !FLUENT_CALLS.has(callee.name)) return false;
+      node = unwrap(callee.object);
+    } else return false;
+  }
+}
+
+/**
+ * 속성 접근 하나의 대상과 이름이다. 문자열 키의 대괄호 접근(`res['status']`)은 점 접근과 같다. 계산한 키는 이름을 모른다.
+ *
+ * @param node 식
+ * @returns 대상과 이름(이름을 모르면 undefined), 속성 접근이 아니면 undefined
+ */
+function memberOf(node: ts.Node): { object: ts.Expression; name: string | undefined } | undefined {
+  if (ts.isPropertyAccessExpression(node)) return { object: node.expression, name: node.name.text };
+  if (!ts.isElementAccessExpression(node)) return undefined;
+  const key = unwrap(node.argumentExpression);
+  return { object: node.expression, name: ts.isStringLiteralLike(key) ? key.text : undefined };
+}
+
+/**
+ * 식이 응답 이름에서 시작해 **무엇을 돌려주는지 모르는 호출이나 계산한 키**를 거친 체인인지 본다(`res.custom().x`, `res[k]`).
+ * 그 결과는 응답 객체 자신일 수 있다. 속성 접근만 거친 체인(`res.locals`)은 응답 객체에 달린 다른 객체다.
+ *
+ * @param expression 식
+ * @param names 응답 객체를 가리키는 이름
+ * @returns 응답 객체일 수 있으면 true
+ */
+function mayBeResponseChain(expression: ts.Expression, names: ReadonlySet<string>): boolean {
+  let opaque = false;
+  let node: ts.Expression = unwrap(expression);
+  for (;;) {
+    if (ts.isIdentifier(node)) return opaque && names.has(node.text);
+    const member = memberOf(node);
+    if (member !== undefined) {
+      if (member.name === undefined) opaque = true;
+      node = unwrap(member.object);
+    } else if (ts.isCallExpression(node)) {
+      opaque = true;
+      node = unwrap(node.expression);
+    } else if (ts.isAwaitExpression(node)) node = unwrap(node.expression);
     else return false;
   }
 }
@@ -162,23 +212,56 @@ function mentionsNotFoundWrite(body: ts.Node): boolean {
   return found;
 }
 
+/** 상태 쓰기 모양 하나다. */
+interface StatusWrite {
+  /** 상태를 받는 객체 */
+  readonly receiver: ts.Expression;
+  /** 상태 값(undefined면 404가 아닌 상태) */
+  readonly value: ts.Expression | undefined;
+  /** 이 모양이 그 멤버를 그 수신자로 부른다고 확정했는지(계산한 키·`.call`·`.apply`는 아니다) */
+  readonly proven: boolean;
+}
+
 /**
- * 노드가 상태 쓰기 모양이면 수신자와 상태 값이다(수신자가 응답 객체인지는 호출자가 본다).
+ * 노드가 상태 쓰기 모양이면 수신자와 상태 값이다(수신자가 응답 객체인지는 호출자가 본다). 문자열 키의 대괄호 접근은 점 접근과
+ * 같다. 계산한 키(`res[k](404)`)와 `res.status.call(out, 404)`는 어느 멤버가 누구에게 쓰는지 확정하지 못한 쓰기다.
  *
  * @param node 노드
- * @returns 수신자와 값(값이 undefined면 404가 아닌 상태), 상태 쓰기가 아니면 undefined
+ * @returns 상태 쓰기, 아니면 undefined
  */
-function statusArgument(node: ts.Node): { receiver: ts.Expression; value: ts.Expression | undefined } | undefined {
-  if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)) {
-    const name = node.expression.name.text;
-    if (STATUS_CALLS.has(name)) return { receiver: node.expression.expression, value: node.arguments[0] };
-    if (name === 'redirect') return { receiver: node.expression.expression, value: undefined };
+function statusArgument(node: ts.Node): StatusWrite | undefined {
+  if (ts.isCallExpression(node)) {
+    const callee = memberOf(unwrap(node.expression));
+    if (callee === undefined) return undefined;
+    if (callee.name === undefined) return { receiver: callee.object, value: node.arguments[0], proven: false };
+    if (STATUS_CALLS.has(callee.name)) return { receiver: callee.object, value: node.arguments[0], proven: true };
+    if (callee.name === 'redirect') return { receiver: callee.object, value: undefined, proven: true };
+    return node.arguments[0] === undefined ? undefined : reboundStatusCall(callee, node.arguments);
   }
-  if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken && ts.isPropertyAccessExpression(node.left)
-    && STATUS_PROPERTIES.has(node.left.name.text)) {
-    return { receiver: node.left.expression, value: node.right };
+  if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
+    const target = memberOf(unwrap(node.left));
+    if (target === undefined) return undefined;
+    if (target.name === undefined) return { receiver: target.object, value: node.right, proven: false };
+    if (STATUS_PROPERTIES.has(target.name)) return { receiver: target.object, value: node.right, proven: true };
   }
   return undefined;
+}
+
+/**
+ * `res.status.call(out, 404)`·`res.status.apply(out, [404])`를 `out`에 쓰는 확정하지 못한 상태 쓰기로 읽는다.
+ *
+ * @param callee 호출 대상(`<멤버>.call`)
+ * @param args 인자
+ * @returns 상태 쓰기, 그 모양이 아니면 undefined
+ */
+function reboundStatusCall(callee: { object: ts.Expression; name: string | undefined }, args: readonly ts.Expression[]): StatusWrite | undefined {
+  if (callee.name !== 'call' && callee.name !== 'apply') return undefined;
+  const method = memberOf(unwrap(callee.object));
+  if (method === undefined || (method.name !== undefined && !STATUS_CALLS.has(method.name))) return undefined;
+  const receiver = args[0] as ts.Expression;
+  if (callee.name === 'call') return { receiver, value: args[1], proven: false };
+  const list = args[1] === undefined ? undefined : unwrap(args[1]);
+  return { receiver, value: list !== undefined && ts.isArrayLiteralExpression(list) ? list.elements[0] : args[1], proven: false };
 }
 
 /**
@@ -421,7 +504,7 @@ class StatusFlow {
     const visit = (child: ts.Node): void => {
       if (ts.isFunctionLike(child)) return;
       const written = statusArgument(child);
-      if (written !== undefined && this.isResponse(written.receiver)) bits |= valueBits(written.value);
+      if (written !== undefined && written.proven && this.isResponse(written.receiver)) bits |= valueBits(written.value);
       ts.forEachChild(child, visit);
     };
     visit(node);
@@ -446,7 +529,16 @@ class StatusFlow {
       return left | this.expression(node.right, left);
     }
     const written = statusArgument(node);
-    if (written !== undefined && this.isResponse(written.receiver)) return this.write(node, written.value, state);
+    if (written !== undefined) {
+      const direct = this.isResponse(written.receiver);
+      if (direct && written.proven) return this.write(node, written.value, state);
+      // 응답 객체일 수 있는 수신자(무엇을 돌려주는지 모르는 메서드의 결과, 계산한 키, `.call`)에 404를 쓰는 모양이면 응답의 상태일
+      // 수 있다. 증명하지 못하므로 미확정으로 남긴다(예전에는 응답과 무관하다고 보고 끝이 열린 ANY를 냈다).
+      if ((direct || mayBeResponseChain(written.receiver, this.responses)) && (valueBits(written.value) & NOT_FOUND) !== 0) {
+        this.notFoundWritten = true;
+        this.unmodeled = true;
+      }
+    }
     if (ts.isIdentifier(node) && this.responses.has(node.text) && !isPropertyNamePosition(node)) return this.use(node, state);
     let current = state;
     ts.forEachChild(node, (child) => { current = this.expression(child, current); });
@@ -482,8 +574,41 @@ class StatusFlow {
     this.touched = true;
     const parent = node.parent;
     const isReceiver = parent !== undefined && (ts.isPropertyAccessExpression(parent) || ts.isElementAccessExpression(parent)) && parent.expression === node;
-    if (!isReceiver && !this.declaresAlias(node)) this.escaped = true;
+    if (isReceiver ? this.chainResultKept(node) : !this.declaresAlias(node)) this.escaped = true;
     return state;
+  }
+
+  /**
+   * 응답 이름에서 시작한 체인(`res.custom()`, `res.type('x')`)의 결과가 응답 객체일 수 있는데 다른 이름·값으로 넘어가는지 본다.
+   * 별칭 선언의 초기값과, 값을 버리는 자리(식 문장·return·await·void)는 넘어간 것이 아니다. 조회 메서드(`res.get('x')`)의
+   * 결과는 응답 객체가 아니다.
+   *
+   * @param root 체인의 뿌리(응답 이름)
+   * @returns 넘어가면 true
+   */
+  private chainResultKept(root: ts.Identifier): boolean {
+    let top: ts.Node = root;
+    let lastCall: string | undefined;
+    let endsWithCall = false;
+    for (;;) {
+      const parent: ts.Node | undefined = top.parent;
+      if (parent === undefined) return false;
+      const member = memberOf(parent);
+      if (member !== undefined && member.object === top) {
+        lastCall = member.name;
+        endsWithCall = false;
+        top = parent;
+      } else if (ts.isCallExpression(parent) && parent.expression === top) {
+        endsWithCall = true;
+        top = parent;
+      } else if (ts.isParenthesizedExpression(parent) || ts.isAsExpression(parent) || ts.isNonNullExpression(parent) || ts.isSatisfiesExpression(parent)) top = parent;
+      else break;
+    }
+    // 마지막이 호출이 아니면(`res.headersSent`, `res.locals`) 응답 객체에 달린 다른 값이다.
+    if (!endsWithCall || (lastCall !== undefined && VALUE_CALLS.has(lastCall))) return false;
+    const holder = top.parent;
+    if (ts.isVariableDeclaration(holder)) return !(ts.isIdentifier(holder.name) && this.responses.has(holder.name.text));
+    return ts.isBinaryExpression(holder) && holder.operatorToken.kind === ts.SyntaxKind.EqualsToken && holder.right === top;
   }
 
   /**

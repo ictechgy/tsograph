@@ -34,6 +34,12 @@
   서로 다른 패키지의 미들웨어 6개를 리터럴 경로 1,667개에 붙이면(`app.use(['/p0', …, '/p1666'], m0, …, m5)`) 스코프 경로 원소가
   10,002개가 되어 isthmus가 `Too many scoped channels or path templates.`로 끝났다. 이제 문서 전체에서 스코프 항목 1,000개와 경로
   원소 합 10,000개를 넘기게 되는 스코프는 통째로 빼고, 그 문장은 스코프 없는 문서 전체 한계로 남긴다(범위를 넓히는 쪽이라 안전하다).
+- routes(Express·Koa): Node 응답 메서드로 이은 404 처리기를 끝이 열린 ANY 라우트로 내던 문제를 고쳤다(재검토 3차 H1, 회귀).
+  `app.use((q, res) => res.setHeader('X-Mode', 'x').status(404).end())`와 `res.on('finish', …).status(404).end()`는 항상 404인데
+  `ANY /{**}` 선언이 됐다. 응답 객체를 돌려주는 메서드에 Node `ServerResponse`·`OutgoingMessage`의 헤더 메서드와 `EventEmitter`의
+  리스너 메서드를 더했고, 문자열 키의 대괄호 접근(`res['status'](404)`)을 점 접근과 같게 읽는다. 목록에 없는 메서드의 결과
+  (`res.custom().status(404)`, `const out = res.custom(); out.status(404)`), 계산한 키(`res[k](404)`), `.call`·`.apply`에 쓴 404는
+  응답 상태일 수 있으므로 선언 대신 그 접두사의 `route-coverage:`로 낸다.
 - routes(Fastify): 뒤늦은 skip-override 쓰기의 순서를 두 군데에서 잘못 확정하던 문제를 고쳤다(재검토 2차 H4).
   `app.register(routes, { prefix: '/v1' }); fp(routes, { name: (await app.ready(), 'late') })`는 `fp()`가 인자를 다 평가한 뒤에
   쓰므로 실제 경로가 `/v1/x`인데, `await`가 쓰는 식 안에 있어 늦은 쓰기로 보지 않고 `/x`를 냈다. 다른 모듈의 도우미에

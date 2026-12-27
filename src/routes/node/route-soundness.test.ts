@@ -607,3 +607,21 @@ test('스코프의 경로 원소 합이 문서 상한을 넘으면 넘기는 스
   assert.equal(limitationsWith(five, 'framework-provided-routes: 1667 registration(s) of middleware from pkg-m').filter((entry) => entry.scope !== undefined).length, 5);
   assert.equal(size(five), 5 * 1667);
 });
+
+test('Node 응답 메서드로 이은 404 처리기는 끝이 열린 ANY가 아니고, 모르는 메서드를 거친 404는 한계로 낸다', async () => {
+  // PR #64 재검토 3차 H1: 아래 두 처리기는 항상 404인데 `ANY /{**}` 선언이 되어 없는 경로를 부르는 호출이 모두 일치했다.
+  const document = await scanNodeProject(expressApp([
+    "app.get('/x', (q, res) => res.end());",
+    "app.use((q, res) => res.setHeader('X-Mode', 'x').status(404).end());",
+    "app.use((q, res) => res.on('finish', () => {}).status(404).end());",
+  ]));
+  assert.deepEqual(factLines(document).map((line) => line.split(' ').slice(0, 3).join(' ')), ['GET root /x']);
+  assert.deepEqual(limitationsWith(document, 'route-coverage: '), []);
+
+  const unproven = await scanNodeProject(expressApp([
+    "app.use('/custom', (q, res) => res.custom('x').status(404).end());",
+    "app.use('/call', (q, res) => { res.status.call(res, 404); res.end(); });",
+  ]));
+  assert.deepEqual(factLines(unproven), []);
+  assert.deepEqual(limitationsWith(unproven, 'route-coverage: ').map((entry) => [entry.text.includes(`2 ${UNCLEAR_404}`), entry.scope]), [[true, { templatePrefixes: ['/call', '/custom'] }]]);
+});
