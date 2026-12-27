@@ -374,7 +374,8 @@ Next.js route 파일은 TypeScript 파서로 읽기만 하고, Node 백엔드는
 ### 설정과 limitation
 
 `next.config.*`는 정적으로 읽는다: `export default`·`module.exports`·`export =`를 `const` 바인딩,
-`satisfies`/`as`, 따라갈 수 있는 전개까지 따라간다. 재할당·속성 변경(`const` 별칭을 거친 변경 포함)·`Object.assign`
+`satisfies`/`as`, 따라갈 수 있는 전개까지 따라간다. 재할당·속성 변경(`const` 별칭을 거친 변경,
+`({ basePath: alias.basePath } = …)` 같은 구조 분해 대입의 대상, `delete`, 반복문이 값을 넣는 대상 포함)·`Object.assign`
 대상이 된 이름은 따라가지 않고, 내보낸 뒤에 쓴 키(`module.exports.basePath = …`, `module['exports'].basePath = …`,
 `exports.basePath = …`, `const cfg = module.exports; cfg.basePath = …` 같은 별칭을 거친 쓰기)는 모르는 값이다.
 내보낸 객체 자체를 다른 코드에 넘기면(`tweak(module.exports)`, `let cfg = module.exports`, `const m = module`) 경로

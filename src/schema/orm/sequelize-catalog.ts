@@ -728,7 +728,7 @@ function constructorOptions(args: readonly ts.Expression[], evaluator: OrmEvalua
   if (slot !== undefined) {
     const value = evaluator.valueOf(slot);
     if (value.kind === 'object') return value.node;
-    if (value.kind !== 'string' && !looksLikeString(slot, 0)) return 'unknown';
+    if (value.kind !== 'string' && !looksLikeString(slot, evaluator, 0)) return 'unknown';
   }
   // 옵션 자리가 비었거나 문자열이면, 예전처럼 다른 자리의 객체 인자를 옵션으로 읽는다(`(database, username, { … })`).
   for (let index = args.length - 1; index >= 0; index--) {
@@ -740,28 +740,50 @@ function constructorOptions(args: readonly ts.Expression[], evaluator: OrmEvalua
 
 /**
  * 식이 문자열임이 구문으로 보이는지 본다: 문자열·템플릿 리터럴, `+` 연결, `process.env.X`·`import.meta.env.X`, `String(…)`,
- * 양쪽이 모두 그런 `??`·`||`, `as string`, 그리고 `: string`으로 선언했거나 그런 식을 초기값으로 가진 `const`다. 연결 URI·
- * 비밀번호 같은 인자를 읽지 못한 옵션 객체와 구별하는 데 쓴다.
+ * 양쪽이 모두 그런 `??`·`||`, `as string`, 그리고 `: string`으로 선언했거나 그런 식을 초기값으로 가진, 다시 쓰지 않는 변수와
+ * `: string` 매개변수다. 연결 URI·비밀번호 같은 인자를 읽지 못한 옵션 객체와 구별하는 데 쓴다. 예전에는 변수를 따라가지 않아
+ * `const uri = process.env.DATABASE_URL as string; new Sequelize(uri)`를 읽지 못한 옵션으로 보고 기본 이름을 포기했다
+ * (재검토 2차 M6, 회귀).
  *
  * @param expression 식
+ * @param evaluator 평가기
  * @param depth 따라간 깊이
  * @returns 문자열로 보이면 true
  */
-function looksLikeString(expression: ts.Expression, depth: number): boolean {
+function looksLikeString(expression: ts.Expression, evaluator: OrmEvaluator, depth: number): boolean {
   let node = expression;
   while (ts.isParenthesizedExpression(node) || ts.isNonNullExpression(node) || ts.isSatisfiesExpression(node)) node = node.expression;
   if (depth > 4) return false;
   if (ts.isStringLiteralLike(node) || ts.isTemplateExpression(node)) return true;
-  if (ts.isAsExpression(node)) return node.type.kind === ts.SyntaxKind.StringKeyword || looksLikeString(node.expression, depth + 1);
+  if (ts.isAsExpression(node)) return node.type.kind === ts.SyntaxKind.StringKeyword || looksLikeString(node.expression, evaluator, depth + 1);
   if (ts.isBinaryExpression(node)) {
     const operator = node.operatorToken.kind;
-    if (operator === ts.SyntaxKind.PlusToken) return looksLikeString(node.left, depth + 1) || looksLikeString(node.right, depth + 1);
+    if (operator === ts.SyntaxKind.PlusToken) return looksLikeString(node.left, evaluator, depth + 1) || looksLikeString(node.right, evaluator, depth + 1);
     const fallback = operator === ts.SyntaxKind.QuestionQuestionToken || operator === ts.SyntaxKind.BarBarToken;
-    return fallback && looksLikeString(node.left, depth + 1) && looksLikeString(node.right, depth + 1);
+    return fallback && looksLikeString(node.left, evaluator, depth + 1) && looksLikeString(node.right, evaluator, depth + 1);
   }
   if (ts.isCallExpression(node)) return ts.isIdentifier(node.expression) && node.expression.text === 'String';
   if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) return isEnvironmentObject(node.expression);
-  return false;
+  return ts.isIdentifier(node) && bindingLooksLikeString(node, evaluator, depth);
+}
+
+/**
+ * 식별자가 가리키는 변수·매개변수가 문자열임이 선언에서 보이는지 본다. 다시 쓰는 변수는 초기값을 믿지 않는다.
+ *
+ * @param identifier 식별자
+ * @param evaluator 평가기
+ * @param depth 따라간 깊이
+ * @returns 문자열로 보이면 true
+ */
+function bindingLooksLikeString(identifier: ts.Identifier, evaluator: OrmEvaluator, depth: number): boolean {
+  const origin = evaluator.binder.originOf(identifier);
+  const declaration = origin.kind === 'declaration' ? origin.declaration : undefined;
+  if (declaration === undefined || (!ts.isVariableDeclaration(declaration) && !ts.isParameter(declaration))) return false;
+  if (declaration.type !== undefined) return declaration.type.kind === ts.SyntaxKind.StringKeyword;
+  if (!ts.isVariableDeclaration(declaration) || declaration.initializer === undefined) return false;
+  const symbol = evaluator.binder.declaredSymbol(declaration);
+  if (symbol === undefined || evaluator.binder.writes.isReassigned(symbol)) return false;
+  return looksLikeString(declaration.initializer, evaluator, depth + 1);
 }
 
 /**

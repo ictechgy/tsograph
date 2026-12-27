@@ -254,8 +254,42 @@ function nearestBinding(identifier: ts.Node, name: string): LexicalBinding | und
       const found = statementBinding(statement, name);
       if (found !== undefined) return found;
     }
+    // `var`는 중첩 블록에 있어도 감싼 함수(또는 파일) 전체에서 보인다. 예전에는 블록의 직접 문장만 보아
+    // `function run() { if (true) { var require = …; } require('axios'); }`의 `require`를 Node의 로더로 읽었다(재검토 2차 M1).
+    if (ts.isFunctionLike(node) || ts.isSourceFile(node) || ts.isModuleBlock(node) || ts.isClassStaticBlockDeclaration(node)) {
+      const hoisted = hoistedVarBinding(node, name);
+      if (hoisted !== undefined) return hoisted;
+    }
   }
   return undefined;
+}
+
+/**
+ * 함수(또는 파일) 안의 중첩 문장에서 그 이름을 선언하는 `var`를 찾는다(안쪽 함수·클래스는 제 스코프라 건너뛴다). 선언이 하나면 그
+ * 변수의 바인딩이고, 둘 이상이면 어느 초기값인지 몰라 출처를 따라가지 않는 바인딩이다.
+ *
+ * @param scope 함수·파일
+ * @param name 찾는 이름
+ * @returns 바인딩 또는 undefined
+ */
+function hoistedVarBinding(scope: ts.Node, name: string): LexicalBinding | undefined {
+  const found: ts.VariableDeclaration[] = [];
+  const visit = (node: ts.Node): void => {
+    if (ts.isFunctionLike(node) || ts.isClassLike(node) || ts.isModuleDeclaration(node)) return;
+    if (ts.isVariableDeclarationList(node) && (node.flags & ts.NodeFlags.BlockScoped) === 0 && !(ts.isVariableStatement(node.parent) && isAmbient(node.parent))) {
+      for (const declaration of node.declarations) {
+        if (bindsName(declaration.name, name)) found.push(declaration);
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+  ts.forEachChild(scope, visit);
+  const [declaration] = found;
+  if (declaration === undefined) return undefined;
+  // 반복문 머리의 `var`는 반복마다 값을 받으므로 초기값을 따라가지 않는다.
+  const loopHead = !ts.isVariableStatement(declaration.parent.parent);
+  if (found.length > 1 || loopHead) return { kind: 'other' };
+  return { kind: 'variable', declaration, element: ts.isIdentifier(declaration.name) ? undefined : topLevelElement(declaration.name, name) };
 }
 
 /**

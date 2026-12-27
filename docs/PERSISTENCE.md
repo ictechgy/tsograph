@@ -162,7 +162,8 @@ tsograph는 기본 스키마(`public`)를 추측하지 않는다.
   내지 않고(`tableName`·`schema`를 읽었으면 테이블만 낸다) 읽지 못한 `field`의 컬럼, 읽지 못한 `as`·`foreignKey`로 만든
   외래 키도 내지 않는다. 생성자의 옵션 자리(인자 하나면 그 인자, 둘이면 둘째, 셋 이상이면 넷째)에 준 값을 객체로 읽지
   못하고 문자열임이 구문으로 보이지도 않으면(다시 대입한 변수, 호출 결과, `new Sequelize(config)`) 전역 `define`을
-  모르는 것으로 본다(`process.env.X`·문자열 리터럴·템플릿·`as string` 같은 연결 문자열 인자는 옵션이 아니다).
+  모르는 것으로 본다(`process.env.X`·문자열 리터럴·템플릿·`as string` 같은 연결 문자열 인자와, 그런 식을 초기값으로 가진
+  다시 쓰지 않는 변수·`: string`으로 선언한 변수와 매개변수 `const uri = process.env.DATABASE_URL as string`은 옵션이 아니다).
 - **테이블**: `tableName`, 없으면 `freezeTableName ? modelName : underscoredIf(pluralize(modelName), underscored)`.
   `pluralize`·`singularize`는 inflection 1.13.4의 규칙 데이터(`uncountable_words`·`plural_rules`·`singular_rules`,
   `src/schema/orm/inflection-rules.ts`에 스크립트로 옮김)와 `_apply_rules`를, `underscore`는 inflection `underscore`를,

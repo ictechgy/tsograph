@@ -74,6 +74,18 @@
   파일이나 다른 범위를 가리키는 import가 있으면 좁히지 않고, 패키지 밖 파일은 그 묶음이 가리키는 범위가 하나일 때 그
   스키마를 쓴다(기본 위치 `@prisma/client`를 함께 가져오면 정하지 않는다). 파일 단위 판정이라, 다른 패키지가 부르는 함수와
   같은 묶음에 있는 파일은 제 `new PrismaClient()`의 사용도 dynamic으로 남는다.
+- routes(client): 중첩 블록에서 선언한 `var require`를 감싼 함수의 바인딩으로 보지 않던 문제를 고쳤다(재검토 2차 M1).
+  `function run() { if (true) { var require = () => ({ get: (p) => p }); } const a = require('axios'); a.get('/local'); }`는
+  요청을 보내지 않는데 GET `/local`이 나왔다. 구문만으로 바인딩을 찾을 때 함수·파일 안의 중첩 문장에 있는 `var`도 그 스코프의
+  선언으로 센다(안쪽 함수의 `var`와 블록 범위 `let`·`const`는 그대로다).
+- routes(Next.js): `next.config.*`에서 구조 분해 대입의 대상으로 쓴 속성을 쓰기로 보지 않던 문제를 고쳤다(재검토 2차 M2).
+  `const alias = config; ({ basePath: alias.basePath } = { basePath: '/new' }); export default config`는 Next가 `/new`를 읽는데
+  root `/old/api/items`가 나왔다. 패턴 안의 대상(중첩·기본값·나머지 포함)과 `delete`·반복문 대상을 변경으로 적고 별칭의
+  원래 이름까지 전한다.
+- schema(Sequelize): 변수에 옮겨 담은 연결 URI를 읽지 못한 옵션 객체로 보던 회귀를 고쳤다(재검토 2차 M6).
+  `const uri = process.env.DATABASE_URL as string; new Sequelize(uri)` 뒤의 `define('Pet', …)`이 dynamic으로 줄었다(실제
+  `Pets`). 문자열임이 선언에서 보이는 변수(그런 초기값을 가진 다시 쓰지 않는 변수, `: string` 변수·매개변수)를 문자열
+  인자로 읽는다.
 - routes: 같은 원인의 범위 있는 한계 둘이 하나로 줄면서 `limitationScopes`를 잃던 문제를 고쳤다(재검토 2차 H12, 회귀).
   `app.use('/a', f)`와 `app.use('/b', f)`(f는 404일 수도 있는 함수)가 같은 문장 "1 registration(s) …" 둘을 만들었고, 문서
   조립이 스코프가 다른 같은 문장을 스코프 없는 한 줄로 합쳐 무관한 `fetch('/z')`의 오류까지 경고로 낮췄다. 이제 제공 경로

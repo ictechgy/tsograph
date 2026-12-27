@@ -70,8 +70,7 @@ function withAliasedMutations(mutated: Set<string>, constants: ReadonlyMap<strin
 function collectMutatedNames(sourceFile: ts.SourceFile): Set<string> {
   const mutated = new Set<string>();
   const visit = (node: ts.Node): void => {
-    const target = mutationTarget(node);
-    if (target !== undefined) mutated.add(target);
+    for (const target of mutationTargets(node)) mutated.add(target);
     ts.forEachChild(node, visit);
   };
   visit(sourceFile);
@@ -79,20 +78,44 @@ function collectMutatedNames(sourceFile: ts.SourceFile): Set<string> {
 }
 
 /**
- * 노드가 어떤 이름을 바꾸면 그 루트 이름을 돌려준다.
+ * 노드가 바꾸는 이름들의 루트 이름을 돌려준다: 대입·복합 대입·증감·`delete`의 대상, `Object.assign`의 첫 인자, 반복문이 값을 넣는
+ * 대상, 그리고 구조 분해 대입 패턴 안의 대상들이다. 예전에는 왼쪽이 패턴이면 아무 이름도 적지 않아
+ * `({ basePath: alias.basePath } = { basePath: '/new' })`가 `alias`(와 그것이 가리키는 `config`)를 바꾸는 것을 놓쳤다(재검토 2차 M2).
  *
  * @param node 임의 노드
- * @returns 변경되는 루트 식별자 이름 또는 undefined
+ * @returns 변경되는 루트 식별자 이름 목록
  */
-function mutationTarget(node: ts.Node): string | undefined {
-  if (ts.isBinaryExpression(node) && isAssignmentOperator(node.operatorToken.kind)) return rootName(node.left);
-  if ((ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node)) && isUpdateOperator(node.operator)) {
-    return rootName(node.operand);
+function mutationTargets(node: ts.Node): string[] {
+  if (ts.isBinaryExpression(node) && isAssignmentOperator(node.operatorToken.kind)) return patternRoots(node.left, 0);
+  if ((ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node)) && isUpdateOperator(node.operator)) return patternRoots(node.operand, 0);
+  if (ts.isDeleteExpression(node)) return patternRoots(node.expression, 0);
+  if ((ts.isForOfStatement(node) || ts.isForInStatement(node)) && !ts.isVariableDeclarationList(node.initializer)) return patternRoots(node.initializer, 0);
+  if (ts.isCallExpression(node) && isObjectAssign(node.expression) && node.arguments[0] !== undefined) return patternRoots(node.arguments[0], 0);
+  return [];
+}
+
+/**
+ * 대입 대상 식이 쓰는 루트 이름들이다. 객체·배열 패턴은 안쪽 대상(기본값 `{ k: x = 1 }`, 나머지 `...x` 포함)으로 펼친다.
+ *
+ * @param target 대입 대상 식
+ * @param depth 패턴을 따라 들어간 깊이
+ * @returns 루트 식별자 이름 목록
+ */
+function patternRoots(target: ts.Expression, depth: number): string[] {
+  const inner = unwrapExpression(target);
+  if (depth > 32) return [];
+  if (ts.isBinaryExpression(inner) && inner.operatorToken.kind === ts.SyntaxKind.EqualsToken) return patternRoots(inner.left, depth + 1);
+  if (ts.isSpreadElement(inner)) return patternRoots(inner.expression, depth + 1);
+  if (ts.isArrayLiteralExpression(inner)) return inner.elements.flatMap((element) => patternRoots(element, depth + 1));
+  if (ts.isObjectLiteralExpression(inner)) {
+    return inner.properties.flatMap((property) => {
+      if (ts.isPropertyAssignment(property)) return patternRoots(property.initializer, depth + 1);
+      if (ts.isShorthandPropertyAssignment(property)) return [property.name.text];
+      return ts.isSpreadAssignment(property) ? patternRoots(property.expression, depth + 1) : [];
+    });
   }
-  if (ts.isCallExpression(node) && isObjectAssign(node.expression) && node.arguments[0] !== undefined) {
-    return rootName(node.arguments[0]);
-  }
-  return undefined;
+  const root = rootName(inner);
+  return root === undefined ? [] : [root];
 }
 
 /**

@@ -501,8 +501,9 @@ bundled docs under `dist/docs/`), not guessed.
 
 `next.config.*` is read statically: `export default`, `module.exports`, or `export =`,
 followed through `const` bindings, `satisfies`/`as`, and resolvable spreads. Names that are
-reassigned, mutated (also through a `const` alias), or passed to `Object.assign` are not
-followed, and a key written after the export (`module.exports.basePath = …`,
+reassigned, mutated (also through a `const` alias, as a target of a destructuring assignment such as
+`({ basePath: alias.basePath } = …)`, by `delete`, or as a loop target), or passed to `Object.assign`
+are not followed, and a key written after the export (`module.exports.basePath = …`,
 `module['exports'].basePath = …`, `exports.basePath = …`, or through an alias such as
 `const cfg = module.exports; cfg.basePath = …`) is unknown. When the exported object itself is
 handed to other code (`tweak(module.exports)`, `let cfg = module.exports`, `const m = module`),

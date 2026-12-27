@@ -202,3 +202,21 @@ test('숫자·문자열 키와 깊은 전개 체인도 결정적으로 처리한
   const deep = read(`${chain}\nconst s20 = { basePath: '/deep' };\nexport default { ...s0 };`);
   assert.equal(valueOf(deep.basePath), 'unknown');
 });
+
+test('구조 분해 대입·delete·반복문 대상으로 바꾼 설정 객체는 별칭을 거쳐도 리터럴 값으로 확정하지 않는다', () => {
+  // Next 15는 `/new`를 읽는다(재검토 2차 M2). 예전에는 왼쪽이 패턴인 대입을 쓰기로 보지 않아 초기값 `/old`를 확정했다.
+  const config = "const config = { basePath: '/old' };\nconst alias = config;\n";
+  for (const write of [
+    "({ basePath: alias.basePath } = { basePath: '/new' });",
+    "[alias.basePath] = ['/new'];",
+    "({ nested: { basePath: alias.basePath } } = { nested: { basePath: '/new' } });",
+    "({ basePath: alias.basePath = '/new' } = {});",
+    "({ ...alias.extra } = { basePath: '/new' });",
+    "for (alias.basePath of ['/new']) {}",
+    'delete alias.basePath;',
+    "({ basePath: config.basePath } = { basePath: '/new' });",
+  ]) assert.equal(read(`${config}${write}\nexport default config;`, 'next.config.mjs').unresolvedReason, 'non-literal-export', write);
+  // 대입의 오른쪽에서 읽기만 하거나 다른 객체에 쓰는 구조 분해는 설정을 바꾸지 않는다.
+  const reads = `${config}const copy = {};\n({ basePath: copy.basePath } = { basePath: alias.basePath });\nexport default config;`;
+  assert.equal(valueOf(read(reads, 'next.config.mjs').basePath), '/old');
+});

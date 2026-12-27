@@ -386,6 +386,17 @@ test('TypeORM·Sequelize: 다시 대입해 읽지 못한 옵션 변수로 entity
   assert.deepEqual(sequelize(['const sequelize = new Sequelize(process.env.DATABASE_URL as string);']), ['Pets']);
   assert.deepEqual(sequelize(['declare const config: any;', 'const sequelize = new Sequelize(config.database, config.username, config.password);']), ['Pets']);
   assert.deepEqual(sequelize(["const sequelize = new Sequelize('db', process.env.DB_USER!);"]), ['Pets']);
+  // 재검토 2차 M6(회귀): 문자열임이 선언에서 보이는 변수에 옮겨 담은 URI도 옵션 객체가 아니다. 실제와 1차 모두 `Pets`다.
+  for (const construct of [
+    ['const uri = process.env.DATABASE_URL as string;', 'const sequelize = new Sequelize(uri);'],
+    ["const uri: string = process.env.DATABASE_URL ?? 'sqlite::memory:';", 'const sequelize = new Sequelize(uri);'],
+    ["const host = 'localhost';", 'const uri = `postgres://${host}/app`;', 'const sequelize = new Sequelize(uri);'],
+    ['const first = process.env.DATABASE_URL!;', 'const uri = first;', 'const sequelize = new Sequelize(uri);'],
+    ['function connect(uri: string) { return new Sequelize(uri); }', 'const sequelize = connect(process.env.DATABASE_URL!);'],
+  ]) assert.deepEqual(sequelize(construct), ['Pets'], construct.join(' '));
+  // 다시 쓰는 변수와 타입을 모르는 변수는 옵션 객체일 수 있어 그대로 모름이다.
+  assert.deepEqual(sequelize(['let uri: any = process.env.DATABASE_URL as string;', `uri = ${frozen};`, 'const sequelize = new Sequelize(uri);']), ['sequelize model Pet dyn']);
+  assert.deepEqual(sequelize(['declare function load(): any;', 'const uri = load();', 'const sequelize = new Sequelize(uri);']), ['sequelize model Pet dyn']);
 });
 
 test('import x = require()만 쓰는 프로젝트도 ORM 단계를 연다', () => {

@@ -157,6 +157,18 @@ test('매개변수·지역 선언으로 가린 require는 패키지 로더로 �
   for (const head of ['for (const require of [() => ({ get: (p) => p })])', 'for (let require = () => ({ get: (p) => p }), i = 0; i < 1; i += 1)', 'for (const require in { axios: 1 })']) {
     assert.deepEqual(await scanCalls({ 'src/a.js': `export {};\n${head} { const a = require('axios'); a.get('/local'); }\n` }), [], head);
   }
+  // 중첩 블록의 `var require`는 감싼 함수 전체에서 보인다(재검토 2차 M1). 예전에는 블록의 직접 문장만 보아 GET `/local`을 냈다.
+  for (const body of [
+    "if (true) { var require = () => ({ get: (p) => p }); } const a = require('axios'); a.get('/local');",
+    "try { var require = () => ({ get: (p) => p }); } catch (e) {} const a = require('axios'); a.get('/local');",
+    "const a = require('axios'); a.get('/local'); if (true) { var require = () => ({ get: (p) => p }); }",
+  ]) assert.deepEqual(await scanCalls({ 'src/a.js': `function run() { ${body} }\nrun();\n` }), [], body);
+  // 안쪽 함수·다른 함수의 `var`와 블록 범위 `let`은 바깥의 `require`를 가리지 않고, 중첩 블록의 `var`에 담은 axios는 따라간다.
+  for (const body of [
+    "function inner() { var require = () => ({ get: (p) => p }); } const a = require('axios'); a.get('/real');",
+    "if (true) { let require = () => ({ get: (p) => p }); } const a = require('axios'); a.get('/real');",
+    "if (true) { var a = require('axios'); } a.get('/real');",
+  ]) assert.deepEqual(await scanCalls({ 'src/a.js': `function run() { ${body} }\nrun();\n` }), [['/real', 'GET', 'root']], body);
   // `createRequire`는 `module`·`node:module`에서 온 것만 로더를 만든다. 이름만 같은 프로젝트 함수가 만든 `require`는 지역 바인딩이다.
   const fake = ['export {};', 'function createRequire() { return () => ({ get: (p) => p }); }', 'const require = createRequire();', "const a = require('axios');", "a.get('/local');"].join('\n');
   assert.deepEqual(await scanCalls({ 'src/a.js': fake }), []);
