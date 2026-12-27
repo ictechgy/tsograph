@@ -55,6 +55,12 @@
   클라이언트를 넘기면 `db.order`는 `orders2`인데 `Order`를 냈다(상대 경로 import는 이미 dynamic이었다). 워크스페이스 패키지 이름의
   하위 경로를 그 패키지 디렉터리의 소스 파일로 풀어 import 묶음에 잇고, 그래도 풀리지 않는 import로 건너온 패키지는 그 소스와
   import로 이어진 패키지 밖 파일까지 정하지 않는다.
+- routes(Express 등): 구조 분해로 선언한 라우터의 초기값을 후보에서 빼고, 원본으로 바꾼 속성을 별칭으로 읽으면 초기값으로 보던
+  문제를 고쳤다(재검토 3차 H3). `let { r } = { r: a }; if (false) r = b; r.get('/ping', h)`는 실제 `/a/ping`인데 범위가
+  `/b/ping`뿐이었다. 이제 구조 분해 초기값도 조건부 후보이고, 초기값을 풀지 못하는 패턴(`let [r] = [a]`)은 범위 없는
+  `route-coverage:`를 함께 낸다. 쓰기 색인은 같은 객체를 가리키는 이름을 한 동치류로 본다: `const alias = box; box.h = nextFn;` 뒤의
+  `app.use('/held', alias.h)`를 초기값의 통과 미들웨어로 보지 않고(예전에는 종료 처리기의 경로가 한계 없이 빠졌다), 원본의 안쪽이
+  바뀌면 그 일부를 가리키는 별칭(`const part = outer.inner`)의 속성도 바뀔 수 있다고 본다.
 - routes(Fastify): 뒤늦은 skip-override 쓰기의 순서를 두 군데에서 잘못 확정하던 문제를 고쳤다(재검토 2차 H4).
   `app.register(routes, { prefix: '/v1' }); fp(routes, { name: (await app.ready(), 'late') })`는 `fp()`가 인자를 다 평가한 뒤에
   쓰므로 실제 경로가 `/v1/x`인데, `await`가 쓰는 식 안에 있어 늦은 쓰기로 보지 않고 `/x`를 냈다. 다른 모듈의 도우미에

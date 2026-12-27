@@ -560,9 +560,17 @@ class RouterInterpreter implements InterpreterContext {
    */
   private reassignedTargets(symbol: ts.Symbol, binding: Binding | undefined, declaration: ts.Declaration | undefined, frame: Frame): readonly RouterTarget[] {
     const candidates: RouterTarget[] = [];
+    // 구조 분해로 선언한 변수(`let { r } = { r: a }`)의 초기값도 후보다. 예전에는 초기값을 빼고 대입한 값만 후보로 삼아,
+    // `if (false) r = b` 뒤의 등록이 실제 라우터 `a`의 경로를 범위에서 빠뜨렸다(재검토 3차 H3). 초기값을 풀지 못하면(배열 패턴,
+    // 매개변수 패턴) 후보 목록이 실제 값을 모두 담지 못한 것이다.
+    let unreadInitial = false;
     if (binding !== undefined) candidates.push(...this.bindingTargets(binding));
     else if (declaration !== undefined && ts.isParameter(declaration)) candidates.push(...this.opaqueTargets(declaration));
-    else if (declaration !== undefined && ts.isVariableDeclaration(declaration) && declaration.initializer !== undefined) {
+    else if (declaration !== undefined && ts.isBindingElement(declaration)) {
+      const initial = this.destructuredTargets(declaration, frame);
+      candidates.push(...initial);
+      unreadInitial = initial.length === 0;
+    } else if (declaration !== undefined && ts.isVariableDeclaration(declaration) && declaration.initializer !== undefined) {
       const evaluation = frameForDeclaration(this, declaration, frame);
       if (evaluation !== undefined) candidates.push(...this.resolveTargets(declaration.initializer, evaluation));
     }
@@ -573,7 +581,7 @@ class RouterInterpreter implements InterpreterContext {
     }
     // 구조 분해 대입(`[r] = [b]`)·반복문 대상·복합 대입은 우변을 따라가지 않는다. 후보 목록이 실제 값을 모두 담지 못하므로,
     // 아는 후보의 경로만 범위로 삼으면 나머지 라우터의 실제 경로가 오류로 남는다. 범위 없는 한계로 알린다.
-    if (writes?.plain === false && candidates.length > 0 && declaration !== undefined) this.unfollowedWriteRouters.add(declaration);
+    if ((writes?.plain === false || unreadInitial) && candidates.length > 0 && declaration !== undefined) this.unfollowedWriteRouters.add(declaration);
     return conditionalTargets([...new Set(candidates)]);
   }
 

@@ -679,3 +679,44 @@ test('펼침으로 옮겨 담아 넘긴 객체를 매개변수로 바꾸면 Fast
     assert.deepEqual(factLines(await scan(lines)).map((line) => line.split(' ').slice(0, 3).join(' ')), ['GET root /old/x'], lines.join(' '));
   }
 });
+
+test('구조 분해로 선언하고 다시 대입한 라우터는 초기값도 후보이고, 원본으로 바꾼 속성은 별칭으로 읽어도 바뀐 것이다', async () => {
+  // PR #64 재검토 3차 H3: `let { r } = { r: a }; if (false) r = b; r.get('/ping', h)`는 실제 `/a/ping`인데 범위가 `/b/ping`뿐이었다.
+  const routers = ['const h = (req, res) => res.end();', 'const a = express.Router();', 'const b = express.Router();', "app.use('/a', a);", "app.use('/b', b);"];
+  const conditional = 'route-coverage: 2 route registration(s) run only under a condition';
+  for (const lines of [
+    ["let { r } = { r: a }; if (false) r = b; r.get('/ping', h);"],
+    ["const box = { r: a }; let { r } = box; if (false) r = b; r.get('/ping', h);"],
+    ["let { r: s } = { r: a }; if (process.env.X) s = b; s.get('/ping', h);"],
+    // 매개변수 패턴은 호출 인자에서 초기값을 얻는다.
+    ["function setup({ r }) { if (process.env.X) r = b; r.get('/ping', h); }", 'setup({ r: a });'],
+  ]) {
+    const document = await scanNodeProject(expressApp([...routers, ...lines]));
+    assert.deepEqual(factLines(document), [], lines.join(' '));
+    assert.deepEqual(limitationsWith(document, conditional).map((entry) => entry.scope), [{ methods: ['GET'], templates: ['/a/ping', '/b/ping'] }], lines.join(' '));
+  }
+  // 초기값을 풀지 못하는 패턴(배열, 나머지 원소)은 후보가 실제 값을 모두 담지 못하므로 범위 없는 한계를 함께 낸다.
+  for (const lines of [
+    ["let [r] = [a]; if (false) r = b; r.get('/ping', h);"],
+    ["let { ...rest } = { r: a }; if (false) rest = b; rest.get('/ping', h);"],
+  ]) {
+    const document = await scanNodeProject(expressApp([...routers, ...lines]));
+    assert.deepEqual(factLines(document), [], lines.join(' '));
+    assert.deepEqual(limitationsWith(document, UNFOLLOWED_WRITE).map((entry) => entry.scope), [undefined], lines.join(' '));
+  }
+
+  // 같은 객체를 가리키는 이름은 한 동치류다: 원본 이름으로 바꾼 속성을 별칭으로 읽어도 초기값의 함수가 아니다.
+  // 예전에는 `alias.h`를 초기값의 통과 미들웨어로 보고 실제 종료 처리기의 경로를 한계 없이 뺐다.
+  const handlers = await scanNodeProject(expressApp([
+    'const first = (q, s, next) => next();',
+    'const box = { h: first }; const alias = box; const third = alias; box.h = (q, s) => s.end();',
+    "app.use('/held', alias.h);",
+    "app.use('/third', third.h);",
+    'const inner = { h: first }; const outer = { inner }; const part = outer.inner; outer.inner.h = (q, s) => s.end();',
+    "app.use('/part', part.h);",
+    'const kept = { h: (q, s) => s.end() }; const same = kept;',
+    "app.use('/kept', same.h);",
+  ]));
+  assert.deepEqual(factLines(handlers).map((line) => line.split(' ').slice(0, 3).join(' ')), ['ANY root /kept', 'ANY root /kept/{**}']);
+  assert.deepEqual(limitationsWith(handlers, 'route-coverage: 3 registration(s) of a value passed to use() that tsograph could not resolve').map((entry) => entry.scope), [{ templatePrefixes: ['/held', '/part', '/third'] }]);
+});
