@@ -906,3 +906,42 @@ test('갈래로 고른 객체를 구조 분해한 라우터는 갈래마다의 �
   const plain = await scanNodeProject(expressApp([...routers, "const { r = a } = {}; r.get('/ping', h);", "const { s = a } = { s: b }; s.get('/pong', h);"]));
   assert.deepEqual(factLines(plain).map((line) => line.split(' ').slice(0, 3).join(' ')), ['GET root /a/ping', 'GET root /b/pong']);
 });
+
+test('후보 가운데 일부만 라우터로 풀었으면 푼 후보의 경로만으로 한계 범위를 좁히지 않는다', async () => {
+  // PR #64 재검토 6차 H3: `const routers = [b]; let { r } = false ? { r: a } : { r: routers[0] }; if (false) r = a;
+  // r.get('/ping', h)`는 실제 `/b/ping`이다. 속성을 찾고도 값(`routers[0]`)을 라우터로 풀지 못한 갈래가 있는데 다른 갈래의 `a`만
+  // 후보로 삼아 범위가 `/a/ping`뿐이었다. 풀지 못한 후보는 어느 라우터든 될 수 있으므로 범위 없는 한계를 함께 남긴다.
+  const routers = ['const h = (req, res) => res.end();', 'const a = express.Router();', 'const b = express.Router();', "app.use('/a', a);", "app.use('/b', b);", 'const routers = [b];'];
+  const unfollowed = 'router reference(s) go through a variable or property';
+  for (const lines of [
+    ["let { r } = false ? { r: a } : { r: routers[0] }; if (false) r = a; r.get('/ping', h);"],
+    ["const { r } = false ? { r: a } : { r: routers[0] }; r.get('/ping', h);"],
+    ["const { r = a } = { r: routers[0] }; r.get('/ping', h);"],
+    ["const { r } = process.env.X ? { r: a } : { r: pick() }; r.get('/ping', h);"],
+    // 구조 분해가 아닌 갈래·대체식·다시 대입도 같은 후보 목록이다.
+    ["const r = false ? a : routers[0]; r.get('/ping', h);"],
+    ["const r = routers[1] || a; r.get('/ping', h);"],
+    ["const r = routers[1] ?? a; r.get('/ping', h);"],
+    ["let r = a; if (false) r = routers[0]; r.get('/ping', h);"],
+    ["let r = routers[0]; if (false) r = a; r.get('/ping', h);"],
+    // 같은 이름으로 가린 `undefined`는 전역 값이 아니라 풀지 못한 후보다.
+    ["const undefined = routers[0]; const r = false ? a : undefined; r.get('/ping', h);"],
+  ]) {
+    const document = await scanNodeProject(expressApp([...routers, ...lines]));
+    assert.deepEqual(factLines(document), [], lines.join(' '));
+    const coverage = limitationsWith(document, 'route-coverage: ');
+    assert.equal(coverage.some((entry) => entry.text.includes(unfollowed) && entry.scope === undefined), true, lines.join(' '));
+    assert.deepEqual(coverage.filter((entry) => entry.text.includes('run only under a condition')).map((entry) => entry.scope?.['templates']), [['/a/ping']], lines.join(' '));
+  }
+  // 라우터가 아님이 보이는 갈래(`undefined`·`null`)와 모든 갈래를 푼 경우는 범위 있는 한계뿐이다(과잉 보수 방지).
+  for (const lines of [
+    ["const r = process.env.X ? a : undefined; r.get('/ping', h);"],
+    ["const r = null ?? a; r.get('/ping', h);"],
+    ["let r = null; if (process.env.X) r = a; r.get('/ping', h);"],
+    ["const { r = a } = { r: undefined }; r.get('/ping', h);"],
+    ["const r = process.env.X ? a : b; r.get('/ping', h);"],
+  ]) {
+    const document = await scanNodeProject(expressApp([...routers, ...lines]));
+    assert.equal(limitationsWith(document, 'route-coverage: ').some((entry) => entry.text.includes(unfollowed)), false, lines.join(' '));
+  }
+});

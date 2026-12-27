@@ -451,9 +451,36 @@ class RouterInterpreter implements InterpreterContext {
     if (ts.isNewExpression(node)) return this.creationTargets(node, frame);
     if (ts.isCallExpression(node)) return this.callTargets(node, frame);
     if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) return this.memberTargets(node, frame);
-    if (ts.isConditionalExpression(node)) return conditionalTargets([...this.resolveTargets(node.whenTrue, frame), ...this.resolveTargets(node.whenFalse, frame)]);
+    if (ts.isConditionalExpression(node)) return this.choiceTargets([node.whenTrue, node.whenFalse], frame);
     if (ts.isBinaryExpression(node)) return this.binaryTargets(node, frame);
     return [];
+  }
+
+  /**
+   * 여러 갈래 중 하나가 값이 되는 식의 대상이다: 갈래마다의 대상을 합친 **조건부** 후보다. 한 갈래는 라우터로 풀었는데 다른
+   * 갈래의 값을 풀지 못했으면(`false ? a : routers[0]`) 후보 목록이 실제 라우터를 모두 담지 못한 것이므로 "정하지 못함"을 남긴다
+   * ({@link noteUnreadCandidates}).
+   *
+   * @param branches 갈래 식
+   * @param frame 프레임
+   * @returns 조건부 대상 목록
+   */
+  private choiceTargets(branches: readonly ts.Expression[], frame: Frame): readonly RouterTarget[] {
+    const resolved = branches.map((branch) => ({ expression: branch, targets: this.resolveTargets(branch, frame) }));
+    this.noteUnreadCandidates(resolved);
+    return conditionalTargets(resolved.flatMap((entry) => entry.targets));
+  }
+
+  /**
+   * 후보 가운데 일부만 라우터로 풀었으면 "정하지 못함"을 남긴다. 풀지 못한 후보(`routers[0]`, 호출 결과, 매개변수)는 앱의 어느
+   * 라우터든 될 수 있으므로, 푼 후보의 경로만 범위로 삼으면 실제 라우터의 경로가 범위 밖에 남는다. 예전에는 푼 후보만 범위에
+   * 넣어 `let { r } = false ? { r: a } : { r: routers[0] }`의 실제 `/b/ping`이 빠졌다(재검토 6차 H3). 라우터가 아님이 보이는
+   * 값(`null`·`undefined`·리터럴)과 모든 후보를 풀지 못한 경우는 그대로 둔다.
+   *
+   * @param candidates 후보 식과 그 대상
+   */
+  private noteUnreadCandidates(candidates: readonly { readonly expression: ts.Expression; readonly targets: readonly RouterTarget[] }[]): void {
+    if (hasUnreadCandidate(this.checker, candidates)) this.unknownTarget = true;
   }
 
   /**
@@ -466,9 +493,7 @@ class RouterInterpreter implements InterpreterContext {
   private binaryTargets(node: ts.BinaryExpression, frame: Frame): readonly RouterTarget[] {
     const kind = node.operatorToken.kind;
     if (kind === ts.SyntaxKind.CommaToken) return this.resolveTargets(node.right, frame);
-    if (kind === ts.SyntaxKind.BarBarToken || kind === ts.SyntaxKind.QuestionQuestionToken) {
-      return conditionalTargets([...this.resolveTargets(node.left, frame), ...this.resolveTargets(node.right, frame)]);
-    }
+    if (kind === ts.SyntaxKind.BarBarToken || kind === ts.SyntaxKind.QuestionQuestionToken) return this.choiceTargets([node.left, node.right], frame);
     return kind === ts.SyntaxKind.AmpersandAmpersandToken ? conditionalTargets(this.resolveTargets(node.right, frame)) : [];
   }
 
@@ -563,9 +588,16 @@ class RouterInterpreter implements InterpreterContext {
     if (evaluation === undefined) return [];
     const fallback = element.initializer === undefined ? [] : this.resolveTargets(element.initializer, evaluation);
     const branches = choiceBranches(declaration.initializer, 0);
-    if (branches.length === 1) return this.propertyTargets(declaration.initializer, key.text, fallback, evaluation);
+    const unread = { found: false };
+    if (branches.length === 1) {
+      const targets = this.propertyTargets(declaration.initializer, key.text, fallback, evaluation, unread);
+      if (unread.found && targets.length > 0) this.unknownTarget = true;
+      return targets;
+    }
     const candidates = new Set<RouterTarget>();
-    for (const branch of branches) for (const target of this.propertyTargets(branch, key.text, fallback, evaluation)) candidates.add(target);
+    for (const branch of branches) for (const target of this.propertyTargets(branch, key.text, fallback, evaluation, unread)) candidates.add(target);
+    // 속성을 찾고도 그 값을 라우터로 풀지 못한 갈래가 있으면(`{ r: routers[0] }`) 다른 갈래의 후보만으로는 모자란다(재검토 6차 H3).
+    if (unread.found && candidates.size > 0) this.unknownTarget = true;
     return conditionalTargets([...candidates]);
   }
 
@@ -576,15 +608,17 @@ class RouterInterpreter implements InterpreterContext {
    * @param name 속성 이름
    * @param fallback 원소 기본값의 대상(없으면 빈 목록)
    * @param frame 원본을 평가할 프레임
+   * @param unread 속성을 찾고도 그 값을 라우터로 풀지 못했으면 `found`를 켠다(라우터가 아님이 보이는 값은 제외)
    * @returns 대상 목록
    */
-  private propertyTargets(source: ts.Expression, name: string, fallback: readonly RouterTarget[], frame: Frame): readonly RouterTarget[] {
+  private propertyTargets(source: ts.Expression, name: string, fallback: readonly RouterTarget[], frame: Frame, unread: { found: boolean }): readonly RouterTarget[] {
     const lookup = lookupProperty(this, source, name, frame);
     if (lookup.kind === 'absent') return fallback;
     // 원본의 속성을 읽지 못했으면 기본값만으로는 후보가 모자란다. 기본값을 후보로 돌려주더라도 "정하지 못함"은 따로 남겨야 그 위의
     // 등록이 범위 없는 한계가 된다(재검토 5차 H3). 기본값이 없을 때도 같다: 후보가 없다고 등록을 조용히 버리지 않는다.
     if (lookup.kind === 'unknown') this.unknownTarget = true;
     const found = lookup.kind === 'found' ? this.resolveTargets(lookup.expression, lookup.frame) : [];
+    if (lookup.kind === 'found' && found.length === 0 && !isPlainlyNotRouter(this.checker, lookup.expression)) unread.found = true;
     // 속성의 값이 조건 없이 라우터면 `undefined`가 아니므로 기본값은 쓰이지 않는다.
     if (fallback.length === 0 || (found.length > 0 && found.every((target) => target.conditional !== true))) return found;
     return conditionalTargets([...new Set([...found, ...fallback])]);
@@ -613,6 +647,8 @@ class RouterInterpreter implements InterpreterContext {
     // `if (false) r = b` 뒤의 등록이 실제 라우터 `a`의 경로를 범위에서 빠뜨렸다(재검토 3차 H3). 초기값을 풀지 못하면(배열 패턴,
     // 매개변수 패턴) 후보 목록이 실제 값을 모두 담지 못한 것이다.
     let unreadInitial = false;
+    // 초기값·대입값 가운데 라우터로 풀지 못한 것이 있으면(`let r = a; if (flag) r = routers[0]`) 푼 후보만으로는 모자란다(재검토 6차 H3).
+    const sources: { expression: ts.Expression; targets: readonly RouterTarget[] }[] = [];
     if (binding !== undefined) candidates.push(...this.bindingTargets(binding));
     else if (declaration !== undefined && ts.isParameter(declaration)) candidates.push(...this.opaqueTargets(declaration));
     else if (declaration !== undefined && ts.isBindingElement(declaration)) {
@@ -621,13 +657,16 @@ class RouterInterpreter implements InterpreterContext {
       unreadInitial = initial.length === 0;
     } else if (declaration !== undefined && ts.isVariableDeclaration(declaration) && declaration.initializer !== undefined) {
       const evaluation = frameForDeclaration(this, declaration, frame);
-      if (evaluation !== undefined) candidates.push(...this.resolveTargets(declaration.initializer, evaluation));
+      if (evaluation !== undefined) sources.push({ expression: declaration.initializer, targets: this.resolveTargets(declaration.initializer, evaluation) });
     }
     const writes = this.writes.writes(symbol);
     for (const assignment of writes?.assignments ?? []) {
       const evaluation = frameForDeclaration(this, assignment, frame);
-      if (evaluation !== undefined) candidates.push(...this.resolveTargets(assignment.right, evaluation));
+      if (evaluation !== undefined) sources.push({ expression: assignment.right, targets: this.resolveTargets(assignment.right, evaluation) });
     }
+    candidates.push(...sources.flatMap((source) => source.targets));
+    // 읽는 자리(등록 호출)가 "정하지 못함"을 범위 없는 한계로 남긴다. 값을 정하지 못한 속성(`r = box.r`)이 이미 남긴 표시와 겹쳐도 한 번이다.
+    if (candidates.length > 0 && sources.some((source) => source.targets.length === 0 && !isPlainlyNotRouter(this.checker, source.expression))) this.unknownTarget = true;
     // 구조 분해 대입(`[r] = [b]`)·반복문 대상·복합 대입은 우변을 따라가지 않는다. 후보 목록이 실제 값을 모두 담지 못하므로,
     // 아는 후보의 경로만 범위로 삼으면 나머지 라우터의 실제 경로가 오류로 남는다. 범위 없는 한계로 알린다.
     if ((writes?.plain === false || unreadInitial) && candidates.length > 0 && declaration !== undefined) this.unfollowedWriteRouters.add(declaration);
@@ -1356,6 +1395,35 @@ function looksLikeRouteRegistration(call: ts.CallExpression): boolean {
 function indirectCallee(callee: ts.Expression): ts.Expression | undefined {
   const node = unwrap(callee);
   return ts.isPropertyAccessExpression(node) && ['call', 'apply', 'bind'].includes(node.name.text) ? node.expression : undefined;
+}
+
+/**
+ * 후보 가운데 라우터로 푼 것과 풀지 못한 것이 섞였는지 본다. 라우터가 아님이 보이는 후보는 풀지 못한 것으로 세지 않는다.
+ *
+ * @param checker TypeChecker
+ * @param candidates 후보 식과 그 대상
+ * @returns 섞였으면 true
+ */
+function hasUnreadCandidate(checker: ts.TypeChecker, candidates: readonly { readonly expression: ts.Expression; readonly targets: readonly RouterTarget[] }[]): boolean {
+  if (candidates.every((candidate) => candidate.targets.length === 0)) return false;
+  return candidates.some((candidate) => candidate.targets.length === 0 && !isPlainlyNotRouter(checker, candidate.expression));
+}
+
+/**
+ * 식의 값이 라우터가 아님이 구문으로 보이는지 본다: `null`·`undefined`·`void 0`, 문자열·숫자·불리언 리터럴, 객체·배열 리터럴,
+ * 함수·클래스 식이다. 이런 값은 "풀지 못한 라우터 후보"가 아니다(`flag ? router : undefined`). `undefined`는 전역 값일 때만
+ * 그렇다: `const undefined = routers[0]`처럼 같은 이름으로 선언한 변수는 풀지 못한 후보다.
+ *
+ * @param checker TypeChecker
+ * @param expression 식
+ * @returns 라우터가 아니면 true
+ */
+function isPlainlyNotRouter(checker: ts.TypeChecker, expression: ts.Expression): boolean {
+  const node = unwrap(expression);
+  if (node.kind === ts.SyntaxKind.NullKeyword || node.kind === ts.SyntaxKind.TrueKeyword || node.kind === ts.SyntaxKind.FalseKeyword) return true;
+  if (ts.isIdentifier(node)) return node.text === 'undefined' && (symbolAt(checker, node)?.declarations ?? []).length === 0;
+  return ts.isVoidExpression(node) || ts.isStringLiteralLike(node) || ts.isTemplateExpression(node) || ts.isNumericLiteral(node)
+    || ts.isObjectLiteralExpression(node) || ts.isArrayLiteralExpression(node) || ts.isFunctionExpression(node) || ts.isArrowFunction(node) || ts.isClassExpression(node);
 }
 
 /**
