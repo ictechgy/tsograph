@@ -189,6 +189,11 @@ export class ScopeIsolation {
    * 않는다 — 호출자가 그 범위 전체를 건너온 것으로 본다. 예전에는 디렉터리에서 바로 찾아, `"./list": "./src/list.js"`인 패키지의
    * `@fixture/sql/list`를 진입점이 아닌 `sql/list.ts`에 이었다(재검토 4차 H11).
    *
+   * 표가 가리킨 파일이 디스크에 있으면 그 파일이 진입점이다(Node는 적힌 경로를 그대로 연다). 스캔한 소스면 그 파일에 잇고,
+   * 아니면 풀지 않는다. 그 파일이 없을 때만 TypeScript처럼 확장자를 바꿔 찾는다(빌드 전의 `./src/list.js` → `list.ts`). 예전에는
+   * `src/list.js`와 `src/list.ts`가 함께 있을 때 늘 `list.ts`에 이어, 실제 진입점 `list.js`가 다시 내보내는 패키지 밖 함수가
+   * 가져간 쪽과 이어지지 않았다(재검토 5차 H11).
+   *
    * @param importer 가져오는 파일 절대 경로
    * @param specifier import 지정자
    * @returns 소스 절대 경로, 풀지 못하면 undefined
@@ -199,6 +204,8 @@ export class ScopeIsolation {
       const subpath = `.${specifier.slice(pkg.name.length)}`;
       const target = 'exports' in pkg ? exportTarget(pkg.exports, subpath) : subpath;
       if (target === undefined) continue;
+      const literal = 'exports' in pkg ? this.resolver.literalFile(`${pkg.directory}${target.slice(1)}`, importer) : undefined;
+      if (literal !== undefined) return literal === 'unscanned' ? undefined : literal;
       const offset = relative(dirname(importer), `${pkg.directory}${target.slice(1)}`).split(sep).join('/');
       const resolved = this.resolver.resolve(offset.startsWith('.') ? offset : `./${offset}`, importer);
       if (resolved !== undefined) return resolved;

@@ -505,3 +505,40 @@ test('제 스키마를 읽지 못한 패키지의 호출은 다른 패키지의 
   assert.deepEqual(outsideLines, ['packages/pg/src/b.ts db.order dyn', ...sqlOwn]);
   assert.ok(outside.limitations.some((line) => line.startsWith('schema-outside-project: 1 ')));
 });
+
+test('exports가 가리킨 .js 파일이 있으면 옆의 .ts가 아니라 그 파일을 진입점으로 잇는다', () => {
+  // PR #64 재검토 5차 H11: `"./list": "./src/list.js"`인데 `src/list.js`(패키지 밖 `tools/list.ts`를 다시 내보낸다)와
+  // `src/list.ts`(`decoy`)가 함께 있으면 Node는 `.js`를 연다. 예전에는 확장자를 바꿔 `list.ts`에 이어 `tools/list.ts`가 pg와
+  // 이어지지 않았고, pg가 넘긴 클라이언트의 `db.order`(실제 `orders2`)를 sql의 `Order`로 확정했다.
+  const manifest = (name: string, extra: object = {}): string => JSON.stringify({ name, dependencies: { prisma: '6.19.2', '@prisma/client': '6.19.2' }, ...extra });
+  const schema = (body: string): string => `datasource db {\n  provider = "postgresql"\n}\ngenerator client {\n  provider = "prisma-client"\n  output = "../generated"\n}\n${body}`;
+  const crossing = "import { PrismaClient } from '../generated/client';\nimport { list } from '@fixture/sql/list';\nexport const rows = () => list(new PrismaClient());\n";
+  const files = {
+    'package.json': '{}',
+    'packages/sql/package.json': manifest('@fixture/sql', { exports: { './list': './src/list.js' } }),
+    'packages/sql/prisma/schema.prisma': schema(oneModel('Order')),
+    'packages/sql/src/list.js': "exports.list = require('../../../tools/list.ts').list;\n",
+    'packages/sql/src/list.ts': 'export const decoy = 1;\n',
+    'tools/list.ts': "import type { PrismaClient } from '../packages/sql/generated/client';\nexport function list(db: PrismaClient) { return db.order.findMany({ select: { id: true } }); }\n",
+    'packages/pg/package.json': manifest('@fixture/pg'),
+    'packages/pg/prisma/schema.prisma': schema('model Order {\n  id Int @id\n  @@map("orders2")\n}\n'),
+    'packages/pg/src/main.ts': crossing,
+  };
+  const usageLines = (project: Record<string, string>): string[] => factLines(extractProject(project)).filter((line) => line.includes('tools/list.ts')).map((line) => line.slice(line.indexOf(' ') + 1, line.lastIndexOf(' @')));
+  assert.deepEqual(usageLines(files), ['db.order dyn']);
+  const tsconfig = JSON.stringify({
+    compilerOptions: { allowJs: true, noEmit: true, module: 'nodenext', moduleResolution: 'nodenext', allowImportingTsExtensions: true },
+    files: ['packages/sql/src/list.js', 'packages/sql/src/list.ts', 'tools/list.ts', 'packages/pg/src/main.ts'],
+  });
+  assert.deepEqual(usageLines({ ...files, 'tsconfig.json': tsconfig }), ['db.order dyn']);
+  // 진입점 `.js`가 그 함수를 내보내지 않으면(옆의 `.ts`만 다시 내보낸다) pg는 그 함수에 닿지 않는다: 가져온 생성 클라이언트의 스키마다.
+  const decoyEntry = { ...files, 'packages/sql/src/list.js': 'exports.decoy = 1;\n', 'packages/sql/src/list.ts': "export { list } from '../../../tools/list';\n" };
+  assert.deepEqual(usageLines(decoyEntry), ['Order', 'Order.id']);
+  // 스캔하지 않는 파일(JSON)이 진입점이면 어느 소스에도 잇지 못한다: 그 범위 전체를 건너온 것으로 본다.
+  const opaque = { ...files, 'packages/sql/package.json': manifest('@fixture/sql', { exports: { './list': './src/list.json' } }), 'packages/sql/src/list.json': '{}' };
+  assert.deepEqual(usageLines(opaque), ['db.order dyn']);
+  // `.js`가 없을 때만 빌드 전 소스(`list.ts`)로 바꿔 찾는다.
+  const { 'packages/sql/src/list.js': _removed, ...unbuilt } = files;
+  assert.deepEqual(usageLines({ ...unbuilt, 'packages/sql/src/list.ts': "export { list } from '../../../tools/list';\n" }), ['db.order dyn']);
+  assert.deepEqual(usageLines({ ...unbuilt, 'packages/sql/src/list.ts': "export { list } from '../../../tools/list';\n", 'packages/pg/src/main.ts': "export const none = 1;\n" }), ['Order', 'Order.id']);
+});

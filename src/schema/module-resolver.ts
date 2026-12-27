@@ -117,6 +117,21 @@ export class ModuleResolver {
   }
 
   /**
+   * 런타임이 글자 그대로 여는 경로(패키지 `exports`의 대상)에 있는 파일을 본다. TypeScript 해석은 `./src/list.js`를 옆의
+   * `list.ts`로 바꿔 찾지만 Node는 적힌 파일을 그대로 연다. 그래서 적힌 파일이 디스크에 있으면 확장자를 바꾼 이웃이 아니라 그
+   * 파일이 진입점이다(재검토 5차 H11).
+   *
+   * @param path 절대 경로
+   * @param importer 가져오는 파일 절대 경로
+   * @returns 스캔한 소스면 그 경로, 디스크에 있지만 따라갈 수 없는 파일이면 `'unscanned'`, 그 경로에 파일이 없으면 undefined
+   */
+  literalFile(path: string, importer: string): string | 'unscanned' | undefined {
+    if (this.kindOf(path) !== 'file') return undefined;
+    if (!this.sourceFiles.has(path) || this.ownership?.blocked(importer) === true) return 'unscanned';
+    return this.ownership !== undefined && (this.ownership.blocked(path) || !this.ownership.compatible(importer, path)) ? 'unscanned' : path;
+  }
+
+  /**
    * 지정자가 가리킬 수 있는 절대 경로 후보를 파일 존재와 무관하게 만든다.
    *
    * 생성 클라이언트 출력 디렉터리처럼 저장소에 커밋되지 않았을 수 있는 대상을 판정할 때 쓴다.
