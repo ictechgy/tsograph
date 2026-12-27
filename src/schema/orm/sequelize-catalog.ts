@@ -774,8 +774,13 @@ function looksLikeString(expression: ts.Expression, evaluator: OrmEvaluator, dep
 
 /**
  * 식의 값이 문자열이 아님이 구문으로 보이는지 본다: 객체·배열 리터럴, `new`, 함수·클래스 식, 숫자·불리언·`null` 리터럴, 그리고
- * 그런 값을 초기값·대입값으로 받은 변수와 그런 갈래가 있는 조건식·`??`·`||`다. 타입 단언과 괄호는 벗기고 본다. 호출 결과나
- * 속성처럼 보이지 않는 값은 아니라고 답한다(단언을 믿는다).
+ * 그런 값을 초기값·대입값으로 받은 변수와 그런 갈래가 있는 조건식·`??`·`||`다. 타입 단언과 괄호는 벗기고 본다. 호출 결과처럼
+ * 보이지 않는 값은 아니라고 답한다(단언을 믿는다).
+ *
+ * 속성 접근(`cfg.db`)은 그 속성의 값을 따라간다({@link memberSources}): 값이 보이면 그 값으로 답하고, 보이지 않는데 뿌리가
+ * `any`로 선언한 변수면 무엇이든 담길 수 있으므로 문자열이 아닐 수 있다고 답한다. 예전에는 속성 접근을 보이지 않는 값으로 넘겨
+ * `const cfg: any = { db: true ? { define: { freezeTableName: true } } : undefined }; new Sequelize(cfg.db as string)`의 옵션
+ * 객체를 연결 URI로 읽었다(재검토 6차 M6).
  *
  * @param expression 식
  * @param evaluator 평가기
@@ -794,14 +799,112 @@ function holdsNonString(expression: ts.Expression, evaluator: OrmEvaluator, dept
     const fallback = operator === ts.SyntaxKind.QuestionQuestionToken || operator === ts.SyntaxKind.BarBarToken;
     return fallback && (holdsNonString(node.left, evaluator, depth + 1) || holdsNonString(node.right, evaluator, depth + 1));
   }
+  if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) {
+    if (isEnvironmentObject(node.expression)) return false;
+    const members = memberSources(node, evaluator, depth + 1);
+    return members === 'opaque' ? rootIsAny(node, evaluator) : members.some((member) => holdsNonString(member, evaluator, depth + 1));
+  }
   if (!ts.isIdentifier(node)) return false;
-  const origin = evaluator.binder.originOf(node);
+  return (variableSources(node, evaluator) ?? []).some((source) => holdsNonString(source, evaluator, depth + 1));
+}
+
+/**
+ * 식별자가 가리키는 변수가 담을 수 있는 값 식(초기값과 단순 대입의 오른쪽)이다.
+ *
+ * @param identifier 식별자
+ * @param evaluator 평가기
+ * @returns 값 식 목록, 변수 선언이 아니면 undefined
+ */
+function variableSources(identifier: ts.Identifier, evaluator: OrmEvaluator): ts.Expression[] | undefined {
+  const origin = evaluator.binder.originOf(identifier);
   const declaration = origin.kind === 'declaration' ? origin.declaration : undefined;
-  if (declaration === undefined || !ts.isVariableDeclaration(declaration)) return false;
+  if (declaration === undefined || !ts.isVariableDeclaration(declaration)) return undefined;
   const symbol = evaluator.binder.declaredSymbol(declaration);
   const assigned = symbol === undefined ? [] : evaluator.binder.writes.writes(symbol)?.assignments ?? [];
-  const sources = [...(declaration.initializer === undefined ? [] : [declaration.initializer]), ...assigned.map((assignment) => assignment.right)];
-  return sources.some((source) => holdsNonString(source, evaluator, depth + 1));
+  return [...(declaration.initializer === undefined ? [] : [declaration.initializer]), ...assigned.map((assignment) => assignment.right)];
+}
+
+/**
+ * 속성 접근 `owner.name`이 꺼낼 수 있는 값 식을 모은다. 소유 객체를 변수의 초기값·대입값, 조건식·`??`·`||`의 갈래, 안쪽 속성
+ * 접근으로 따라가 객체 리터럴에 닿으면 그 속성의 값 식이다. 객체 리터럴에 닿지 못하거나(호출 결과, 매개변수, import), 속성이
+ * 리터럴에 없거나 전개에 가릴 수 있거나, 키를 모르거나, 그 객체가 선언 뒤에 바뀔 수 있으면 `'opaque'`다.
+ *
+ * @param access 속성 접근
+ * @param evaluator 평가기
+ * @param depth 따라간 깊이
+ * @returns 값 식 목록 또는 `'opaque'`
+ */
+function memberSources(access: ts.PropertyAccessExpression | ts.ElementAccessExpression, evaluator: OrmEvaluator, depth: number): ts.Expression[] | 'opaque' {
+  const name = ts.isPropertyAccessExpression(access) ? access.name.text
+    : ts.isStringLiteralLike(access.argumentExpression) ? access.argumentExpression.text : undefined;
+  const owners = name === undefined ? 'opaque' : objectSources(access.expression, evaluator, depth);
+  if (name === undefined || owners === 'opaque') return 'opaque';
+  const members: ts.Expression[] = [];
+  for (const owner of owners) {
+    const member = owner.properties.some((property) => ts.isSpreadAssignment(property)) ? undefined : objectMember(owner, name);
+    if (member === undefined) return 'opaque';
+    members.push(member);
+  }
+  return members;
+}
+
+/**
+ * 식이 가리킬 수 있는 객체 리터럴을 모은다({@link memberSources}의 소유 객체 쪽).
+ *
+ * @param expression 소유 객체 식
+ * @param evaluator 평가기
+ * @param depth 따라간 깊이
+ * @returns 객체 리터럴 목록 또는 `'opaque'`
+ */
+function objectSources(expression: ts.Expression, evaluator: OrmEvaluator, depth: number): ts.ObjectLiteralExpression[] | 'opaque' {
+  let node = expression;
+  while (ts.isParenthesizedExpression(node) || ts.isNonNullExpression(node) || ts.isSatisfiesExpression(node) || ts.isAsExpression(node) || ts.isTypeAssertionExpression(node)) node = node.expression;
+  if (depth > 8) return 'opaque';
+  if (ts.isObjectLiteralExpression(node)) return [node];
+  let candidates: readonly ts.Expression[] | 'opaque' | undefined;
+  if (ts.isConditionalExpression(node)) candidates = [node.whenTrue, node.whenFalse];
+  else if (ts.isBinaryExpression(node) && (node.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken || node.operatorToken.kind === ts.SyntaxKind.BarBarToken)) candidates = [node.left, node.right];
+  else if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) candidates = memberSources(node, evaluator, depth + 1);
+  else if (ts.isIdentifier(node)) candidates = isMutatedBinding(node, evaluator) ? 'opaque' : variableSources(node, evaluator);
+  if (candidates === undefined || candidates === 'opaque' || candidates.length === 0) return 'opaque';
+  const objects: ts.ObjectLiteralExpression[] = [];
+  for (const candidate of candidates) {
+    const found = objectSources(candidate, evaluator, depth + 1);
+    if (found === 'opaque') return 'opaque';
+    objects.push(...found);
+  }
+  return objects;
+}
+
+/**
+ * 식별자가 가리키는 객체의 속성(안쪽 포함)이 선언 뒤에 바뀔 수 있는지 본다. 바뀔 수 있으면 리터럴에 적힌 값이 읽는 시점의 값이
+ * 아닐 수 있다.
+ *
+ * @param identifier 식별자
+ * @param evaluator 평가기
+ * @returns 바뀔 수 있으면 true
+ */
+function isMutatedBinding(identifier: ts.Identifier, evaluator: OrmEvaluator): boolean {
+  const origin = evaluator.binder.originOf(identifier);
+  const symbol = origin.kind === 'declaration' ? evaluator.binder.declaredSymbol(origin.declaration) : undefined;
+  return symbol !== undefined && (evaluator.binder.writes.isMutated(symbol) || evaluator.binder.writes.isDeeplyMutated(symbol));
+}
+
+/**
+ * 속성 접근 사슬의 뿌리가 `any`로 선언한 변수·매개변수인지 본다. `any`인 객체의 속성은 표기와 상관없이 무엇이든 담는다.
+ *
+ * @param access 속성 접근
+ * @param evaluator 평가기
+ * @returns `any`로 선언했으면 true
+ */
+function rootIsAny(access: ts.Expression, evaluator: OrmEvaluator): boolean {
+  let root = access;
+  while (ts.isPropertyAccessExpression(root) || ts.isElementAccessExpression(root) || ts.isParenthesizedExpression(root) || ts.isNonNullExpression(root)) root = root.expression;
+  if (!ts.isIdentifier(root)) return false;
+  const origin = evaluator.binder.originOf(root);
+  const declaration = origin.kind === 'declaration' ? origin.declaration : undefined;
+  if (declaration === undefined || (!ts.isVariableDeclaration(declaration) && !ts.isParameter(declaration))) return false;
+  return declaration.type?.kind === ts.SyntaxKind.AnyKeyword;
 }
 
 /**

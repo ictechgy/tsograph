@@ -459,8 +459,25 @@ test('TypeORM·Sequelize: 다시 대입해 읽지 못한 옵션 변수로 entity
     const lines = sequelize(construct);
     assert.equal(lines.length === 1 && (lines[0] === 'Pet' || lines[0] === 'sequelize model Pet dyn'), true, `${construct.join(' ')} → ${lines.join()}`);
   }
+  // 재검토 6차 M6: 단언 아래의 속성 접근도 그 속성의 값을 따라간다(실제 Sequelize 6.37.7: `Pet`). 예전에는 속성 접근을 보이지
+  // 않는 값으로 넘겨 `cfg.db as string`의 옵션 객체를 연결 URI로 읽고 `Pets`를 냈다.
+  for (const construct of [
+    [`const cfg: any = { db: true ? ${frozen} : undefined };`, 'const uri = cfg.db as string;', 'const sequelize = new Sequelize(uri);'],
+    [`const cfg: any = { db: ${frozen} };`, "const sequelize = new Sequelize(cfg['db'] as string);"],
+    [`const cfg: any = { nested: { db: ${frozen} } };`, 'const uri: string = cfg.nested.db as string;', 'const sequelize = new Sequelize(uri);'],
+    [`const cfg = { db: false ? 'sqlite::memory:' : ${frozen} };`, 'const sequelize = new Sequelize(cfg.db as unknown as string);'],
+    // 값이 보이지 않는 `any` 객체의 속성과, 선언 뒤에 바뀐 객체의 속성은 무엇이든 담을 수 있다.
+    ['declare const cfg: any;', 'const sequelize = new Sequelize(cfg.db as string);'],
+    ["const cfg: any = { db: 'sqlite::memory:' };", `cfg.db = ${frozen};`, 'const sequelize = new Sequelize(cfg.db as string);'],
+  ]) {
+    const lines = sequelize(construct);
+    assert.equal(lines.length === 1 && (lines[0] === 'Pet' || lines[0] === 'sequelize model Pet dyn'), true, `${construct.join(' ')} → ${lines.join()}`);
+  }
   // 단언 안의 값이 옵션 객체로 보이지 않으면(환경 변수, 문자열 변수) 그대로 연결 URI다.
   for (const construct of [
+    ["const cfg: any = { db: 'sqlite::memory:' };", 'const sequelize = new Sequelize(cfg.db as string);'],
+    ["const cfg = { db: { url: process.env.DATABASE_URL } };", 'const sequelize = new Sequelize(cfg.db.url as string);'],
+    ['declare const cfg: { db: string };', 'const sequelize = new Sequelize(cfg.db as string);'],
     ['const sequelize = new Sequelize(process.env.DATABASE_URL as string);'],
     ['const raw = process.env.DATABASE_URL;', 'const uri: string = raw as string;', 'const sequelize = new Sequelize(uri);'],
     ["const raw: unknown = 'sqlite::memory:';", 'const sequelize = new Sequelize(<string>raw);'],
