@@ -148,12 +148,15 @@ export class DrizzleCatalog {
 
   /**
    * 식이 다시 대입되거나 속성이 바뀌는 프로젝트 변수, 또는 그런 변수에서 꺼낸 속성(`opts.schema`)인지 본다
-   * (`let s = {…}; s = {…};`, `s.row = other`).
+   * (`let s = {…}; s = {…};`, `s.row = other`). 바뀌지 않는 지역 변수는 초기값과 구조 분해의 원본을 따라가 다시 따진다:
+   * `const schema = opts.schema`·`const { schema } = opts`도 바뀐 `opts`에서 꺼낸 값이다. 예전에는 뿌리 이름만 보아 별칭에 한 번
+   * 옮겨 담으면 export 이름으로 대신했다(재검토 3차 H9).
    *
    * @param expression 식
+   * @param depth 초기값을 따라간 깊이
    * @returns 그런 변수면 true
    */
-  private isRewrittenBinding(expression: ts.Expression): boolean {
+  private isRewrittenBinding(expression: ts.Expression, depth = 0): boolean {
     let node = unwrap(expression);
     while (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) node = unwrap(node.expression);
     if (!ts.isIdentifier(node)) return false;
@@ -162,7 +165,10 @@ export class DrizzleCatalog {
     const symbol = declaration !== undefined && (ts.isVariableDeclaration(declaration) || ts.isBindingElement(declaration) || ts.isParameter(declaration)) ? this.evaluator.binder.declaredSymbol(declaration) : undefined;
     if (symbol === undefined) return false;
     const writes = this.evaluator.binder.writes;
-    return writes.isReassigned(symbol) || writes.isMutated(symbol) || writes.isDeeplyMutated(symbol);
+    if (writes.isReassigned(symbol) || writes.isMutated(symbol) || writes.isDeeplyMutated(symbol)) return true;
+    if (depth > MAX_ALIAS_DEPTH) return true;
+    const source = declaration === undefined ? undefined : bindingSource(declaration);
+    return source !== undefined && this.isRewrittenBinding(source, depth + 1);
   }
 
 
@@ -502,6 +508,21 @@ function drizzleDatabaseType(target: OrmValue | { readonly kind: 'global' }, nod
   return { kind: 'drizzle-db', schema };
 }
 
+/** 지역 별칭의 초기값을 따라가는 최대 깊이다. */
+const MAX_ALIAS_DEPTH = 8;
+
+/**
+ * 변수 선언·구조 분해 원소가 값을 받는 식이다(`const s = opts.schema`의 `opts.schema`, `const { schema } = opts`의 `opts`).
+ *
+ * @param declaration 선언
+ * @returns 값을 받는 식, 없으면 undefined
+ */
+function bindingSource(declaration: ts.Declaration): ts.Expression | undefined {
+  let current: ts.Node = declaration;
+  while (ts.isBindingElement(current)) current = current.parent.parent;
+  return ts.isVariableDeclaration(current) ? current.initializer : undefined;
+}
+
 /**
  * `drizzle(client, options)`·`drizzle({ client, … })`의 옵션 객체다. 식별자는 값으로 따라간다. 둘째 인자는 늘 옵션이므로
  * 객체로 읽지 못하면 "옵션 없음"이 아니라 모름이다(`let opts = {…}; opts = {…}; drizzle(client, opts)`). 인자가 하나면 클라이언트·
@@ -520,21 +541,24 @@ function drizzleOptions(call: ts.CallExpression, evaluator: OrmEvaluator): ts.Ob
 
 /**
  * 식이 객체 리터럴을 받은 적이 있는 변수인지 본다(`let opts = { client, schema }; opts = { … }`). 그런 변수를 하나뿐인 인자로
- * 주면 클라이언트가 아니라 읽지 못한 옵션 객체다.
+ * 주면 클라이언트가 아니라 읽지 못한 옵션 객체다. 다른 변수를 옮겨 담은 변수(`const cfg = opts`)는 그 변수로 다시 따진다 —
+ * 예전에는 한 번 옮겨 담으면 "옵션 없음"으로 읽었다(재검토 3차 H9).
  *
  * @param expression 식
  * @param evaluator 평가기
+ * @param depth 옮겨 담은 변수를 따라간 깊이
  * @returns 그런 변수면 true
  */
-function holdsObjectLiteral(expression: ts.Expression, evaluator: OrmEvaluator): boolean {
+function holdsObjectLiteral(expression: ts.Expression, evaluator: OrmEvaluator, depth = 0): boolean {
   const node = unwrap(expression);
-  if (!ts.isIdentifier(node)) return false;
+  if (ts.isObjectLiteralExpression(node)) return true;
+  if (!ts.isIdentifier(node) || depth > MAX_ALIAS_DEPTH) return false;
   const origin = evaluator.binder.originOf(node);
   const declaration = origin.kind === 'declaration' ? origin.declaration : undefined;
   if (declaration === undefined || !ts.isVariableDeclaration(declaration)) return false;
   const symbol = evaluator.binder.declaredSymbol(declaration);
   const assigned = symbol === undefined ? [] : evaluator.binder.writes.writes(symbol)?.assignments ?? [];
-  return [...(declaration.initializer === undefined ? [] : [declaration.initializer]), ...assigned.map((assignment) => assignment.right)].some((value) => ts.isObjectLiteralExpression(unwrap(value)));
+  return [...(declaration.initializer === undefined ? [] : [declaration.initializer]), ...assigned.map((assignment) => assignment.right)].some((value) => holdsObjectLiteral(value, evaluator, depth + 1));
 }
 
 /**

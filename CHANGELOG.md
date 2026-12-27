@@ -81,6 +81,15 @@
   `api.defaults.method = 'post'`면 실제 POST인데 PUT이었다. 문자열·상수 키의 대괄호 접근과 구조 분해(`const { defaults: d } = axios`,
   `({ defaults: d } = axios)`)로 통째로 꺼낸 `defaults`도 그 클라이언트의 변경으로 세고, 호출이 직접 method를 쓰지 않았으면 create
   설정의 method가 있어도 바뀐 클라이언트의 호출은 `methodDynamic`이다.
+- schema(ORM 공통): 이름공간 import를 거친 nullish일 수 있는 값의 `??`·`||` 대체값을 버리고 왼쪽으로 확정하던 문제를 고쳤다
+  (재검토 3차 H8). `names.ts`의 `export const table = false ? 'old' : null`을 `import * as names`로 읽은
+  `pgTable(names.table ?? 'live', …)`는 실제 `live`인데 `old`를 냈다. 이름공간 멤버(`names.table`, `names['table']`, 다시 내보낸
+  이름, `export * as`)와 기본 import(`export default 식`)의 선언까지 따라가 nullish일 수 있는지 보고, 풀지 못한 멤버는 그럴 수
+  있다고 본다.
+- schema(Drizzle): 바뀐 옵션·스키마를 지역 변수에 한 번 옮겨 담으면 export 이름으로 대신하던 문제를 고쳤다(재검토 3차 H9).
+  `opts.schema = { row: actual }; const schema = opts.schema; drizzle(client, { schema })`와, 다시 대입한 하나뿐인 옵션을 옮겨 담은
+  `const cfg = opts; drizzle(cfg)`는 실제 `live`인데 export 이름 `row`의 `decoy`를 냈다. 바뀌지 않는 지역 변수는 초기값과 구조
+  분해의 원본(`const { schema } = opts`)을 따라가 다시 따지고, 읽지 못하면 dynamic 사실과 `orm-naming-unverified:`로 낸다.
 - routes(Fastify): 뒤늦은 skip-override 쓰기의 순서를 두 군데에서 잘못 확정하던 문제를 고쳤다(재검토 2차 H4).
   `app.register(routes, { prefix: '/v1' }); fp(routes, { name: (await app.ready(), 'late') })`는 `fp()`가 인자를 다 평가한 뒤에
   쓰므로 실제 경로가 `/v1/x`인데, `await`가 쓰는 식 안에 있어 늦은 쓰기로 보지 않고 `/x`를 냈다. 다른 모듈의 도우미에

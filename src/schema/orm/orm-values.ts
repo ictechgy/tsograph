@@ -641,9 +641,21 @@ export class OrmEvaluator {
     if (ts.isCallExpression(node)) return this.callMayBeNullish(node, depth);
     if (!ts.isIdentifier(node)) return false;
     const origin = this.binder.originOf(node);
-    const declaration = origin.kind === 'declaration' ? origin.declaration : undefined;
-    if (declaration !== undefined && (ts.isBindingElement(declaration) || ts.isParameter(declaration))) return true;
-    if (declaration === undefined || !ts.isVariableDeclaration(declaration) || declaration.initializer === undefined) return false;
+    return origin.kind === 'declaration' && this.declarationMayBeNullish(origin.declaration, depth);
+  }
+
+  /**
+   * 선언이 담은 값이 nullish일 수 있는지 본다: 변수의 초기값과 대입값, `export default 식`의 식이다. 구조 분해 원소와 매개변수는
+   * 출처를 따라가지 않으므로 그럴 수 있다고 본다. 함수·클래스 선언은 값이 있다.
+   *
+   * @param declaration 선언
+   * @param depth 깊이
+   * @returns nullish일 수 있으면 true
+   */
+  private declarationMayBeNullish(declaration: ts.Declaration, depth: number): boolean {
+    if (ts.isBindingElement(declaration) || ts.isParameter(declaration)) return true;
+    if (ts.isExportAssignment(declaration)) return this.mayBeNullish(declaration.expression, depth + 1);
+    if (!ts.isVariableDeclaration(declaration) || declaration.initializer === undefined) return false;
     const symbol = this.binder.declaredSymbol(declaration);
     const assigned = symbol === undefined ? [] : this.binder.writes.writes(symbol)?.assignments ?? [];
     return [declaration.initializer, ...assigned.map((assignment) => assignment.right)].some((value) => this.mayBeNullish(value, depth + 1));
@@ -661,6 +673,13 @@ export class OrmEvaluator {
   private memberMayBeNullish(access: ts.PropertyAccessExpression | ts.ElementAccessExpression, name: string, depth: number): boolean {
     if (access.questionDotToken !== undefined) return true;
     const owner = this.valueOf(access.expression);
+    // 이름공간 import(`import * as names from './names'`)의 멤버는 그 모듈이 내보낸 선언이다. 예전에는 객체 리터럴만 따라가
+    // `names.table ?? 'live'`의 nullish 갈래를 잊고 `'old'`로 확정했다(재검토 3차 H8).
+    if (owner.kind === 'module') {
+      const origin = this.binder.exportsOf(owner.sourceFile).get(name);
+      if (origin === undefined) return true;
+      return origin.kind === 'declaration' ? this.declarationMayBeNullish(origin.declaration, depth) : origin.kind === 'unknown';
+    }
     if (owner.kind !== 'object') return owner.kind === 'unknown';
     const found = this.propertyOf(owner.node, name, 0);
     return found === undefined || found === null || this.mayBeNullish(found, depth + 1);
