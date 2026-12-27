@@ -981,6 +981,23 @@ test('다른 파일의 뒤늦은 skip-override 쓰기는 플러그인을 선언�
   assert.deepEqual(factLines(await scanNodeProject({ 'package.json': manifest, 'src/plugin.js': bare, 'src/main.js': main, 'src/entry.js': entry })), ['GET root {dynamic} - dynamic{"templatePrefixes":["/"]}']);
 });
 
+test('쓰는 식 안의 await와, 쓰기보다 앞에서 바인딩을 넘겨받은 도우미의 등록은 순서를 몰라 접두사를 확정하지 않는다', async () => {
+  const unproven = 'GET root {dynamic} - dynamic{"templatePrefixes":["/"]}';
+  const register = "app.register(routes, { prefix: '/v1' });";
+  // 실제 fastify 5: `fp()`는 인자를 다 평가한 뒤에 쓰므로 인자 안의 `ready()`가 먼저 플러그인을 `/v1` 아래에서 실행한다.
+  assert.deepEqual(factLines(await scanNodeProject(moduleApp([register, "fp(routes, { name: (await app.ready(), 'late') });"]))), [unproven]);
+  assert.deepEqual(factLines(await scanNodeProject(moduleApp([register, "routes[Symbol.for('skip-override')] = (await app.ready(), true);"]))), [unproven]);
+  // `await fp(routes)`는 `fp()`가 끝난 뒤에 기다리므로 쓰기가 먼저다.
+  assert.deepEqual(factLines(await scanNodeProject(moduleApp([register, 'await fp(routes);']))), ['GET root /x strict']);
+  // 다른 모듈의 도우미가 `await`보다 앞에서 등록하면 등록 호출이 다른 파일에 있어도 플러그인은 `/v1` 아래에서 실행된다.
+  const mount = { 'src/mount.js': "export function mount(a, p) { a.register(p, { prefix: '/v1' }); }\n" };
+  const helper = "import { mount } from './mount.js';";
+  assert.deepEqual(factLines(await scanNodeProject(moduleApp([helper, 'mount(app, routes);', 'await app.ready();', 'fp(routes);'], mount))), [unproven]);
+  // `await`가 없거나 도우미 호출이 쓰기보다 뒤면 순서가 정해져 있다.
+  assert.deepEqual(factLines(await scanNodeProject(moduleApp([helper, 'mount(app, routes);', 'fp(routes);'], mount))), ['GET root /x strict']);
+  assert.deepEqual(factLines(await scanNodeProject(moduleApp([helper, 'await app.ready();', 'fp(routes);', 'mount(app, routes);'], mount))), ['GET root /x strict']);
+});
+
 test('풀지 못한 플러그인의 route-coverage 범위를 등록 접두사 아래로 좁히지 않는다', async () => {
   // `fp(routes)` 쪽이면 캡슐화가 꺼져 `/x`가 루트에 등록된다. 접두사 `/tenant` 아래만 가리키면 `/x`를 "없는 경로"로 읽게 된다.
   const document = await scanNodeProject(pluginApp(["async function routes(a) { a.get('/x', async () => 'x'); }", 'const plugin = process.env.SHARED ? fp(routes) : routes;', "app.register(plugin, { prefix: '/tenant' });"]));

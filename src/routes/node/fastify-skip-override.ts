@@ -151,7 +151,14 @@ export function skipOverrideOf(context: InterpreterContext, chain: ReadonlySet<t
   mergeEscapedExports(merged, escapedExports(census, context), tracked, declarations);
   const declarationFiles = new Set(declarations.map((declaration) => declaration.getSourceFile()));
   const privileged = new Set([...declarationFiles, call.getSourceFile()]);
-  return verdictOf(census, context, merged, privileged, call, declarationFiles);
+  return verdictOf(census, context, merged, privileged, call, { declarationFiles, tracked, checker });
+}
+
+/** 늦은 쓰기의 순서를 정할 때 보는 것이다: 플러그인 함수와 바인딩을 선언한 파일, 그 바인딩 심볼, 타입 검사기. */
+interface LateOrder {
+  readonly declarationFiles: ReadonlySet<ts.SourceFile>;
+  readonly tracked: ReadonlySet<ts.Symbol>;
+  readonly checker: ts.TypeChecker;
 }
 
 /**
@@ -183,16 +190,16 @@ function mergeEscapedExports(merged: Evidence, escaped: EscapedExports, tracked:
  * @param evidence 파일별 근거
  * @param privileged 늘 보는 파일
  * @param call 등록 호출
- * @param declarationFiles 플러그인 함수와 바인딩을 선언한 파일
+ * @param order 늦은 쓰기의 순서를 정할 때 보는 것
  * @returns 판정
  */
-function verdictOf(census: SkipCensus, context: InterpreterContext, evidence: Evidence, privileged: ReadonlySet<ts.SourceFile>, call: ts.Node, declarationFiles: ReadonlySet<ts.SourceFile>): SkipOverride {
+function verdictOf(census: SkipCensus, context: InterpreterContext, evidence: Evidence, privileged: ReadonlySet<ts.SourceFile>, call: ts.Node, order: LateOrder): SkipOverride {
   const registrationFile = call.getSourceFile();
   const registrationInTests = isTestSource(context, registrationFile);
   const importedExcluded = importedExcludedFiles(census, context);
   const seen = new Set<'yes' | 'off' | 'unknown'>();
   for (const [file, recorded] of evidence) {
-    const level = settleLate(recorded, file, call, declarationFiles);
+    const level = settleLate(recorded, file, call, order);
     if (!privileged.has(file)) {
       const path = context.project.pathOf(file);
       if (path === undefined || (!context.includesFile(path) && !importedExcluded.has(file))) continue;
@@ -213,20 +220,61 @@ function verdictOf(census: SkipCensus, context: InterpreterContext, evidence: Ev
  *
  * - 등록 호출과 같은 파일이면, 등록이 모듈 최상위에서 조건 없이 실행되고 그 쓰기보다 뒤에 있을 때만 참을 쓴 것이다. 등록이 쓰기보다
  *   앞이면 사이의 `await`에서 플러그인이 이미 실행됐을 수 있고, 등록이 함수 안이면 언제 불리는지 모른다.
- * - 등록이 다른 파일에 있고 쓰기가 플러그인·바인딩을 선언한 파일에 있으면, 등록하는 쪽이 그 모듈을 불러와 끝까지 평가한 뒤다.
+ * - 등록이 다른 파일에 있고 쓰기가 플러그인·바인딩을 선언한 파일에 있으면, 등록하는 쪽이 그 모듈을 불러와 끝까지 평가한 뒤다. 다만 그
+ *   파일이 쓰기보다 앞에서 바인딩을 다른 곳에 넘기면(`mount(app, routes); await app.ready(); fp(routes)`) 넘겨받은 쪽이 `await`보다
+ *   먼저 등록했을 수 있어 순서를 모른다.
  * - 그 밖의 파일(등록 모듈을 불러온 뒤 `await app.ready()`를 하고 쓰는 진입 파일)은 순서를 모른다.
  *
  * @param level 근거
  * @param file 근거가 있는 파일
  * @param call 등록 호출
- * @param declarationFiles 플러그인 함수와 바인딩을 선언한 파일
+ * @param order 늦은 쓰기의 순서를 정할 때 보는 것
  * @returns 늦은 쓰기가 아니면 그대로, 늦은 쓰기면 참을 씀 또는 모름
  */
-function settleLate(level: Level, file: ts.SourceFile, call: ts.Node, declarationFiles: ReadonlySet<ts.SourceFile>): 'yes' | 'off' | 'unknown' {
+function settleLate(level: Level, file: ts.SourceFile, call: ts.Node, order: LateOrder): 'yes' | 'off' | 'unknown' {
   const position = latePosition(level);
   if (position === undefined) return level as 'yes' | 'off' | 'unknown';
   if (file === call.getSourceFile()) return runsOnceAtTopLevel(call) && call.pos >= position ? 'yes' : 'unknown';
-  return declarationFiles.has(file) ? 'yes' : 'unknown';
+  return order.declarationFiles.has(file) && !handsOverBefore(order, file, position) ? 'yes' : 'unknown';
+}
+
+/**
+ * 파일이 늦은 쓰기보다 앞에서 플러그인 바인딩을 다른 곳에 넘길 수 있는지 본다. 모듈 최상위에서 쓰기보다 앞에 있는 참조와, 언제 불리는지
+ * 모르는 함수 안의 참조가 그렇다. 선언하는 이름과 `export { routes }`·`export default routes`는 실행 중에 값을 넘기지 않는다.
+ *
+ * @param order 늦은 쓰기의 순서를 정할 때 보는 것
+ * @param file 늦은 쓰기가 있는 파일
+ * @param position 늦은 쓰기의 위치
+ * @returns 넘길 수 있으면 true
+ */
+function handsOverBefore(order: LateOrder, file: ts.SourceFile, position: number): boolean {
+  let found = false;
+  const visit = (node: ts.Node, inFunction: boolean): void => {
+    if (found) return;
+    if (ts.isIdentifier(node) && (inFunction || node.getStart() < position) && isHandOverReference(order, node)) {
+      found = true;
+      return;
+    }
+    const nested = inFunction || ts.isFunctionLike(node) || ts.isClassLike(node);
+    ts.forEachChild(node, (child) => visit(child, nested));
+  };
+  visit(file, false);
+  return found;
+}
+
+/**
+ * 식별자가 플러그인 바인딩의 값을 읽어 넘길 수 있는 참조인지 본다.
+ *
+ * @param order 늦은 쓰기의 순서를 정할 때 보는 것
+ * @param node 식별자
+ * @returns 그런 참조면 true
+ */
+function isHandOverReference(order: LateOrder, node: ts.Identifier): boolean {
+  const parent = node.parent;
+  if (ts.isExportSpecifier(parent) || (ts.isExportAssignment(parent) && parent.expression === node)) return false;
+  if ((parent as ts.NamedDeclaration).name === node && !ts.isPropertyAccessExpression(parent)) return false;
+  const symbol = resolvedSymbol(order.checker, node);
+  return symbol !== undefined && order.tracked.has(symbol);
 }
 
 /**
@@ -240,14 +288,28 @@ function latePosition(level: Level | 'no'): number | undefined {
 }
 
 /**
- * 참을 쓰는 자리의 근거다. 그 파일의 최상위 `await`보다 뒤에 있으면 늦은 쓰기다.
+ * 참을 쓰는 자리의 근거다. 그 파일의 최상위 `await`보다 뒤에 있거나, 쓰는 식 안에서 쓰기보다 먼저 평가하는 `await`가 있으면
+ * (`fp(routes, { name: (await app.ready(), 'late') })`는 인자를 다 평가한 뒤에야 쓴다) 늦은 쓰기다.
  *
  * @param site 참을 쓰는 자리(모듈 최상위에서 조건 없이 실행된다)
  * @returns `'yes'` 또는 늦은 쓰기
  */
 function truthyWriteLevel(site: ts.Node): 'yes' | LateYes {
   const awaited = firstTopLevelAwaitEnd(site.getSourceFile());
-  return awaited !== undefined && awaited <= site.getStart() ? `late:${site.getStart()}` : 'yes';
+  const late = (awaited !== undefined && awaited <= site.getStart()) || containsAwait(site);
+  return late ? `late:${site.getStart()}` : 'yes';
+}
+
+/**
+ * 식 안(중첩 함수 밖)에 `await`가 있는지 본다.
+ *
+ * @param node 식
+ * @returns 있으면 true
+ */
+function containsAwait(node: ts.Node): boolean {
+  if (ts.isAwaitExpression(node)) return true;
+  if (ts.isFunctionLike(node) || ts.isClassLike(node)) return false;
+  return ts.forEachChild(node, containsAwait) === true;
 }
 
 /** 파일 → 첫 최상위 `await`가 끝나는 위치(없으면 null) 메모다. */

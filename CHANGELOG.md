@@ -29,6 +29,12 @@
 
 ### Fixed
 
+- routes(Fastify): 뒤늦은 skip-override 쓰기의 순서를 두 군데에서 잘못 확정하던 문제를 고쳤다(재검토 2차 H4).
+  `app.register(routes, { prefix: '/v1' }); fp(routes, { name: (await app.ready(), 'late') })`는 `fp()`가 인자를 다 평가한 뒤에
+  쓰므로 실제 경로가 `/v1/x`인데, `await`가 쓰는 식 안에 있어 늦은 쓰기로 보지 않고 `/x`를 냈다. 다른 모듈의 도우미에
+  `mount(app, routes); await app.ready(); fp(routes);`로 넘기면 등록 호출이 다른 파일에 있어 "등록하는 쪽이 플러그인 모듈을 다
+  평가한 뒤"로 읽고 역시 `/x`를 냈다. 이제 쓰는 식 안의 `await`도 늦은 쓰기로 세고, 플러그인을 선언한 파일이 쓰기보다 앞에서
+  (또는 함수 안에서) 바인딩을 읽어 넘기면 순서를 모르는 것으로 보아 접두사를 모르는 dynamic으로 낸다.
 - routes: 같은 원인의 범위 있는 한계 둘이 하나로 줄면서 `limitationScopes`를 잃던 문제를 고쳤다(재검토 2차 H12, 회귀).
   `app.use('/a', f)`와 `app.use('/b', f)`(f는 404일 수도 있는 함수)가 같은 문장 "1 registration(s) …" 둘을 만들었고, 문서
   조립이 스코프가 다른 같은 문장을 스코프 없는 한 줄로 합쳐 무관한 `fetch('/z')`의 오류까지 경고로 낮췄다. 이제 제공 경로
