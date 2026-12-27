@@ -305,8 +305,23 @@ test('문자열 색인 타입으로 넓힌 수신 객체와 초기값을 못 읽
       ["declare const key: 'defaults' | 'interceptors';", 'const d = (axios as any)[key];', "d.method = 'post';"],
     ]) assert.deepEqual(await scan([...lines, "axios('/users');"], installed), [[null, 'dynamic', 'base']], `${label}: ${lines.join(' ')}`);
     // 리터럴 타입이 `defaults`가 아닌 키와, 색인 타입 객체에서 문자열 키로 메서드를 꺼내는 자리는 defaults가 아니다(과잉 보수 방지).
-    assert.deepEqual(await scan(["const key: 'get' = JSON.parse('\"get\"');", 'const read = axios[key];', "axios('/users');"], installed), [['/users', 'GET', 'root']], label);
+    assert.deepEqual(await scan(["declare const key: 'get';", 'const read = axios[key];', "axios('/users');"], installed), [['/users', 'GET', 'root']], label);
+    assert.deepEqual(await scan(["declare function pick(): 'get';", "const key: 'get' = pick();", 'const read = axios[key];', "axios('/users');"], installed), [['/users', 'GET', 'root']], label);
     assert.deepEqual(await scan(['const bag: Record<string, any> = axios;', "const read = bag['get'];", "axios('/users');"], installed), [['/users', 'GET', 'root']], label);
     assert.deepEqual((await scan(['const bag: Record<string, any> = axios;', 'declare const method: string;', "bag[method]('/computed');", "axios('/users');"], installed)).filter((fact) => fact[0] === '/users'), [['/users', 'GET', 'root']], label);
+    // 재검토 6차 H7: `any` 초기값 위의 표기·단언은 검사되지 않는다(실제 POST). 예전에는 `key: 'get'`만 보고 GET을 확정했다.
+    for (const lines of [
+      ["const key: 'get' = JSON.parse('\"defaults\"');", 'const d: any = axios[key];', "d.method = 'post';"],
+      ["let key: 'get' = JSON.parse('\"defaults\"');", 'const d: any = axios[key];', "d.method = 'post';"],
+      ["const d: any = axios[JSON.parse('\"defaults\"') as 'get'];", "d.method = 'post';"],
+    ]) assert.deepEqual(await scan([...lines, "axios('/users');"], installed), [[null, 'dynamic', 'base']], `${label}: ${lines.join(' ')}`);
+    // 원시값만 내주는 사전의 조회는 axios 설정과 무관하다: 그 조회를 더해도 결과가 달라지지 않는다.
+    const patch = ["axios.defaults.baseURL = '/api';", "axios.patch('/users');"];
+    const plain = await scan(patch, installed);
+    assert.deepEqual(plain.map((fact) => fact[1]), ['PATCH'], label);
+    for (const lookup of [
+      ["const dict: Record<string, string> = { a: 'x' };", 'declare const k: string;', 'const label = dict[k];'],
+      ['const counts: { [name: string]: number | undefined } = {};', 'declare const k: string;', 'const seen = counts[k];'],
+    ]) assert.deepEqual(await scan([...lookup, ...patch], installed), plain, `${label}: ${lookup.join(' ')}`);
   }
 });

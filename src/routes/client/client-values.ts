@@ -2204,8 +2204,25 @@ function keyMayBe(checker: ts.TypeChecker, key: ts.Expression, name: string, rec
   const type = checker.getTypeAtLocation(receiver);
   if ((type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0 || type.getProperty(name) !== undefined) return true;
   // 문자열 인덱스 시그니처로 넓힌 수신자(`const bag: Record<string, any> = axios`)는 어떤 이름이든 가질 수 있다. 예전에는 선언된
-  // 속성만 보아 이 별칭으로 꺼낸 `bag[key]`를 놓쳤다(재검토 5차 H7).
-  return type.getStringIndexType() !== undefined;
+  // 속성만 보아 이 별칭으로 꺼낸 `bag[key]`를 놓쳤다(재검토 5차 H7). 다만 꺼낸 값이 원시값뿐인 사전(`Record<string, string>`)은
+  // `defaults`·`interceptors` 같은 객체를 내줄 수 없다. 그런 조회까지 세면 axios와 무관한 사전 하나가 모든 호출을 미확정으로
+  // 만든다(재검토 6차 H7).
+  const indexed = type.getStringIndexType();
+  return indexed !== undefined && !isPrimitiveOnly(indexed);
+}
+
+/** 객체가 될 수 없는 원시 타입 플래그다. */
+const PRIMITIVE_FLAGS = ts.TypeFlags.StringLike | ts.TypeFlags.NumberLike | ts.TypeFlags.BooleanLike | ts.TypeFlags.BigIntLike
+  | ts.TypeFlags.ESSymbolLike | ts.TypeFlags.Null | ts.TypeFlags.Undefined | ts.TypeFlags.Void | ts.TypeFlags.Never;
+
+/**
+ * 타입이 원시값만 가질 수 있는지 본다(유니언은 모든 갈래가 그래야 한다). `any`·`unknown`·객체·타입 매개변수는 객체일 수 있다.
+ *
+ * @param type 타입
+ * @returns 원시값뿐이면 true
+ */
+function isPrimitiveOnly(type: ts.Type): boolean {
+  return (type.isUnion() ? type.types : [type]).every((part) => (part.flags & PRIMITIVE_FLAGS) !== 0);
 }
 
 /**
@@ -2227,6 +2244,9 @@ function literalKeys(checker: ts.TypeChecker, key: ts.Expression, depth = 0): re
   // 리터럴 타입 `'defaults'`인 키를 모르는 키로 넘겼다(재검토 5차 H7).
   const initial = initializer === undefined ? undefined : literalKeys(checker, initializer, depth + 1);
   if (initial !== undefined) return initial;
+  // `any` 값은 타입 표기·단언을 거스르지 않고 들어간다: `const key: 'get' = JSON.parse('"defaults"')`의 값은 `defaults`다. 표기가
+  // 검사되지 않은 자리의 리터럴 타입은 믿지 않는다. 예전에는 표기 `'get'`만 보고 `defaults`일 가능성을 지웠다(재검토 6차 H7).
+  if (holdsUncheckedValue(checker, node)) return undefined;
   const type = checker.getTypeAtLocation(node);
   const keys: string[] = [];
   for (const part of type.isUnion() ? type.types : [type]) {
@@ -2234,6 +2254,35 @@ function literalKeys(checker: ts.TypeChecker, key: ts.Expression, depth = 0): re
     else if ((part.flags & ts.TypeFlags.NumberLike) === 0) return undefined;
   }
   return keys;
+}
+
+/**
+ * 키 식의 타입이 검사되지 않은 값(`any`) 위에 적은 표기·단언인지 본다: `any`인 식을 단언한 것(`x as 'get'`)이거나, 초기값이
+ * `any`인 변수(`const key: 'get' = JSON.parse(…)`)를 가리키는 이름이다. 초기값이 없는 선언(`declare const key: 'get'`)과
+ * 타입이 정해진 초기값(`const key: 'get' = pick()`)은 표기를 믿는다.
+ *
+ * @param checker 타입 검사기
+ * @param node 껍질을 벗긴 키 식
+ * @returns 표기를 믿을 수 없으면 true
+ */
+function holdsUncheckedValue(checker: ts.TypeChecker, node: ts.Expression): boolean {
+  if (!ts.isIdentifier(node)) return isAnyValue(checker, node);
+  const declaration = checker.getSymbolAtLocation(node)?.valueDeclaration;
+  if (declaration === undefined || !ts.isVariableDeclaration(declaration) || declaration.initializer === undefined) return false;
+  return isAnyValue(checker, declaration.initializer);
+}
+
+/**
+ * 식이 타입 단언·괄호를 벗기면 `any`인 값인지 본다.
+ *
+ * @param checker 타입 검사기
+ * @param expression 식
+ * @returns `any`면 true
+ */
+function isAnyValue(checker: ts.TypeChecker, expression: ts.Expression): boolean {
+  let inner = expression;
+  while (ts.isParenthesizedExpression(inner) || ts.isAsExpression(inner) || ts.isTypeAssertionExpression(inner) || ts.isSatisfiesExpression(inner) || ts.isNonNullExpression(inner)) inner = inner.expression;
+  return (checker.getTypeAtLocation(inner).flags & ts.TypeFlags.Any) !== 0;
 }
 
 /**
