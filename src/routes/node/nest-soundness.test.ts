@@ -492,6 +492,39 @@ test('동적 모듈의 return마다 다른 컨트롤러·import는 식의 글자
   assert.deepEqual(limitationsWith(same, 'route-coverage: '), []);
 });
 
+test('매개변수 기본값·선택적 호출의 인자로 앱을 넘긴 Nest 설정은 실행됐다고 확정하지 않는다', async () => {
+  // PR #64 재검토 5차 H5: `function setup(x = cfg()) {} setup(true)`의 기본값과 `opts.run?.(cfg())`의 인자는 실행되지 않을 수
+  // 있다(실제 `/a/x`). 예전에는 그 자리를 조건 없는 실행으로 보고 `/api/a/x`를 확정했다.
+  const controllers = {
+    'src/a.controller.ts': "import { Controller, Get } from '@nestjs/common';\n@Controller('a')\nexport class AController {\n  @Get('x')\n  x() { return 'a'; }\n}\n",
+    'src/modules.ts': "import { Module } from '@nestjs/common';\nimport { AController } from './a.controller.js';\n@Module({ controllers: [AController] })\nexport class First {}\n",
+  };
+  const helpers = ['type App = { setGlobalPrefix(prefix: string): void };', "function apply(a: App) { a.setGlobalPrefix('api'); }"];
+  const main = (lines: readonly string[]): string => ["import { NestFactory } from '@nestjs/core';", "import { First } from './modules.js';", ...helpers, 'export async function bootstrap() {', '  const app = await NestFactory.create(First);', ...lines.map((line) => `  ${line}`), '  await app.listen(3000);', '}', ''].join('\n');
+  const unproven = 'NestJS setGlobalPrefix()/enableVersioning() call(s) could not be tied';
+  for (const lines of [
+    ['function setup(x: unknown = apply(app)) {}', 'setup(true);'],
+    ['const setup = (x: unknown = apply(app)) => x;', 'setup(true);'],
+    ['const opts: { run?: (x: unknown) => void } = {};', 'opts.run?.(apply(app));'],
+    ['const opts: { run?: (x: unknown) => void } = {};', 'opts?.run!(apply(app));'],
+    ['const { x = apply(app) } = { x: 1 } as { x?: unknown };'],
+    ['const [y = apply(app)] = [1] as unknown[];'],
+    ['let done: unknown = 1;', 'done ??= apply(app);'],
+    ['let done: unknown = 1;', 'done ||= apply(app);'],
+  ]) {
+    const document = await scanNest({ ...controllers, 'src/main.ts': main(lines) });
+    assert.deepEqual(factLines(document), ['GET base /a/x optional #0 ci'], lines.join(' '));
+    assert.ok(limitationsWith(document, 'unresolved-route-prefix: ').some((entry) => entry.text.includes(unproven)), lines.join(' '));
+  }
+  // 조건 없이 평가되는 인자·수신 객체는 그대로 읽는다(과잉 보수 방지).
+  for (const lines of [
+    ['apply(app);'],
+    ['const run = (x: unknown) => x;', 'run(apply(app));'],
+    ['function setup(x: unknown = 1) {}', 'setup(apply(app));'],
+    ['const opts = { run: (x: unknown) => x };', 'opts.run(apply(app));'],
+  ]) assert.deepEqual(factLines(await scanNest({ ...controllers, 'src/main.ts': main(lines) })), ['GET root /api/a/x optional #0 ci'], lines.join(' '));
+});
+
 test('거쳤는지 모르는 var 초기값을 동적 모듈의 전개·목록으로 읽어 컨트롤러를 확정하지 않는다', async () => {
   // PR #64 재검토 5차 H6: `if (flag) { var extra = { controllers: [A] }; return {…}; } return { module, controllers: [B], ...extra }`의
   // 마지막 return에서 `extra`는 늘 undefined다(실제 `/b/x`). 예전에는 조건 아래의 초기값을 읽어 없는 `/a/x`를 선언으로 냈다.

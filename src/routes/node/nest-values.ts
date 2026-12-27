@@ -235,7 +235,9 @@ export function stringList(scan: NestScan, expression: ts.Expression, fallback: 
 
 /**
  * 노드가 조건 아래에서 실행되는지 본다(감싼 함수 경계까지): if·`?:`·단락 평가의 오른쪽·반복문·switch·catch 안이거나,
- * 같은 블록의 앞 문장에 `return`이 있어 건너뛸 수 있는 자리다.
+ * 같은 블록의 앞 문장에 `return`이 있어 건너뛸 수 있는 자리다. 값이 없을 때만 평가하는 기본값(매개변수 `x = cfg()`, 구조 분해
+ * `{ x = cfg() }`)과, 앞이 nullish면 건너뛰는 선택적 체인의 뒷부분(`opts.run?.(cfg())`의 인자, `a?.[cfg()]`의 키)도 조건
+ * 아래다. 예전에는 이 자리를 늘 실행된다고 보아 `function setup(x = cfg()) {} setup(true)`의 설정을 확정했다(재검토 5차 H5).
  *
  * @param node 노드
  * @returns 조건 아래면 true
@@ -245,6 +247,8 @@ export function isConditionalSite(node: ts.Node): boolean {
     if (ts.isIfStatement(parent) && parent.expression !== child) return true;
     if (ts.isConditionalExpression(parent) && parent.condition !== child) return true;
     if (ts.isBinaryExpression(parent) && isShortCircuitOperator(parent.operatorToken.kind) && parent.right === child) return true;
+    if ((ts.isParameter(parent) || ts.isBindingElement(parent)) && parent.initializer === child) return true;
+    if (isSkippableChainPart(parent, child)) return true;
     if (ts.isIterationStatement(parent, false) || ts.isCaseClause(parent) || ts.isDefaultClause(parent) || ts.isCatchClause(parent)) return true;
     if (ts.isBlock(parent) && parent.statements.slice(0, parent.statements.indexOf(child as ts.Statement)).some(containsReturn)) return true;
   }
@@ -252,13 +256,27 @@ export function isConditionalSite(node: ts.Node): boolean {
 }
 
 /**
- * 단락 평가 연산자(`&&`·`||`·`??`)인지 본다.
+ * 단락 평가 연산자(`&&`·`||`·`??`와 그 대입형 `&&=`·`||=`·`??=`)인지 본다.
  *
  * @param kind 연산자 종류
  * @returns 단락 평가면 true
  */
 function isShortCircuitOperator(kind: ts.SyntaxKind): boolean {
-  return kind === ts.SyntaxKind.AmpersandAmpersandToken || kind === ts.SyntaxKind.BarBarToken || kind === ts.SyntaxKind.QuestionQuestionToken;
+  return kind === ts.SyntaxKind.AmpersandAmpersandToken || kind === ts.SyntaxKind.BarBarToken || kind === ts.SyntaxKind.QuestionQuestionToken
+    || kind === ts.SyntaxKind.AmpersandAmpersandEqualsToken || kind === ts.SyntaxKind.BarBarEqualsToken || kind === ts.SyntaxKind.QuestionQuestionEqualsToken;
+}
+
+/**
+ * 자식이 선택적 체인에서 앞이 nullish면 평가하지 않는 부분인지 본다: 체인에 든 호출의 인자와 대괄호 접근의 키다
+ * (`opts.run?.(cfg())`, `a?.b(cfg())`, `a?.[cfg()]`). 체인의 뿌리 쪽 식(`cfg()?.run()`의 `cfg()`)은 늘 평가한다.
+ *
+ * @param parent 부모 노드
+ * @param child 자식 노드
+ * @returns 건너뛸 수 있는 부분이면 true
+ */
+function isSkippableChainPart(parent: ts.Node, child: ts.Node): boolean {
+  if ((parent.flags & ts.NodeFlags.OptionalChain) === 0) return false;
+  return (ts.isCallExpression(parent) || ts.isElementAccessExpression(parent)) && parent.expression !== child;
 }
 
 /**
