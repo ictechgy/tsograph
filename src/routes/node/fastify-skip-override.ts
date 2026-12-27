@@ -208,7 +208,7 @@ function verdictOf(census: SkipCensus, context: InterpreterContext, evidence: Ev
   const importedExcluded = importedExcludedFiles(census, context);
   const seen = new Set<'yes' | 'off' | 'unknown'>();
   for (const [file, recorded] of evidence) {
-    const level = settleLate(recorded, file, call, order);
+    const level = settleLate(recorded, file, call, order, () => importsTransitively(census, context, file, registrationFile) && importsTransitively(census, context, registrationFile, file));
     if (!privileged.has(file)) {
       const path = context.project.pathOf(file);
       if (path === undefined || (!context.includesFile(path) && !importedExcluded.has(file))) continue;
@@ -233,20 +233,49 @@ function verdictOf(census: SkipCensus, context: InterpreterContext, evidence: Ev
  * - 등록이 다른 파일에 있고 쓰기가 플러그인·바인딩을 선언한 파일에 있으면, 등록하는 쪽이 그 모듈을 불러와 끝까지 평가한 뒤다. 다만 그
  *   파일이 쓰기보다 앞에서 바인딩을 다른 곳에 넘기면(`mount(app, routes); await app.ready(); fp(routes)`) 넘겨받은 쪽이 `await`보다
  *   먼저 등록했을 수 있어 순서를 모른다. 쓰는 식의 인자 안에서 넘기는 것(`fp(routes, { name: (await mount(app, routes), 'late') })`)도
- *   쓰기보다 앞이다 — 예전에는 쓰는 식의 시작 위치와 비교해 이것을 쓰기 뒤로 봤다(재검토 3차 H4).
+ *   쓰기보다 앞이다 — 예전에는 쓰는 식의 시작 위치와 비교해 이것을 쓰기 뒤로 봤다(재검토 3차 H4). 쓰기가 있는 파일이 등록하는
+ *   파일을 (다른 파일을 거쳐서라도) 불러오고 그 파일도 쓰기가 있는 파일을 불러오면 순환 import다: 등록하는 쪽은 그 모듈이 끝까지 평가되기 전에 내보낸 함수를 받아
+ *   (`import { routes } from './entry'`) 쓰기보다 먼저 등록할 수 있다. 바인딩을 넘기지 않는 `fp(routes, { name: (await mount(app),
+ *   'late') })`도 그렇다 — 예전에는 이것을 쓰기 뒤의 등록으로 확정했다(재검토 4차 H4).
  * - 그 밖의 파일(등록 모듈을 불러온 뒤 `await app.ready()`를 하고 쓰는 진입 파일)은 순서를 모른다.
  *
  * @param level 근거
  * @param file 근거가 있는 파일
  * @param call 등록 호출
  * @param order 늦은 쓰기의 순서를 정할 때 보는 것
+ * @param loadsRegistration 근거가 있는 파일과 등록 호출의 파일이 서로를 불러오는지(순환 import, 늦은 쓰기일 때만 계산한다)
  * @returns 늦은 쓰기가 아니면 그대로, 늦은 쓰기면 참을 씀 또는 모름
  */
-function settleLate(level: Level, file: ts.SourceFile, call: ts.Node, order: LateOrder): 'yes' | 'off' | 'unknown' {
+function settleLate(level: Level, file: ts.SourceFile, call: ts.Node, order: LateOrder, loadsRegistration: () => boolean): 'yes' | 'off' | 'unknown' {
   const site = lateSite(level);
   if (site === undefined) return level as 'yes' | 'off' | 'unknown';
   if (file === call.getSourceFile()) return runsOnceAtTopLevel(call) && call.pos >= site.end ? 'yes' : 'unknown';
-  return order.declarationFiles.has(file) && !handsOverBefore(order, file, site) ? 'yes' : 'unknown';
+  return order.declarationFiles.has(file) && !handsOverBefore(order, file, site) && !loadsRegistration() ? 'yes' : 'unknown';
+}
+
+/**
+ * 파일이 값을 불러오는 import·`require()`·`import()`를 따라 대상 파일에 닿는지 본다.
+ *
+ * @param census census
+ * @param context 해석기 문맥
+ * @param from 시작 파일
+ * @param target 대상 파일
+ * @returns 닿으면 true
+ */
+function importsTransitively(census: SkipCensus, context: InterpreterContext, from: ts.SourceFile, target: ts.SourceFile): boolean {
+  const seen = new Set<ts.SourceFile>([from]);
+  const queue = [from];
+  while (queue.length > 0) {
+    const file = queue.pop()!;
+    for (const specifier of census.moduleSpecifiers.get(file) ?? []) {
+      const module = moduleFileOf(context, specifier);
+      if (module === target) return true;
+      if (module === undefined || seen.has(module)) continue;
+      seen.add(module);
+      queue.push(module);
+    }
+  }
+  return false;
 }
 
 /**

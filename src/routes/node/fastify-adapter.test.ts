@@ -1022,6 +1022,32 @@ test('쓰는 식의 인자 안에서 등록하거나 바인딩을 넘기면 쓰�
   assert.deepEqual(factLines(await scanNodeProject({ 'package.json': manifest, 'src/plugin.js': keyed, 'src/main.js': main })), ['GET root /x strict']);
 });
 
+test('쓰기가 있는 파일이 등록하는 파일을 불러오는 순환 import면 늦은 쓰기와 등록의 순서를 확정하지 않는다', async () => {
+  // PR #64 재검토 4차 H4. 실제 fastify 5: `mount`는 진입 파일이 내보낸 `routes`를 순환 import로 받아 `fp()`가 쓰기 전에 등록하고
+  // `ready()`까지 기다린다(`/v1/x`). 바인딩을 인자로 넘기지 않으니 "쓰기가 먼저"라고 보고 없는 `/x`를 냈다.
+  const unproven = 'GET root {dynamic} - dynamic{"templatePrefixes":["/"]}';
+  const helper = "import { mount } from './mount.js';";
+  const mount = { 'src/mount.js': "import { routes } from './app.js';\nexport async function mount(a) { a.register(routes, { prefix: '/v1' }); await a.ready(); }\n" };
+  for (const write of [
+    "fp(routes, { name: (await mount(app), 'late') });",
+    "routes[Symbol.for('skip-override')] = (await mount(app), true);",
+    "await mount(app);\nfp(routes);",
+  ]) assert.deepEqual(factLines(await scanNodeProject(moduleApp([helper, write], mount))), [unproven], write);
+  // 다른 파일을 한 번 더 거친 순환과 `import()`로 불러오는 순환도 같다.
+  const relayed = {
+    'src/mount.js': "import { routes } from './shared.js';\nexport async function mount(a) { a.register(routes, { prefix: '/v1' }); await a.ready(); }\n",
+    'src/shared.js': "export { routes } from './app.js';\n",
+  };
+  assert.deepEqual(factLines(await scanNodeProject(moduleApp([helper, "fp(routes, { name: (await mount(app), 'late') });"], relayed))), [unproven]);
+  const lazy = { 'src/mount.js': mount['src/mount.js'] };
+  assert.deepEqual(factLines(await scanNodeProject(moduleApp(["const lazily = await import('./mount.js');", "fp(routes, { name: (await lazily.mount(app), 'late') });"], lazy))), [unproven]);
+  // 순환이 없으면(플러그인 파일이 등록하는 파일을 불러오지 않는다) 등록하는 쪽이 그 모듈을 끝까지 평가한 뒤라 쓰기가 먼저다.
+  const plugin = ["import fp from 'fastify-plugin';", "import { wait } from './wait.js';", "export async function routes(a) { a.get('/x', async () => 'x'); }", "fp(routes, { name: (await wait(), 'late') });"].join('\n');
+  const main = ["import fastify from 'fastify';", "import { routes } from './plugin.js';", 'export const app = fastify();', "app.register(routes, { prefix: '/v1' });"].join('\n');
+  const manifest = JSON.stringify({ type: 'module', dependencies: { fastify: '5.2.0', 'fastify-plugin': '5.0.0' } });
+  assert.deepEqual(factLines(await scanNodeProject({ 'package.json': manifest, 'src/plugin.js': plugin, 'src/wait.js': 'export async function wait() {}\n', 'src/main.js': main })), ['GET root /x strict']);
+});
+
 test('풀지 못한 플러그인의 route-coverage 범위를 등록 접두사 아래로 좁히지 않는다', async () => {
   // `fp(routes)` 쪽이면 캡슐화가 꺼져 `/x`가 루트에 등록된다. 접두사 `/tenant` 아래만 가리키면 `/x`를 "없는 경로"로 읽게 된다.
   const document = await scanNodeProject(pluginApp(["async function routes(a) { a.get('/x', async () => 'x'); }", 'const plugin = process.env.SHARED ? fp(routes) : routes;', "app.register(plugin, { prefix: '/tenant' });"]));

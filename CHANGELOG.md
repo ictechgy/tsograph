@@ -65,6 +65,11 @@
   조건부 후보다. `const holder = { box }; const alias = holder.box; box.h = nextFn;` 뒤의 `app.use('/held', alias.h)`는 통과
   미들웨어인데 초기값의 종료 처리기로 보아 그 아래 경로가 한계 없이 빠졌다. 쓰기 색인은 원본이 바뀌면 그것을 담은 컨테이너의
   안쪽이 바뀐 것으로 보고, 깊게 바뀐 원본의 일부·복사본을 가리키는 이름도 바뀔 수 있다고 본다.
+- routes(Fastify): 순환 import로 등록 함수가 플러그인을 거꾸로 가져오는 경우의 뒤늦은 skip-override 쓰기를 등록보다 앞선 것으로
+  보던 문제를 고쳤다(재검토 4차 H4). 진입점이 `routes`를 내보내고 `fp(routes, { name: (await mount(app), 'late') })`를 부르는데
+  다른 모듈의 `mount(a)`가 진입점에서 `routes`를 가져와 `a.register(routes, { prefix: '/v1' }); await a.ready()`를 하면 실제 경로는
+  `/v1/x`인데 `/x`를 냈다. 쓰는 파일과 등록하는 파일이 서로를 import로 닿을 수 있으면(다시 내보내기, `await import()` 포함) 쓰는
+  식의 인자 안에서 등록이 먼저 실행됐을 수 있으므로 순서를 정하지 않고 접두사를 모르는 값으로 둔다.
 - routes: 한계마다의 스코프는 상한 안인데 문서 전체로는 isthmus 상한을 넘어 문서째 거부되던 문제를 고쳤다(재검토 3차 H12).
   서로 다른 패키지의 미들웨어 6개를 리터럴 경로 1,667개에 붙이면(`app.use(['/p0', …, '/p1666'], m0, …, m5)`) 스코프 경로 원소가
   10,002개가 되어 isthmus가 `Too many scoped channels or path templates.`로 끝났다. 이제 문서 전체에서 스코프 항목 1,000개와 경로
