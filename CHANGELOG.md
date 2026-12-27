@@ -85,6 +85,10 @@
   H7). `const key: string = 'defaults'; const d = axios[key]; d.method = 'post'; axios('/users')`는 실제 POST인데 GET을 냈다.
   키가 `const`면 타입 표기와 상관없이 초기값을 읽고, 값을 모르는 키로 꺼낸 것도 `defaults`일 수 있다고 보아 그 클라이언트의 호출을
   `methodDynamic`·`pathAnchor: "base"`로 낸다. 바로 부르는 `axios[method]('/x')`는 값을 꺼내 담는 것이 아니라 그대로다.
+- schema(ORM 공통): `satisfies`·타입 단언으로 감싼 nullish일 수 있는 값의 `??`·`||` 대체값을 버리던 문제를 고쳤다(재검토 4차
+  H8). `export const table = (false ? 'old' : null) satisfies string | null`을 `import * as names`로 읽은
+  `pgTable(names.table ?? 'live', …)`는 실제 `live`인데 `old`를 냈다. 값을 읽을 때와 nullish를 따질 때 모두 괄호·`as`·`satisfies`·
+  `<T>` 단언·`!`를 벗기고, nullish 판정은 `await`도 벗기며 `void` 식을 nullish로 본다.
 - routes: 한계마다의 스코프는 상한 안인데 문서 전체로는 isthmus 상한을 넘어 문서째 거부되던 문제를 고쳤다(재검토 3차 H12).
   서로 다른 패키지의 미들웨어 6개를 리터럴 경로 1,667개에 붙이면(`app.use(['/p0', …, '/p1666'], m0, …, m5)`) 스코프 경로 원소가
   10,002개가 되어 isthmus가 `Too many scoped channels or path templates.`로 끝났다. 이제 문서 전체에서 스코프 항목 1,000개와 경로

@@ -27,7 +27,8 @@ Prisma 규칙은 [README](../README.ko.md#tsograph-schema)에 있다. 출력은 
   왼쪽을 알면 왼쪽이다. 단 아는 왼쪽이 nullish일 수 있으면(`const maybe = flag ? 'old' : null`처럼 nullish 갈래가 있는
   조건식, 그런 값을 받은 변수, 그런 값을 담은 객체 속성 `names.table`, 이름공간 import(`import * as names`)·기본 import로 읽은
   다른 모듈의 그런 내보낸 값, 그런 값을 돌려주거나 값 없이 끝날 수 있는 프로젝트
-  함수의 호출 `getName()`, 출처를 따라가지 못한 속성·구조 분해 변수·매개변수) 오른쪽도 결과일 수 있어 두 값이 같을 때만 그
+  함수의 호출 `getName()`, 출처를 따라가지 못한 속성·구조 분해 변수·매개변수; 괄호·`as`·`satisfies`·`<T>` 단언·`!`·`await`로
+  감싼 것은 벗기고 본다 — `(flag ? 'old' : null) satisfies string | null`도 nullish일 수 있다) 오른쪽도 결과일 수 있어 두 값이 같을 때만 그
   값이다(`maybe ?? 'live'`·`names.table ?? 'live'`는 dynamic). 구조
   분해로 만든 변수(`let { table } = { table: 'before' }; table = 'after';`)도 다시 대입하면 같은 규칙을 따른다. 왼쪽을 모를 때 오른쪽이 이름을 정하는 값(문자열·객체·테이블 등)이면 확정하지 않고
   (`process.env.TABLE ?? 'defaults'`는 dynamic), 클라이언트·저장소 같은 수신자면 오른쪽으로 읽는다

@@ -632,7 +632,9 @@ export class OrmEvaluator {
    * @returns nullish일 수 있으면 true(깊이 상한을 넘으면 그럴 수 있다고 본다)
    */
   private mayBeNullish(expression: ts.Expression, depth: number): boolean {
-    const node = skipExpressionWrappers(expression);
+    let node = skipExpressionWrappers(expression);
+    // `await`는 값을 꺼낼 뿐이라 기다린 식이 nullish일 수 있으면 결과도 그렇다.
+    while (ts.isAwaitExpression(node)) node = skipExpressionWrappers(node.expression);
     if (depth > 8 || isNullish(node)) return true;
     if (ts.isConditionalExpression(node)) return this.mayBeNullish(node.whenTrue, depth + 1) || this.mayBeNullish(node.whenFalse, depth + 1);
     if (ts.isBinaryExpression(node) && isFallbackOperator(node.operatorToken.kind)) return this.mayBeNullish(node.right, depth + 1);
@@ -1223,14 +1225,16 @@ function memberSignatureType(members: ts.NodeArray<ts.TypeElement>, name: string
 }
 
 /**
- * 괄호·`as`·non-null 래퍼를 벗긴다.
+ * 값을 바꾸지 않는 껍질(괄호, `as`·`satisfies`·`<T>` 단언, non-null `!`)을 벗긴다. 타입 표기는 실행 중의 값을 바꾸지
+ * 못하므로 값 평가와 nullish 판정이 같은 식을 보게 한다. 예전에는 `satisfies`와 `<T>` 단언을 벗기지 않아
+ * `(false ? 'old' : null) satisfies string | null`의 nullish 갈래를 잊었다(재검토 4차 H8).
  *
  * @param expression 식
  * @returns 벗긴 식
  */
 function skipExpressionWrappers(expression: ts.Expression): ts.Expression {
   let current = expression;
-  while (ts.isParenthesizedExpression(current) || ts.isNonNullExpression(current) || ts.isAsExpression(current)) current = current.expression;
+  while (isValueWrapper(current)) current = (current as ts.ParenthesizedExpression).expression;
   return current;
 }
 
@@ -1524,13 +1528,14 @@ function isFallbackOperator(kind: ts.SyntaxKind): boolean {
 }
 
 /**
- * 식이 null·undefined 리터럴인지 본다.
+ * 식이 null·undefined 리터럴(`null`, `undefined`, `void 0`)인지 본다. 괄호·타입 단언 같은 껍질은 벗기고 본다.
  *
  * @param expression 식
  * @returns null·undefined면 true
  */
 function isNullish(expression: ts.Expression): boolean {
-  return expression.kind === ts.SyntaxKind.NullKeyword || (ts.isIdentifier(expression) && expression.text === 'undefined');
+  const node = skipExpressionWrappers(expression);
+  return node.kind === ts.SyntaxKind.NullKeyword || (ts.isIdentifier(node) && node.text === 'undefined') || ts.isVoidExpression(node);
 }
 
 /**

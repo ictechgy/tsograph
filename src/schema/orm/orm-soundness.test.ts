@@ -529,3 +529,41 @@ test('이름공간 import·기본 내보내기를 거친 nullish일 수 있는 �
   assert.deepEqual(lines.filter((line) => !line.endsWith(' dyn')), ['plain_t', 'plain_t.id', 'plain_t', 'plain_t.id']);
   assert.equal(lines.filter((line) => line.endsWith(' dyn')).length, 8);
 });
+
+test('satisfies·타입 단언·괄호로 감싼 nullish일 수 있는 값의 대체값으로 이름을 확정하지 않는다', () => {
+  // 실제 Drizzle 0.44.0(재검토 4차 H8): `export const table = (false ? 'old' : null) satisfies string | null`을 읽은
+  // `pgTable(names.table ?? 'live', …)`는 `live`다. `satisfies`를 벗기지 않아 nullish 갈래를 잊고 `old`를 냈다.
+  const lines = names({
+    'src/names.ts': [
+      "export const table = (false ? 'old' : null) satisfies string | null;",
+      "export const asserted = (false ? 'old' : null) as string | null;",
+      "export const angled = <string | null>(false ? 'old' : null);",
+      "export const forced = (false ? 'old' : null)!;",
+      "export const nested = ((false ? 'old' : (null as any)) satisfies unknown) as string;",
+      "export const voided = false ? 'old' : void 0;",
+      "export const plain = ('plain_t' satisfies string) as string;",
+      '',
+    ].join('\n'),
+    'src/a.ts': [
+      "import { pgTable, text } from 'drizzle-orm/pg-core';",
+      "import * as names from './names';",
+      "const local = (false ? 'old' : undefined) satisfies string | undefined;",
+      "const holder = { name: (false ? 'old' : null) satisfies string | null };",
+      "export const t1 = pgTable(names.table ?? 'live', { id: text() });",
+      "export const t2 = pgTable(names.asserted ?? 'live', { id: text() });",
+      "export const t3 = pgTable(names.angled ?? 'live', { id: text() });",
+      "export const t4 = pgTable(names.forced ?? 'live', { id: text() });",
+      "export const t5 = pgTable(names.nested || 'live', { id: text() });",
+      "export const t6 = pgTable(names.voided ?? 'live', { id: text() });",
+      "export const t7 = pgTable(local ?? 'live', { id: text() });",
+      "export const t8 = pgTable(holder.name ?? 'live', { id: text() });",
+      "export const t9 = pgTable((names.table satisfies string | null) ?? 'live', { id: text() });",
+      "export const t10 = pgTable(((null satisfies null) as any) ?? 'direct_t', { id: text() });",
+      // nullish일 수 없는 값은 껍질을 거쳐도 그대로 읽는다.
+      "export const t11 = pgTable(names.plain ?? 'unused', { id: text() });",
+      '',
+    ].join('\n'),
+  });
+  assert.deepEqual(lines.filter((line) => !line.endsWith(' dyn')), ['direct_t', 'direct_t.id', 'plain_t', 'plain_t.id']);
+  assert.equal(lines.filter((line) => line.endsWith(' dyn')).length, 9);
+});
