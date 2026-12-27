@@ -422,3 +422,27 @@ test('문자열 모델 이름의 제어 문자는 선언 심볼에서 이스케�
   assert.deepEqual(usrs, ['src/a.ts#model:Us\\u000aer', 'src/a.ts#model:Us\\u000aer.id', 'src/a.ts#model:Us\\u000aer.plain']);
   for (const usr of usrs) assert.equal(isSafeIdentifier(usr), true, usr);
 });
+
+test('Drizzle: 조건 아래 var 초기값과 펼침으로 넘겨 바꾼 옵션의 이름은 확정하지 않는다', () => {
+  // 재검토 3차 H2: `if (false) { var name = 'old'; }` 뒤의 `pgTable(name, …)`과 `update([...[opts]])` 뒤의 `pgTable(opts.name, …)`은
+  // 실제 이름이 `old`가 아닌데 `old`를 냈다.
+  const lines = names({
+    'src/a.js': [
+      "import { pgTable, text } from 'drizzle-orm/pg-core';",
+      "if (false) { var name = 'old'; }",
+      'export const t1 = pgTable(name, { id: text() });',
+      'export const t2 = pgTable(late, { id: text() });',
+      "var late = 'old';",
+      "const opts = { name: 'old' };",
+      "function update([o]) { o.name = 'live'; }",
+      'update([...[opts]]);',
+      'export const t3 = pgTable(opts.name, { id: text() });',
+      // 최상위에서 읽기보다 앞에 있는 var는 그대로 읽는다.
+      "var ok = 'ok_t';",
+      'export const t4 = pgTable(ok, { id: text() });',
+      '',
+    ].join('\n'),
+  });
+  assert.deepEqual(lines.filter((line) => !line.endsWith(' dyn')), ['ok_t', 'ok_t.id']);
+  assert.equal(lines.filter((line) => line.endsWith(' dyn')).length, 3);
+});

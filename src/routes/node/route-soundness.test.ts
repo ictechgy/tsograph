@@ -625,3 +625,57 @@ test('Node 응답 메서드로 이은 404 처리기는 끝이 열린 ANY가 아�
   assert.deepEqual(factLines(unproven), []);
   assert.deepEqual(limitationsWith(unproven, 'route-coverage: ').map((entry) => [entry.text.includes(`2 ${UNCLEAR_404}`), entry.scope]), [[true, { templatePrefixes: ['/call', '/custom'] }]]);
 });
+
+test('조건 아래 블록이나 읽기보다 뒤에 있는 var 초기값은 읽는 값으로 확정하지 않는다', async () => {
+  // PR #64 재검토 3차 H2: `if (false) { var s = 'v2'; } app.get('/api/' + s, h)`는 실제 `/api/undefined`인데 `/api/v2`였다.
+  const document = await scanNodeProject(expressApp([
+    'const h = (req, res) => res.end();',
+    "if (false) { var s = 'v2'; }",
+    "app.get('/api/' + s, h);",
+    "if (false) var bare = 'v5';",
+    "app.get('/bare/' + bare, h);",
+    "app.get('/early/' + late, h);",
+    "var late = 'v6';",
+    // 최상위·함수 본문·for 머리의 초기값과 let·const는 그대로 읽는다.
+    "var top = 'v1'; app.get('/top/' + top, h);",
+    "for (var head = 'v3'; false;) {}",
+    "app.get('/for/' + head, h);",
+    "function setup() { var inner = 'v4'; { const scoped = 'v7'; app.get('/fn/' + inner + '/' + scoped, h); } }",
+    'setup();',
+    "function later() { app.get('/hoisted/' + top, h); }",
+    'later();',
+  ]));
+  assert.deepEqual(factLines(document).map((line) => line.split(' ').slice(0, 3).join(' ')), [
+    'GET root /api/{dynamic}', 'GET root /bare/{dynamic}', 'GET root /early/{dynamic}', 'GET root /fn/v4/v7', 'GET root /for/v3', 'GET root /hoisted/v1', 'GET root /top/v1',
+  ]);
+});
+
+test('펼침으로 옮겨 담아 넘긴 객체를 매개변수로 바꾸면 Fastify 옵션의 prefix를 확정하지 않는다', async () => {
+  // PR #64 재검토 3차 H2: `update([...[opts]])`가 `[o]`로 받아 `o.prefix = '/new'`로 바꾸는데, 배열 펼침을 한 겹 더 담은 것으로
+  // 세어 `/old/x`를 냈다(실제는 `/new/x`).
+  const scan = (lines: readonly string[]): Promise<NodeDocumentView> => scanNodeProject({
+    'package.json': packageJson({ fastify: '5.2.1' }),
+    'tsconfig.json': ambientTypesFreeConfig,
+    'src/app.js': ["const fastify = require('fastify');", 'const app = fastify();', "async function routes(instance) { instance.get('/x', async () => 1); }", "const opts = { prefix: '/old' };", ...lines, 'app.register(routes, opts);', 'module.exports = app;'].join('\n'),
+  });
+  for (const lines of [
+    ["function update([o]) { o.prefix = '/new'; }", 'update([...[opts]]);'],
+    ["function update([o]) { o.prefix = '/new'; }", 'const list = [opts];', 'update([...list]);'],
+    ["function update([o]) { o.prefix = '/new'; }", 'update([...[...[opts]]]);'],
+    ["function update({ a }) { a.prefix = '/new'; }", 'update({ ...{ a: opts } });'],
+    ["function update(o) { o.prefix = '/new'; }", 'update(...[opts]);'],
+    ["function update(first, o) { o.prefix = '/new'; }", 'update(1, ...[opts]);'],
+    ["function update(...list) { list[0].prefix = '/new'; }", 'update(...[opts]);'],
+  ]) {
+    const document = await scan(lines);
+    assert.equal(factLines(document).some((line) => line.includes('/old')), false, lines.join(' '));
+    assert.equal(document.facts.length > 0 && document.facts.every((fact) => fact.dynamic === true || fact.pathAnchor === 'base'), true, lines.join(' '));
+  }
+  // 읽기만 하는 도우미와, 얕은 복사본의 자기 속성만 바꾸는 도우미는 그대로 확정한다(과잉 보수 방지).
+  for (const lines of [
+    ['function peek([o]) { return o.prefix; }', 'peek([...[opts]]);'],
+    ["function update(o) { o.prefix = '/new'; }", 'update({ ...opts });'],
+  ]) {
+    assert.deepEqual(factLines(await scan(lines)).map((line) => line.split(' ').slice(0, 3).join(' ')), ['GET root /old/x'], lines.join(' '));
+  }
+});

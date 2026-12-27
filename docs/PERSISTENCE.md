@@ -21,7 +21,8 @@ Prisma 규칙은 [README](../README.ko.md#tsograph-schema)에 있다. 출력은 
   한다(`a ? 'x_archive' : 'x_live'`, `let t = 'one'; t = 'two'`는 dynamic). `sql += ' JOIN …'` 같은 복합 대입이 있으면
   그 변수는 모르는 값이다(SQL 리터럴 자체의 관계는 그대로 내고 호출 인자는 dynamic 사실로 낸다). 객체 리터럴을 담은
   변수의 속성을 선언 뒤에 바꾸면(`T.u = 'b'`, `Object.assign(T, …)`, 별칭·프로젝트 함수의 매개변수를 통한 쓰기) 그
-  속성은 리터럴의 값으로 읽지 않는다. `left ?? right`·`left || right`는 왼쪽이 `null`·`undefined` 리터럴이면 오른쪽,
+  속성은 리터럴의 값으로 읽지 않는다. 조건 아래 블록에서 초기화한 `var`(`if (flag) { var t = 'x'; }`)와 같은 함수에서 읽기보다
+  뒤에 초기화한 `var`는 읽는 값이 아닐 수 있어 모르는 값이다. `left ?? right`·`left || right`는 왼쪽이 `null`·`undefined` 리터럴이면 오른쪽,
   왼쪽을 알면 왼쪽이다. 단 아는 왼쪽이 nullish일 수 있으면(`const maybe = flag ? 'old' : null`처럼 nullish 갈래가 있는
   조건식, 그런 값을 받은 변수, 그런 값을 담은 객체 속성 `names.table`, 그런 값을 돌려주거나 값 없이 끝날 수 있는 프로젝트
   함수의 호출 `getName()`, 출처를 따라가지 못한 속성·구조 분해 변수·매개변수) 오른쪽도 결과일 수 있어 두 값이 같을 때만 그

@@ -40,6 +40,12 @@
   리스너 메서드를 더했고, 문자열 키의 대괄호 접근(`res['status'](404)`)을 점 접근과 같게 읽는다. 목록에 없는 메서드의 결과
   (`res.custom().status(404)`, `const out = res.custom(); out.status(404)`), 계산한 키(`res[k](404)`), `.call`·`.apply`에 쓴 404는
   응답 상태일 수 있으므로 선언 대신 그 접두사의 `route-coverage:`로 낸다.
+- routes·schema: 펼침으로 옮겨 담은 객체의 변형과, 실행됐다고 볼 수 없는 `var` 초기값을 놓치던 문제를 고쳤다(재검토 3차 H2,
+  회귀). `const opts = { prefix: '/old' }; function update([o]) { o.prefix = '/new'; } update([...[opts]])`는 실제 `/new/x`인데
+  배열 펼침을 한 겹 더 담은 것으로 세어 `/old/x`를 냈다(`pgTable(opts.name, …)`도 같았다). 이제 배열·객체 펼침은 겹을 더하지
+  않고, 펼친 인자(`update(...[opts])`)도 남은 매개변수에 묶는다(예전에는 펼친 인자에서 멈췄다). `if (false) { var s = 'v2'; }`
+  뒤의 `'/api/' + s`는 실제 `/api/undefined`인데 `/api/v2`였다. 초기값이 있는 `var`는 선언이 함수 본문·모듈 최상위(또는 읽는
+  자리를 품은 블록)에 있고 같은 함수에서 읽기보다 앞일 때만 읽는다. Drizzle 등 ORM 이름에도 같은 규칙을 적용했다.
 - routes(Fastify): 뒤늦은 skip-override 쓰기의 순서를 두 군데에서 잘못 확정하던 문제를 고쳤다(재검토 2차 H4).
   `app.register(routes, { prefix: '/v1' }); fp(routes, { name: (await app.ready(), 'late') })`는 `fp()`가 인자를 다 평가한 뒤에
   쓰므로 실제 경로가 `/v1/x`인데, `await`가 쓰는 식 안에 있어 늦은 쓰기로 보지 않고 `/x`를 냈다. 다른 모듈의 도우미에

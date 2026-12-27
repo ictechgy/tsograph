@@ -110,6 +110,18 @@ function unwrapped(source: AliasSource): AliasSource {
   return depth <= 1 ? { key: source.key, kind: 'same' } : { key: source.key, kind: 'inside', depth: depth - 1 };
 }
 
+/**
+ * 펼침(`[...x]`, `{ ...x }`, `f(...x)`)으로 옮겨 담은 관계를 만든다. 펼침은 겹을 더하지 않는다: `x`가 담은 원본은 새 컨테이너에도
+ * 같은 깊이로 담기고(`[...[o]]`의 `o`는 한 겹 안이다), `x` 자신은 얕게 복사된다. 예전에는 배열 펼침을 한 겹 더 담은 것으로 세어
+ * `update([...[opts]])`의 구조 분해가 `opts`에 닿지 못했다(재검토 3차 H2).
+ *
+ * @param source 펼친 식의 원본
+ * @returns 새 컨테이너에서 본 원본
+ */
+function spliced(source: AliasSource): AliasSource {
+  return source.kind === 'same' ? { key: source.key, kind: 'copy' } : source;
+}
+
 /** 객체 하나의 변형 상태다. */
 interface Mutation {
   /** 바뀌는 자기 속성 이름. `null`이면 어느 속성이든 바뀔 수 있다. */
@@ -269,6 +281,27 @@ function soleAssignmentOf(checker: ts.TypeChecker, symbol: ts.Symbol, writes: Sy
 }
 
 /**
+ * `var` 선언의 초기값이 읽는 자리에서 이미 실행됐다고 볼 수 있는지 본다. `var`는 함수 전체에서 보이므로 조건 아래 블록의
+ * 초기값(`if (flag) { var s = 'v2'; }`)이나 읽기보다 뒤에 있는 초기값은 읽는 값이 아닐 수 있다(그때 값은 `undefined`다).
+ * `let`·`const`는 선언한 블록 안에서만 보이고 초기화 전에는 읽지 못하므로 언제나 닿는다. 예전에는 초기값이 있기만 하면 그 값으로
+ * 확정해 `if (false) { var s = 'v2'; } app.get('/api/' + s, h)`가 `/api/v2`가 됐다(재검토 3차 H2).
+ *
+ * @param declaration 초기값이 있는 변수 선언
+ * @param read 읽는 자리(모르면 undefined)
+ * @returns 초기값을 거쳤다고 볼 수 있으면 true
+ */
+export function initializerReaches(declaration: ts.VariableDeclaration, read: ts.Node | undefined): boolean {
+  const list = declaration.parent;
+  if (!ts.isVariableDeclarationList(list) || (list.flags & ts.NodeFlags.BlockScoped) !== 0) return true;
+  // `for (var i = 0; …)`의 초기값은 그 반복문에 닿으면 실행된다.
+  const holder = list.parent;
+  const block = holder.parent;
+  if (read === undefined) return ts.isSourceFile(block) || (ts.isBlock(block) && ts.isFunctionLike(block.parent));
+  if (!dominatesRead(block, read)) return false;
+  return functionContainer(read) !== functionContainer(declaration) || runsBefore(declaration, read);
+}
+
+/**
  * 선언과 대입이 놓인 문장 목록이 읽는 자리를 품는지 본다. `var`는 블록 밖에서도 읽을 수 있어서, `if (flag) { var s; s = 'v2'; }`
  * 뒤의 읽기는 그 대입을 거쳤다고 볼 수 없다(예전에는 같은 함수 안에서 대입이 앞에 있기만 하면 그 값으로 확정했다 — 재검토 2차
  * H2). 다른 파일의 읽기는 대입이 모듈 최상위 문장일 때만 거친다.
@@ -297,7 +330,7 @@ function dominatesRead(block: ts.Node, read: ts.Node): boolean {
  * @param read 읽는 자리
  * @returns 먼저 실행되면 true
  */
-function runsBefore(assignment: ts.BinaryExpression, read: ts.Node): boolean {
+function runsBefore(assignment: ts.Node, read: ts.Node): boolean {
   if (read.getSourceFile() !== assignment.getSourceFile()) return true;
   if (read.pos < assignment.end) return false;
   const home = functionContainer(assignment);
@@ -547,9 +580,12 @@ class WriteCollector {
     const parameters = this.parametersOf(callee);
     if (parameters === undefined) return;
     for (const [index, argument] of arguments_.entries()) {
-      if (ts.isSpreadElement(argument)) break;
       const parameter = parameters[index];
       if (parameter === undefined) break;
+      if (ts.isSpreadElement(argument)) {
+        this.spreadArguments(parameters.slice(index), arguments_.slice(index));
+        break;
+      }
       const sources = this.sources(argument, 0);
       if (parameter.dotDotDotToken !== undefined) {
         this.restArguments(parameter, arguments_.slice(index));
@@ -566,8 +602,23 @@ class WriteCollector {
    * @param rest 남은 인자
    */
   private restArguments(parameter: ts.ParameterDeclaration, rest: readonly ts.Expression[]): void {
-    const inside = rest.flatMap((argument) => this.sources(ts.isSpreadElement(argument) ? argument.expression : argument, 0)).map(wrapped);
+    const inside = rest.flatMap((argument) => (ts.isSpreadElement(argument) ? this.sources(argument.expression, 0).map(spliced) : this.sources(argument, 0).map(wrapped)));
     this.bind(parameter.name, inside);
+  }
+
+  /**
+   * 펼친 인자(`f(...list)`)부터는 어느 원소가 어느 매개변수로 가는지 세지 않는다. 남은 인자의 원소가 남은 매개변수 어디로든
+   * 갈 수 있다고 본다. 예전에는 펼친 인자에서 멈춰 `update(...[opts])`의 변형을 놓쳤다.
+   *
+   * @param parameters 남은 매개변수
+   * @param rest 펼친 인자부터 남은 인자
+   */
+  private spreadArguments(parameters: readonly ts.ParameterDeclaration[], rest: readonly ts.Expression[]): void {
+    const elements = rest.flatMap((argument) => (ts.isSpreadElement(argument) ? this.sources(argument.expression, 0).map(unwrapped) : this.sources(argument, 0)));
+    for (const parameter of parameters) {
+      if (parameter.dotDotDotToken === undefined) this.bind(parameter.name, elements);
+      else this.restArguments(parameter, rest);
+    }
   }
 
   /**
@@ -698,12 +749,15 @@ class WriteCollector {
     const contained = (child: ts.Expression, kind: 'inside' | 'copy'): AliasSource[] =>
       this.sources(child, depth + 1).map((source): AliasSource => (kind === 'inside' ? wrapped(source) : { key: source.key, kind }));
     if (ts.isArrayLiteralExpression(node)) {
-      return node.elements.flatMap((element) => (ts.isOmittedExpression(element) ? [] : contained(ts.isSpreadElement(element) ? element.expression : element, 'inside')));
+      return node.elements.flatMap((element) => {
+        if (ts.isOmittedExpression(element)) return [];
+        return ts.isSpreadElement(element) ? this.sources(element.expression, depth + 1).map(spliced) : contained(element, 'inside');
+      });
     }
     if (ts.isObjectLiteralExpression(node)) {
       return node.properties.flatMap((property) => {
         if (ts.isPropertyAssignment(property)) return contained(property.initializer, 'inside');
-        if (ts.isSpreadAssignment(property)) return contained(property.expression, 'copy');
+        if (ts.isSpreadAssignment(property)) return this.sources(property.expression, depth + 1).map(spliced);
         if (!ts.isShorthandPropertyAssignment(property)) return [];
         const key = this.symbolKeyOf(this.checker.getShorthandAssignmentValueSymbol(property));
         return key === undefined ? [] : [{ key, kind: 'inside' as const }];

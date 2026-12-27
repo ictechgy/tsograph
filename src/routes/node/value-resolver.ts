@@ -16,7 +16,7 @@
 
 import ts from 'typescript';
 
-import { rootAccess, type WriteIndex } from '../../scan/write-index.ts';
+import { initializerReaches, rootAccess, type WriteIndex } from '../../scan/write-index.ts';
 import type { Binding, Frame, PathValue } from './router-model.ts';
 import { enclosingFunction, resolveAlias, symbolAt, unwrap, valueSymbolAt } from './symbols.ts';
 
@@ -264,6 +264,7 @@ export function declarationValue(environment: ValueEnvironment, declaration: ts.
       return assigned === undefined ? undefined : { expression: assigned, frame: evaluation };
     }
     if (symbol !== undefined && environment.writes.isReassigned(symbol)) return undefined;
+    if (!initializerReaches(declaration, read)) return undefined;
     return { expression: declaration.initializer, frame: evaluation };
   }
   if (ts.isExportAssignment(declaration)) return { expression: declaration.expression, frame: evaluation };

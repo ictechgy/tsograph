@@ -9,7 +9,7 @@
 
 import ts from 'typescript';
 
-import type { SymbolWrites } from '../../scan/write-index.ts';
+import { initializerReaches, type SymbolWrites } from '../../scan/write-index.ts';
 import { type BindingOrigin, type OrmBinder } from './orm-binder.ts';
 import type { DrizzleTable, SequelizeModel, TypeormEntity } from './orm-model.ts';
 
@@ -459,10 +459,24 @@ export class OrmEvaluator {
     switch (origin.kind) {
       case 'external': return { kind: 'external', module: origin.module, name: origin.name };
       case 'module': return { kind: 'module', sourceFile: origin.sourceFile };
-      case 'declaration': return this.declarationValue(origin.declaration);
+      case 'declaration': return this.unreachedInitializer(origin.declaration, node) ?? this.declarationValue(origin.declaration);
       case 'global': return ts.isIdentifier(node) ? this.firstRule((rules) => rules.global?.(origin.name, node)) : UNKNOWN;
       default: return UNKNOWN;
     }
+  }
+
+  /**
+   * 읽는 자리에서 아직 실행됐다고 볼 수 없는 `var` 초기값이면 그 값 대신 쓸 값이다. 조건 아래 블록의 초기값
+   * (`if (flag) { var name = 'old'; }`)과 읽기보다 뒤에 있는 초기값은 읽는 값이 아닐 수 있으므로 타입 표기만 본다
+   * (재검토 3차 H2).
+   *
+   * @param declaration 선언
+   * @param read 읽는 자리
+   * @returns 대신 쓸 값, 초기값을 믿어도 되면 undefined
+   */
+  private unreachedInitializer(declaration: ts.Declaration, read: ts.Node): OrmValue | undefined {
+    if (!ts.isVariableDeclaration(declaration) || declaration.initializer === undefined || initializerReaches(declaration, read)) return undefined;
+    return declaration.type === undefined ? UNKNOWN : this.typeValue(declaration.type);
   }
 
   /**
