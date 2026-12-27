@@ -146,8 +146,10 @@ function schemaScopes(root: string, bySchema: ReadonlyMap<SchemaRoot, readonly L
 function namedPackages(packageFiles: readonly string[], reader: ProjectReader): NamedPackage[] {
   const packages: NamedPackage[] = [];
   for (const path of packageFiles) {
-    const name = readManifest(path, reader)?.name;
-    if (typeof name === 'string' && name !== '') packages.push({ name, directory: dirname(path) });
+    const manifest = readManifest(path, reader);
+    const name = manifest?.name;
+    if (manifest === undefined || typeof name !== 'string' || name === '') continue;
+    packages.push('exports' in manifest ? { name, directory: dirname(path), exports: manifest.exports } : { name, directory: dirname(path) });
   }
   return packages;
 }

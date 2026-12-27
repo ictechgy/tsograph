@@ -778,7 +778,10 @@ assignment such as `({ schema: c.schema } = …)`) or handed to other code. In a
 use of `module` or `exports` other than the top-level `module.exports = …` and plain member reads
 (`const cfg = module.exports; cfg.schema = …`, `module['exports'].schema = …`) counts as such a change.
 Parentheses and type assertions around the target do not hide a write (`delete (module.exports.schema)`,
-`(c.schema)++`). `require('prisma/config')`
+`(c.schema)++`). Handing an object-valued member to other code or keeping it in an alias counts too
+(`Object.assign((module.exports).typedSql, { path: 'live' })`, `const t = config.typedSql; t.path = 'live'`):
+only members holding a primitive such as a string, and positions that merely test the value
+(`if (config.typedSql)`), are plain reads. `require('prisma/config')`
 counts only when the file does not declare its own `require` (a `require` made by `createRequire`
 from `module`/`node:module` is still the loader). A configured path that does not exist:
 `missing-prisma-schemas:`.
@@ -796,7 +799,10 @@ string literal. The files connected to the file by imports (in either direction)
 inside that one package: a client can arrive as the return value of an imported module or as an
 argument from a caller, so `list(db)` in one package that another package imports and calls with its
 own client keeps `db.order` `dynamic`. A workspace package name with a subpath
-(`@fixture/sql/src/list`) is followed into that package's directory, so a function the package only
+(`@fixture/sql/src/list`) is followed into that package's directory (when that package's `package.json`
+has `exports`, that map is consulted first, so `"./list": "./src/list.js"` leads to that file, and a
+subpath the map does not pin to one file — a missing key, a pattern, different targets per condition —
+is left unresolved), so a function the package only
 re-exports from a file outside it (`tools/list.ts`) is connected to the caller too; an import of that
 package's sources that still does not resolve to a file counts against every file of the package and
 every file its sources are connected to. A file outside every package uses the schema its

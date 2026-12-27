@@ -34,6 +34,54 @@ export interface NamedPackage {
   readonly name: string;
   /** package.json이 있는 절대 디렉터리다. */
   readonly directory: string;
+  /** package.json의 `exports` 값이다. 그 키가 없으면 속성 자체가 없다(하위 경로를 디렉터리에서 바로 찾는다). */
+  readonly exports?: unknown;
+}
+
+/**
+ * 패키지 `exports`에서 하위 경로 하나가 가리키는 파일(패키지 디렉터리 기준 `./…`)을 찾는다. 글자가 정확히 같은 키만 읽는다.
+ * 조건에 따라 갈리는 대상은 `types`를 뺀 모든 조건이 한 파일을 가리킬 때만 그 파일이다. 키가 없거나 패턴(`./*`)으로만 맞거나
+ * 조건마다 다른 파일이면 어느 파일이 실제 진입점인지 증명하지 못한다.
+ *
+ * @param exports package.json의 `exports` 값
+ * @param subpath 하위 경로(`.` 또는 `./list`)
+ * @returns 대상 파일, 하나로 정하지 못하면 undefined
+ */
+function exportTarget(exports: unknown, subpath: string): string | undefined {
+  // 키가 모두 `.`로 시작하면 하위 경로 표이고, 아니면 값 전체가 `.`의 대상이다(문자열·조건 객체 줄임 표기).
+  const table = isRecord(exports) && Object.keys(exports).every((key) => key.startsWith('.')) ? exports : { '.': exports };
+  return Object.hasOwn(table, subpath) ? uniqueTarget(table[subpath], 0) : undefined;
+}
+
+/**
+ * `exports` 대상 하나가 가리키는 파일이 하나면 그 파일이다.
+ *
+ * @param target 대상(문자열, 조건 객체, 그 밖)
+ * @param depth 조건 객체를 따라간 깊이
+ * @returns 대상 파일, 하나로 정하지 못하면 undefined
+ */
+function uniqueTarget(target: unknown, depth: number): string | undefined {
+  if (typeof target === 'string') return target.startsWith('./') && !target.includes('*') ? target : undefined;
+  if (!isRecord(target) || depth > 8) return undefined;
+  const files = new Set<string>();
+  for (const [condition, value] of Object.entries(target)) {
+    if (condition === 'types') continue;
+    const file = uniqueTarget(value, depth + 1);
+    if (file === undefined) return undefined;
+    files.add(file);
+  }
+  const [only] = files;
+  return files.size === 1 ? only : undefined;
+}
+
+/**
+ * JSON 객체(배열·null 제외)인지 본다.
+ *
+ * @param value 값
+ * @returns 객체면 true
+ */
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 /**
@@ -132,6 +180,10 @@ export class ScopeIsolation {
    * `node_modules` 링크가 없어도 이름과 디렉터리는 안다. 예전에는 이런 import를 묶음으로 잇지 못해, 그 파일이 다시 내보내는
    * 패키지 밖 파일(`tools/list.ts`)이 가져간 쪽과 이어지지 않았다(재검토 3차 H11).
    *
+   * 패키지에 `exports`가 있으면 Node와 TypeScript처럼 그 표를 **먼저** 읽는다. 표가 하위 경로를 한 파일로 정하지 못하면 풀지
+   * 않는다 — 호출자가 그 범위 전체를 건너온 것으로 본다. 예전에는 디렉터리에서 바로 찾아, `"./list": "./src/list.js"`인 패키지의
+   * `@fixture/sql/list`를 진입점이 아닌 `sql/list.ts`에 이었다(재검토 4차 H11).
+   *
    * @param importer 가져오는 파일 절대 경로
    * @param specifier import 지정자
    * @returns 소스 절대 경로, 풀지 못하면 undefined
@@ -139,7 +191,10 @@ export class ScopeIsolation {
   private resolveThroughPackage(importer: string, specifier: string): string | undefined {
     for (const pkg of this.packages) {
       if (specifier !== pkg.name && !specifier.startsWith(`${pkg.name}/`)) continue;
-      const offset = relative(dirname(importer), `${pkg.directory}${specifier.slice(pkg.name.length)}`).split(sep).join('/');
+      const subpath = `.${specifier.slice(pkg.name.length)}`;
+      const target = 'exports' in pkg ? exportTarget(pkg.exports, subpath) : subpath;
+      if (target === undefined) continue;
+      const offset = relative(dirname(importer), `${pkg.directory}${target.slice(1)}`).split(sep).join('/');
       const resolved = this.resolver.resolve(offset.startsWith('.') ? offset : `./${offset}`, importer);
       if (resolved !== undefined) return resolved;
     }

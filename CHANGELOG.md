@@ -48,6 +48,17 @@
   const db = drizzle(client, { schema })`의 `db.query.row`는 실제 `live`인데 export 이름 `row`의 `decoy`를 냈다. 초기값을
   거쳤는지 모르는 `var`(`if (flag) { var schema = … }`)로 준 스키마는 export 이름으로 대신하지 않고 dynamic 사실과
   `orm-naming-unverified:`로 낸다.
+- schema(Prisma): `prisma.config.*`의 객체인 멤버를 다른 곳에 넘기거나 별칭에 담아 고친 것을 읽기로 보던 문제를 고쳤다
+  (재검토 4차 H10, 회귀). `module.exports = { schema: 'prisma/schema.prisma', typedSql: { path: 'old' } };
+  Object.assign((module.exports).typedSql, { path: 'live' })`와 `const c = config.typedSql; c.path = 'live'`는 실제 로더가 `live`를
+  읽는데 `old`의 SQL을 확정했다. 내보낸 객체에서 꺼낸 멤버의 값이 문자열 같은 원시 리터럴이 아니면, 값이 버려지거나 판정에만
+  쓰이는 자리(식 문장, `typeof`, `if`·`while`·조건식의 조건, `===` 비교)만 읽기로 보고 그 밖은 `unresolved-prisma-config:`로
+  낸다. 바뀌는 동작: 객체인 멤버를 인자로 넘기기만 하는 설정 파일도 정하지 않는다.
+- schema(Prisma): 워크스페이스 패키지의 하위 경로를 `exports` 표를 건너뛰고 같은 이름의 파일로 풀던 문제를 고쳤다(재검토 4차
+  H11, 회귀). sql 패키지가 `"exports": { "./list": "./src/list.js" }`를 두고 별개의 `list.ts`도 가진 상태에서 pg 패키지가
+  `@fixture/sql/list`의 `list(db)`에 제 클라이언트를 넘기면 `db.order`는 `orders2`인데 `Order`를 냈다. `package.json`에 `exports`가
+  있으면 그 표를 먼저 읽는다: 문자열 대상과, `types`를 뺀 조건이 모두 같은 파일을 가리키는 조건 객체만 풀고, 없는 키·`*` 패턴·
+  조건마다 다른 대상은 풀지 않아 그 import로 건너온 패키지를 정하지 않는다. `exports`가 없는 패키지만 디렉터리의 파일로 푼다.
 - routes: 한계마다의 스코프는 상한 안인데 문서 전체로는 isthmus 상한을 넘어 문서째 거부되던 문제를 고쳤다(재검토 3차 H12).
   서로 다른 패키지의 미들웨어 6개를 리터럴 경로 1,667개에 붙이면(`app.use(['/p0', …, '/p1666'], m0, …, m5)`) 스코프 경로 원소가
   10,002개가 되어 isthmus가 `Too many scoped channels or path templates.`로 끝났다. 이제 문서 전체에서 스코프 항목 1,000개와 경로

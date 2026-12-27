@@ -371,6 +371,34 @@ test('다른 패키지가 클라이언트를 넘겨 부르는 함수는 제 패�
     const crossed = { ...reexported, 'packages/pg/src/main.ts': `import { PrismaClient } from '../generated/client';\nimport { list } from '${specifier}';\nexport const rows = () => list(new PrismaClient());\n` };
     assert.deepEqual(usageLines(crossed, 'tools/list.ts'), ['db.order dyn'], specifier);
   }
+  // 재검토 4차 H11: 패키지에 `exports`가 있으면 그 표가 진입점을 정한다. `"./list": "./src/list.js"`인데 디렉터리에서 바로 찾아
+  // 진입점이 아닌 `sql/list.ts`에 이으면, 실제 진입점이 다시 내보내는 `tools/list.ts`가 pg와 이어지지 않아 `Order`로 확정됐다.
+  const exporting = (exports: unknown): Record<string, string> => ({
+    ...reexported,
+    'packages/sql/package.json': JSON.stringify({ name: '@fixture/sql', dependencies: { prisma: '6.5.0', '@prisma/client': '6.5.0' }, exports }),
+    'packages/sql/list.ts': 'export const decoy = 1;\n',
+    'packages/pg/src/main.ts': "import { PrismaClient } from '../generated/client';\nimport { list } from '@fixture/sql/list';\nexport const rows = () => list(new PrismaClient());\n",
+  });
+  for (const exports of [
+    { './list': './src/list.js' },
+    { './list': './src/list.ts' },
+    { './list': { types: './dist/list.d.ts', default: './src/list.js' } },
+    { './list': { import: { default: './src/list.js' }, require: './src/list.js' } },
+    // 조건마다 다른 파일, 패턴, 빌드 산출물, 없는 키는 진입점을 증명하지 못한다(그 범위 전체를 건너온 것으로 본다).
+    { './list': { import: './src/list.js', require: './list.js' } },
+    { './*': './src/*.js' },
+    { './list': './dist/list.js' },
+    { './other': './src/list.js' },
+    { './list': null },
+    './src/list.js',
+  ]) assert.deepEqual(usageLines(exporting(exports), 'tools/list.ts'), ['db.order dyn'], JSON.stringify(exports));
+  // `.`의 대상도 표에서 읽는다(문자열 줄임 표기 포함).
+  for (const exports of ['./src/list.js', { '.': './src/list.js' }, { default: './src/list.js' }]) {
+    const files = { ...exporting(exports), 'packages/pg/src/main.ts': "import { PrismaClient } from '../generated/client';\nimport { list } from '@fixture/sql';\nexport const rows = () => list(new PrismaClient());\n" };
+    assert.deepEqual(usageLines(files, 'tools/list.ts'), ['db.order dyn'], JSON.stringify(exports));
+  }
+  // 건너오는 import가 없으면 `exports`가 있어도 가져온 생성 클라이언트의 스키마를 쓴다.
+  assert.deepEqual(usageLines({ ...exporting({ './list': './src/list.js' }), 'packages/pg/src/main.ts': own }, 'tools/list.ts'), ['Order', 'Order.id']);
   // 한 겹 더 다시 내보내도(`index.ts` → `list.ts` → `tools/list.ts`) 이어진다.
   const chained = { ...reexported, 'packages/sql/src/index.ts': "export * from './list';\n", 'packages/pg/src/main.ts': "import { PrismaClient } from '../generated/client';\nimport { list } from '@fixture/sql/src/index';\nexport const rows = () => list(new PrismaClient());\n" };
   assert.deepEqual(usageLines(chained, 'tools/list.ts'), ['db.order dyn']);

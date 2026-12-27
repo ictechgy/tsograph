@@ -152,3 +152,41 @@ test('구조 분해 대입의 대상으로 쓴 설정 속성은 쓰기다', () =
   // 대입의 오른쪽에서 읽기만 하는 속성은 그대로다.
   assert.deepEqual(readPrismaConfig('prisma.config.mjs', "const c = { schema: 'old.prisma' };\nconst copy = {};\n({ schema: copy.schema } = { schema: c.schema });\nexport default c;\n").schema, { kind: 'literal', value: 'old.prisma' });
 });
+
+test('객체인 멤버를 변경 함수에 넘기거나 별칭에 담으면 그 안의 경로를 리터럴 값으로 확정하지 않는다', () => {
+  // PR #64 재검토 4차 H10: 실제 로더는 `live`를 읽는데, `(module.exports).typedSql`을 읽기로만 보고 `old`를 확정했다.
+  const unresolved = { kind: 'unresolved' };
+  const base = "module.exports = { schema: 'prisma/schema.prisma', typedSql: { path: 'old' } };";
+  for (const change of [
+    "Object.assign((module.exports).typedSql, { path: 'live' });",
+    "Object.assign(module.exports.typedSql, { path: 'live' });",
+    "Object.assign(exports.typedSql, { path: 'live' });",
+    "const c = (module.exports).typedSql; c.path = 'live';",
+    "const c = module.exports['typedSql']; c.path = 'live';",
+    "const { typedSql } = { typedSql: module.exports.typedSql }; typedSql.path = 'live';",
+    "tweak(module.exports.typedSql);",
+    "let c; c = exports.typedSql; c.path = 'live';",
+    "[module.exports.typedSql].forEach((t) => { t.path = 'live'; });",
+    "const c = module.exports[key]; c.path = 'live';",
+  ]) assert.deepEqual(readPrismaConfig('prisma.config.cjs', `${base}\n${change}\n`).typedSqlPath, unresolved, change);
+  for (const change of [
+    "Object.assign(config.typedSql, { path: 'live' });",
+    "const c = config.typedSql; c.path = 'live';",
+    "const c = (config as any).typedSql; c.path = 'live';",
+    "tweak(config['typedSql']);",
+  ]) {
+    assert.deepEqual(readPrismaConfig('prisma.config.ts', `const config = { schema: 'prisma/schema.prisma', typedSql: { path: 'old' } };\n${change}\nexport default config;\n`).typedSqlPath, unresolved, change);
+    assert.deepEqual(readPrismaConfig('prisma.config.ts', `import { defineConfig } from 'prisma/config';\nconst config = defineConfig({ schema: 'prisma/schema.prisma', typedSql: { path: 'old' } });\n${change}\nexport default config;\n`).typedSqlPath, unresolved, change);
+  }
+  // 원시 값인 멤버를 넘기거나, 객체인 멤버를 판정에만 쓰거나, 그 안의 문자열을 읽는 것은 값을 바꾸지 못한다(과잉 보수 방지).
+  for (const read of [
+    'console.log(module.exports.schema, module.exports.typedSql.path);',
+    'const s = exports.schema; const p = (module.exports).typedSql.path;',
+    "if (module.exports.typedSql) console.log('typed');",
+    "if (typeof exports.typedSql === 'object' && module.exports.typedSql !== null) console.log(exports.missing);",
+    'module.exports.typedSql;',
+  ]) {
+    assert.deepEqual(readPrismaConfig('prisma.config.cjs', `${base}\n${read}\n`), { schema: { kind: 'literal', value: 'prisma/schema.prisma' }, typedSqlPath: { kind: 'literal', value: 'old' } }, read);
+  }
+  assert.deepEqual(readPrismaConfig('prisma.config.ts', "const config = { schema: 'prisma/schema.prisma', typedSql: { path: 'old' } };\nconsole.log(config.schema, config.typedSql.path);\nexport default config;\n").typedSqlPath, { kind: 'literal', value: 'old' });
+});

@@ -51,8 +51,8 @@ export function readPrismaConfig(fileName: string, text: string): PrismaConfigPa
   // 파서가 스택을 넘기거나 구문이 소스와 같은 깊이 상한을 넘는 설정은 값을 읽지 않는다(읽지 못한 설정과 같은 계수).
   const sourceFile = parseWithinSyntaxDepth(() => ts.createSourceFile(fileName, text, ts.ScriptTarget.Latest, true, kind));
   if (sourceFile === TOO_DEEP) return { schema: UNRESOLVED, typedSqlPath: UNRESOLVED };
-  const config = hasExportMemberWrites(sourceFile) ? undefined : defaultExportObject(sourceFile);
-  if (config === undefined) return { schema: UNRESOLVED, typedSqlPath: UNRESOLVED };
+  const config = defaultExportObject(sourceFile);
+  if (config === undefined || hasExportMemberWrites(sourceFile, config)) return { schema: UNRESOLVED, typedSqlPath: UNRESOLVED };
   const typedSql = propertyValue(config, 'typedSql');
   return {
     schema: stringValue(propertyValue(config, 'schema')),
@@ -99,8 +99,8 @@ function configObject(expression: ts.Expression, sourceFile: ts.SourceFile, dept
   }
   if (ts.isIdentifier(inner)) {
     const initializer = constInitializer(sourceFile, inner.text);
-    if (initializer === undefined || !isUntouchedBinding(sourceFile, inner)) return undefined;
-    return configObject(initializer, sourceFile, depth + 1);
+    const literal = initializer === undefined ? undefined : configObject(initializer, sourceFile, depth + 1);
+    return literal !== undefined && isUntouchedBinding(sourceFile, inner, literal) ? literal : undefined;
   }
   return undefined;
 }
@@ -300,13 +300,14 @@ function isCreateRequireBinding(name: ts.Identifier, sourceFile: ts.SourceFile):
  *
  * @param sourceFile 소스 파일
  * @param reference 설정으로 이어지는 참조(이 식별자는 세지 않는다)
+ * @param config 그 const가 담은 설정 객체 리터럴(읽은 멤버가 객체인지 본다)
  * @returns 읽히기만 하면 true
  */
-function isUntouchedBinding(sourceFile: ts.SourceFile, reference: ts.Identifier): boolean {
+function isUntouchedBinding(sourceFile: ts.SourceFile, reference: ts.Identifier, config: ts.ObjectLiteralExpression): boolean {
   let untouched = true;
   const visit = (node: ts.Node): void => {
     if (!untouched) return;
-    if (ts.isIdentifier(node) && node.text === reference.text && node !== reference && isValueUse(node) && !isPlainRead(node)) untouched = false;
+    if (ts.isIdentifier(node) && node.text === reference.text && node !== reference && isValueUse(node) && !isPlainRead(node, config)) untouched = false;
     ts.forEachChild(node, visit);
   };
   visit(sourceFile);
@@ -332,22 +333,83 @@ function isValueUse(node: ts.Identifier): boolean {
  * 바꾸지 않으므로 벗기고 본다. 예전에는 괄호에서 멈춰 `delete (module.exports.schema)`·`(c.schema)++`·
  * `(module.exports).schema = …`를 읽기로 봤다(재검토 3차 H10).
  *
+ * 읽은 멤버가 **객체**면(`c.typedSql`) 그 값을 받은 쪽이 속성을 바꿀 수 있다: `Object.assign(c.typedSql, { path: 'live' })`,
+ * `const t = c.typedSql; t.path = 'live'`. 그래서 설정 리터럴에서 그 경로의 값이 문자열 같은 원시 리터럴이거나 없는 키일 때,
+ * 또는 값을 어디에도 넘기지 않는 자리(식 문장, 조건, 비교, `typeof`)일 때만 읽기다. 예전에는 사슬의 끝이 어디로 가는지 보지 않아
+ * 바뀐 `typedSql.path` 대신 리터럴의 `'old'`를 확정했다(재검토 4차 H10).
+ *
  * @param node 식별자
+ * @param config 그 이름이 가리키는 설정 객체 리터럴. 주지 않으면 읽은 값이 객체인지 따지지 않는다
+ * @param skip 사슬 앞에서 건너뛸 키 수(`module.exports.x`의 `exports`)
  * @returns 읽기만 하면 true
  */
-function isPlainRead(node: ts.Identifier): boolean {
+function isPlainRead(node: ts.Identifier, config?: ts.ObjectLiteralExpression, skip = 0): boolean {
   let top: ts.Expression = node;
-  let accessed = false;
+  const keys: (string | undefined)[] = [];
   for (;;) {
     const parent = top.parent;
-    if ((ts.isPropertyAccessExpression(parent) || ts.isElementAccessExpression(parent)) && parent.expression === top) accessed = true;
-    else if (!isTransparentWrapper(parent)) break;
+    if (ts.isPropertyAccessExpression(parent) && parent.expression === top) keys.push(parent.name.text);
+    else if (ts.isElementAccessExpression(parent) && parent.expression === top) {
+      const key = unwrap(parent.argumentExpression);
+      keys.push(ts.isStringLiteralLike(key) ? key.text : undefined);
+    } else if (!isTransparentWrapper(parent)) break;
     top = parent;
   }
-  if (!accessed || isAssignmentTarget(top)) return false;
+  if (keys.length === 0 || isAssignmentTarget(top)) return false;
   const parent = top.parent;
   if (ts.isDeleteExpression(parent) || ts.isPrefixUnaryExpression(parent) || ts.isPostfixUnaryExpression(parent)) return false;
-  return !(ts.isCallExpression(parent) && parent.expression === top);
+  if (ts.isCallExpression(parent) && parent.expression === top) return false;
+  return config === undefined || !handsOutObject(config, keys.slice(skip)) || isValueDiscarded(top);
+}
+
+/**
+ * 설정 리터럴에서 키 경로를 읽은 값이 바꿀 수 있는 객체일 수 있는지 본다. 원시 리터럴(문자열·숫자·불리언·null·템플릿)과 없는
+ * 키는 아니다. 객체·배열 리터럴, 다른 이름, 호출 결과, 계산한 키, 전개에 가린 키는 객체일 수 있다.
+ *
+ * @param config 설정 객체 리터럴
+ * @param keys 키 경로(계산한 키는 undefined)
+ * @returns 객체일 수 있으면 true
+ */
+function handsOutObject(config: ts.ObjectLiteralExpression, keys: readonly (string | undefined)[]): boolean {
+  let value: ts.Expression = config;
+  for (const key of keys) {
+    const inner = unwrap(value);
+    if (!ts.isObjectLiteralExpression(inner)) return !isPrimitiveLiteral(inner);
+    if (key === undefined) return true;
+    const next = propertyValue(inner, key);
+    if (next === 'absent') return false;
+    if (next === 'unresolved') return true;
+    value = next;
+  }
+  return !isPrimitiveLiteral(unwrap(value));
+}
+
+/**
+ * 식이 바꿀 수 없는 원시 값의 리터럴인지 본다.
+ *
+ * @param node 식(껍질을 벗긴 것)
+ * @returns 원시 리터럴이면 true
+ */
+function isPrimitiveLiteral(node: ts.Expression): boolean {
+  return ts.isStringLiteralLike(node) || ts.isNumericLiteral(node) || ts.isTemplateExpression(node)
+    || node.kind === ts.SyntaxKind.TrueKeyword || node.kind === ts.SyntaxKind.FalseKeyword || node.kind === ts.SyntaxKind.NullKeyword;
+}
+
+/**
+ * 식의 값이 어디에도 넘어가지 않는 자리인지 본다: 식 문장, `if`·`while`·`?:`의 조건, 비교 연산의 피연산자, `typeof`·`void`.
+ *
+ * @param expression 식
+ * @returns 값을 버리거나 판정에만 쓰면 true
+ */
+function isValueDiscarded(expression: ts.Expression): boolean {
+  const parent = expression.parent;
+  if (ts.isExpressionStatement(parent) || ts.isTypeOfExpression(parent) || ts.isVoidExpression(parent)) return true;
+  if ((ts.isIfStatement(parent) || ts.isWhileStatement(parent) || ts.isDoStatement(parent)) && parent.expression === expression) return true;
+  if (ts.isConditionalExpression(parent)) return parent.condition === expression;
+  if (!ts.isBinaryExpression(parent)) return false;
+  const operator = parent.operatorToken.kind;
+  return operator === ts.SyntaxKind.EqualsEqualsEqualsToken || operator === ts.SyntaxKind.ExclamationEqualsEqualsToken
+    || operator === ts.SyntaxKind.EqualsEqualsToken || operator === ts.SyntaxKind.ExclamationEqualsToken;
 }
 
 /**
@@ -390,15 +452,16 @@ function isAssignmentTarget(expression: ts.Node): boolean {
  * `const cfg = module.exports; cfg.schema = …`와 `module['exports'].schema = …`를 놓쳤다(재검토 2차 H10).
  *
  * @param sourceFile 소스 파일
+ * @param config export한 설정 객체 리터럴(읽은 멤버가 객체인지 본다)
  * @returns 건드리면 true
  */
-function hasExportMemberWrites(sourceFile: ts.SourceFile): boolean {
+function hasExportMemberWrites(sourceFile: ts.SourceFile, config: ts.ObjectLiteralExpression): boolean {
   let found = false;
   const visit = (node: ts.Node): void => {
     if (found) return;
     if (ts.isIdentifier(node) && isValueUse(node)) {
-      if (node.text === 'exports') found = !isPlainRead(node);
-      else if (node.text === 'module') found = touchesModuleExports(node);
+      if (node.text === 'exports') found = !isPlainRead(node, config);
+      else if (node.text === 'module') found = touchesModuleExports(node, config);
     }
     ts.forEachChild(node, visit);
   };
@@ -410,9 +473,10 @@ function hasExportMemberWrites(sourceFile: ts.SourceFile): boolean {
  * `module` 참조가 export 객체를 건드리는지 본다({@link hasExportMemberWrites}의 허용 목록).
  *
  * @param node `module` 식별자
+ * @param config export한 설정 객체 리터럴
  * @returns 건드리면 true
  */
-function touchesModuleExports(node: ts.Identifier): boolean {
+function touchesModuleExports(node: ts.Identifier, config: ts.ObjectLiteralExpression): boolean {
   const access = node.parent;
   const exportsAccess = ts.isPropertyAccessExpression(access) && access.expression === node && access.name.text === 'exports';
   // `module.id` 같은 다른 멤버는 읽기만 하면 상관없고, `module['exports']`·`module[key]`·값으로 쓴 `module`은 따라가지 않는다.
@@ -425,7 +489,7 @@ function touchesModuleExports(node: ts.Identifier): boolean {
   while (isTransparentWrapper(holder.parent)) holder = holder.parent;
   const member = holder.parent;
   const readsMember = (ts.isPropertyAccessExpression(member) || ts.isElementAccessExpression(member)) && member.expression === holder;
-  return !readsMember || !isPlainRead(node);
+  return !readsMember || !isPlainRead(node, config, 1);
 }
 
 /**
