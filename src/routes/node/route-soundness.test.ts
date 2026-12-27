@@ -808,3 +808,36 @@ test('구조 분해 원소의 기본값도 라우터 후보이고, 컨테이너�
   assert.deepEqual(factLines(handlers).map((line) => line.split(' ').slice(0, 3).join(' ')), ['ANY root /kept', 'ANY root /kept/{**}']);
   assert.deepEqual(limitationsWith(handlers, 'route-coverage: 4 registration(s) of a value passed to use() that tsograph could not resolve').map((entry) => entry.scope), [{ templatePrefixes: ['/deep', '/held', '/listed', '/named'] }]);
 });
+
+test('초기값보다 먼저 불릴 수 있는 함수가 읽는 var는 초기값으로 확정하지 않는다', async () => {
+  // PR #64 재검토 5차 H2. 실제 Express: `mount(app); { var part = 'old'; } function mount(a) { a.get('/api/' + part, h); }`는
+  // `part`가 undefined일 때 등록해 `/api/undefined`다. 예전에는 다른 함수 안의 읽기를 늘 초기값 뒤로 보고 `/api/old`를 냈다.
+  const early = await scanNodeProject(expressApp([
+    'const h = (req, res) => res.end();',
+    "mount1(app); { var p1 = 'old'; } function mount1(a) { a.get('/one/' + p1, h); }",
+    "mount2(app); var p2 = 'old'; function mount2(a) { a.get('/two/' + p2, h); }",
+    "const mount3 = (a) => { a.get('/three/' + p3, h); }; mount3(app); var p3 = 'old';",
+    "const api4 = { mount(a) { a.get('/four/' + p4, h); } }; api4.mount(app); var p4 = 'old';",
+    "(function () { app.get('/five/' + p5, h); })(); var p5 = 'old';",
+  ]));
+  assert.deepEqual(factLines(early).map((line) => line.split(' ').slice(0, 3).join(' ')), [
+    'GET root /five/{dynamic}', 'GET root /four/{dynamic}', 'GET root /one/{dynamic}', 'GET root /three/{dynamic}', 'GET root /two/{dynamic}',
+  ]);
+  assert.deepEqual(limitationsWith(early, 'route-coverage: 5 route declaration(s) have paths tsograph could not translate').map((entry) => entry.scope), [
+    { methods: ['GET'], templatePrefixes: ['/five', '/four', '/one', '/three', '/two'] },
+  ]);
+  // 초기값을 거친 뒤에만 불리는 함수는 자리가 앞이어도 그 값을 읽는다(과잉 보수 방지).
+  const late = await scanNodeProject(expressApp([
+    'const h = (req, res) => res.end();',
+    "function mount1(a) { a.get('/one/' + p1, h); } { var p1 = 'old'; } mount1(app);",
+    "const mount3 = (a) => { a.get('/three/' + p3, h); }; var p3 = 'old'; mount3(app);",
+    "const mount3b = function inner(a) { a.get('/threeb/' + p3b, h); }; var p3b = 'old'; mount3b(app);",
+    "const api4 = { mount(a) { a.get('/four/' + p4, h); } }; var p4 = 'old'; api4.mount(app);",
+    "var p5 = 'old'; (function () { app.get('/five/' + p5, h); })();",
+    "var p6 = 'old'; function mount6(a) { a.get('/six/' + p6, h); } module.exports.mount6 = mount6; mount6(app);",
+  ]));
+  assert.deepEqual(factLines(late).map((line) => line.split(' ').slice(0, 3).join(' ')), [
+    'GET root /five/old', 'GET root /four/old', 'GET root /one/old', 'GET root /six/old', 'GET root /three/old', 'GET root /threeb/old',
+  ]);
+  assert.deepEqual(limitationsWith(late, 'route-coverage: '), []);
+});

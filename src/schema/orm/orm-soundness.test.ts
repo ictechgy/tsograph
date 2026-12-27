@@ -584,3 +584,42 @@ test('satisfies·타입 단언·괄호로 감싼 nullish일 수 있는 값의 �
   assert.deepEqual(lines.filter((line) => !line.endsWith(' dyn')), ['direct_t', 'direct_t.id', 'plain_t', 'plain_t.id']);
   assert.equal(lines.filter((line) => line.endsWith(' dyn')).length, 9);
 });
+
+test('Drizzle: 초기값보다 먼저 불리는 함수가 읽는 var와 갈래로 고른 schema는 export 이름으로 대신하지 않는다', () => {
+  // 실제 Drizzle 0.44.0(재검토 5차 H9): `const db = make(); { var extra = { row }; } function make() { return drizzle(client,
+  // { schema: { row: actual, ...extra } }); }`에서 `make()`는 `extra`가 undefined일 때 불려 `db.query.row`는 `live`다. 예전에는
+  // 다른 함수 안의 읽기를 늘 초기값 뒤로 보고 `decoy`를 냈다.
+  const schema = "import { pgTable, text } from 'drizzle-orm/pg-core';\nexport const row = pgTable('decoy', { id: text() });\nexport const actual = pgTable('live', { id: text() });\n";
+  const usage = (setup: readonly string[]): string[] => {
+    const result = extractProject({
+      'src/schema.ts': schema,
+      'src/db.ts': ["import { drizzle } from 'drizzle-orm/node-postgres';", "import { actual, row } from './schema';", 'declare const client: any;', ...setup, 'export async function run() { return db.query.row.findMany(); }', ''].join('\n'),
+    });
+    const lines = usrLines(result).filter((line) => line.startsWith('src/db.ts')).map((line) => line.slice(line.indexOf(' ') + 1));
+    return [...lines, ...result.limitations.filter((line) => line.includes('drizzle() options or their schema could not be read')).map(() => 'unread')];
+  };
+  const unread = ['db.query.row dyn @src/db.ts#run', 'unread'];
+  const make = 'function make() { return drizzle(client, { schema: { row: actual, ...extra } }); }';
+  assert.deepEqual(usage(['const db = make();', '{ var extra = { row }; }', make]), unread);
+  assert.deepEqual(usage(['const db = make();', 'var extra = { row };', make]), unread);
+  assert.deepEqual(usage(['function boot() { return make(); }', 'const db = boot();', 'var extra = { row };', make]), unread);
+  // 초기값을 거친 뒤에만 불리는 함수는 그 값을 읽는다: 전개가 `row`를 `decoy`로 덮는다(과잉 보수 방지).
+  assert.deepEqual(usage(['{ var extra = { row }; }', 'const db = make();', make]), ['decoy @src/db.ts#run']);
+  assert.deepEqual(usage(['const build = () => drizzle(client, { schema: { row: actual, ...extra } });', 'var extra = { row };', 'const db = build();']), ['decoy @src/db.ts#run']);
+
+  // `schema: schema ?? { row: actual }`처럼 갈래로 고른 schema·옵션은 어느 객체인지 모른다. 예전에는 읽지 못한 식을 "schema 없음"으로
+  // 보고 export 이름 `row`(`decoy`)로 대신했다.
+  for (const setup of [
+    ['declare const schema: any;', 'const db = drizzle(client, { schema: schema ?? { row: actual } });'],
+    ['declare const flag: boolean;', 'const db = drizzle(client, { schema: flag ? { row } : { row: actual } });'],
+    ['declare const maybe: any;', 'const picked = maybe || { row: actual };', 'const db = drizzle(client, { schema: picked });'],
+    ['declare const maybe: any;', 'const db = drizzle(client, maybe ?? { schema: { row: actual } });'],
+    ['declare const flag: boolean;', 'function build() { if (flag) return { row }; return { row: actual }; }', 'const db = drizzle(client, { schema: build() });'],
+  ]) assert.deepEqual(usage(setup), unread, setup.join(' '));
+  // 한 객체로 정해지는 schema는 그대로 읽는다.
+  for (const setup of [
+    ['const db = drizzle(client, { schema: { row: actual } });'],
+    ['const db = drizzle(client, { schema: null ?? { row: actual } });'],
+    ['function build() { return { row: actual }; }', 'const db = drizzle(client, { schema: build() });'],
+  ]) assert.deepEqual(usage(setup), ['live @src/db.ts#run'], setup.join(' '));
+});

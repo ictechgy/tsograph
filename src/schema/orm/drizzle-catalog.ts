@@ -153,14 +153,19 @@ export class DrizzleCatalog {
    * `const schema = opts.schema`·`const { schema } = opts`도 바뀐 `opts`에서 꺼낸 값이다. 예전에는 뿌리 이름만 보아 별칭에 한 번
    * 옮겨 담으면 export 이름으로 대신했다(재검토 3차 H9). 읽는 자리에서 초기값을 거쳤는지 증명하지 못한 `var`
    * (`if (flag) { var schema = { row: actual }; }`)도 어느 값인지 모르는 변수다 — export 이름으로 대신하면 `db.query.row`가
-   * 실제와 다른 테이블에 붙는다(재검토 4차 H9).
+   * 실제와 다른 테이블에 붙는다(재검토 4차 H9). 갈래 중 하나를 고르는 식(`schema ?? { row: actual }`, `a || b`, `flag ? a : b`)도
+   * 여기까지 왔으면 어느 갈래인지 정하지 못한 것이다 — 스키마가 눈앞에 쓰여 있는데 export 이름으로 대신하면 안 된다(재검토 5차 H9).
+   * 본문이 보이는 프로젝트 함수의 호출 결과(`schema: build()`)도 같다: 본문을 읽고도 값을 하나로 정하지 못한 것이다. 본문이 없는
+   * 선언(`declare function load(): any`)과 패키지 함수의 결과만 출처가 보이지 않는 값으로 남는다.
    *
    * @param expression 식
    * @param depth 초기값을 따라간 깊이
-   * @returns 그런 변수면 true
+   * @returns 그런 변수·식이면 true
    */
   private isRewrittenBinding(expression: ts.Expression, depth = 0): boolean {
     let node = unwrap(expression);
+    if (ts.isAwaitExpression(node)) node = unwrap(node.expression);
+    if (isUndecidedChoice(node) || this.callsReadableFunction(node)) return true;
     while (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) node = unwrap(node.expression);
     if (!ts.isIdentifier(node)) return false;
     const origin = this.evaluator.binder.originOf(node);
@@ -175,6 +180,25 @@ export class DrizzleCatalog {
     return source !== undefined && this.isRewrittenBinding(source, depth + 1);
   }
 
+
+  /**
+   * 식이 본문이 보이는 프로젝트 함수(함수 선언, 함수 식·화살표 함수를 담은 변수)의 호출인지 본다.
+   *
+   * @param node 껍질을 벗긴 식
+   * @returns 맞으면 true
+   */
+  private callsReadableFunction(node: ts.Expression): boolean {
+    if (!ts.isCallExpression(node)) return false;
+    const callee = unwrap(node.expression);
+    if (!ts.isIdentifier(callee)) return false;
+    const origin = this.evaluator.binder.originOf(callee);
+    if (origin.kind !== 'declaration') return false;
+    const declaration = origin.declaration;
+    if (ts.isFunctionDeclaration(declaration)) return declaration.body !== undefined;
+    if (!ts.isVariableDeclaration(declaration) || declaration.initializer === undefined) return false;
+    const value = unwrap(declaration.initializer);
+    return ts.isArrowFunction(value) || ts.isFunctionExpression(value);
+  }
 
   /**
    * 읽지 못한 스키마의 표(비어 있다)를 돌려주고 그 사실을 limitation으로 남긴다. `db.query.<key>`는 dynamic 사실로 나간다.
@@ -778,4 +802,17 @@ export function toSnakeCase(input: string): string {
 export function toCamelCase(input: string): string {
   const words = input.replace(/['’]/gu, '').match(/[\da-z]+|[A-Z]+(?![a-z])|[A-Z][\da-z]+/gu) ?? [];
   return words.reduce((result, word, index) => result + (index === 0 ? word.toLowerCase() : `${word[0]!.toUpperCase()}${word.slice(1)}`), '');
+}
+
+/**
+ * 여러 갈래 중 하나가 값이 되는 식인지 본다(`a ?? b`, `a || b`, `a && b`, `flag ? a : b`).
+ *
+ * @param node 껍질을 벗긴 식
+ * @returns 맞으면 true
+ */
+function isUndecidedChoice(node: ts.Expression): boolean {
+  if (ts.isConditionalExpression(node)) return true;
+  if (!ts.isBinaryExpression(node)) return false;
+  const kind = node.operatorToken.kind;
+  return kind === ts.SyntaxKind.QuestionQuestionToken || kind === ts.SyntaxKind.BarBarToken || kind === ts.SyntaxKind.AmpersandAmpersandToken;
 }

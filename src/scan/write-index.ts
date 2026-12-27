@@ -297,7 +297,9 @@ export function initializerReaches(declaration: ts.VariableDeclaration, read: ts
   const block = unconditionalHolder(list.parent);
   if (read === undefined) return ts.isSourceFile(block) || (ts.isBlock(block) && ts.isFunctionLike(block.parent));
   if (!dominatesRead(block, read)) return false;
-  return functionContainer(read) !== functionContainer(declaration) || runsBefore(declaration, read);
+  // 읽기가 안쪽 함수에 있어도 그 함수가 초기값보다 먼저 불릴 수 있다(`mount(app); { var part = 'old'; } function mount(a) { … part … }`).
+  // 예전에는 다른 함수의 읽기면 초기값을 거쳤다고 보아, 실제 `undefined`인 값을 초기값으로 확정했다(재검토 5차 H2·H9).
+  return runsBefore(declaration, read);
 }
 
 /**
@@ -403,8 +405,8 @@ function dominatesRead(block: ts.Node, read: ts.Node): boolean {
  *
  * - 다른 파일에서 읽으면 그 모듈의 최상위 문장이 끝난 뒤라고 본다.
  * - 같은 함수(또는 모듈 최상위) 안이면 대입이 읽기보다 앞에 있어야 한다.
- * - 읽기가 안쪽 함수에 있으면 그 함수가 대입보다 뒤에서 정의돼야 하고, 끌어올려지는 함수 선언이면 대입 앞에서 그 이름을
- *   쓰는 곳이 없어야 한다(`f(); s = 'v2'; function f() { use(s); }`).
+ * - 읽기가 안쪽 함수에 있으면 그 함수가 대입이 끝나기 전에 불릴 수 없어야 한다({@link mayRunBefore}):
+ *   `f(); s = 'v2'; function f() { use(s); }`의 `f`는 대입보다 먼저 불린다.
  *
  * @param assignment 대입 식
  * @param read 읽는 자리
@@ -412,17 +414,80 @@ function dominatesRead(block: ts.Node, read: ts.Node): boolean {
  */
 function runsBefore(assignment: ts.Node, read: ts.Node): boolean {
   if (read.getSourceFile() !== assignment.getSourceFile()) return true;
-  if (read.pos < assignment.end) return false;
   const home = functionContainer(assignment);
   let outermost: ts.Node | undefined;
   for (let container = functionContainer(read); container !== home; container = functionContainer(container)) {
     if (ts.isSourceFile(container)) return false;
     outermost = container;
   }
-  if (outermost === undefined) return true;
-  if (outermost.pos < assignment.end) return false;
-  if (!ts.isFunctionDeclaration(outermost)) return true;
-  return outermost.name !== undefined && !mentionsBefore(home, outermost.name.text, assignment.end);
+  if (outermost === undefined) return read.pos >= assignment.end;
+  let known = earlyRuns.get(outermost);
+  if (known === undefined) earlyRuns.set(outermost, known = new Map());
+  let early = known.get(assignment.end);
+  if (early === undefined) known.set(assignment.end, early = mayRunBefore(home, outermost, assignment.end, new Set()));
+  return !early;
+}
+
+/** 함수 → (대입이 끝나는 위치 → 그 전에 불릴 수 있는지) 기억이다. 같은 함수 안의 읽기마다 파일을 다시 걷지 않는다. */
+const earlyRuns = new WeakMap<ts.Node, Map<number, boolean>>();
+
+/**
+ * 함수가 주어진 위치의 문장이 끝나기 전에 불릴 수 있는지 본다.
+ *
+ * - 함수 식·화살표 함수·메서드는 값이 만들어진 뒤에만 불리므로, 그 위치보다 뒤에서 만들어지면 불릴 수 없다.
+ * - 이름으로만 닿는 함수({@link holderName}: 함수 선언, 변수에 담은 함수 식·객체·클래스의 메서드)는 그 이름을 쓰는 곳으로
+ *   따진다: 그 위치보다 앞에서 (함수 밖에서) 이름을 쓰거나, 그 위치 전에 불릴 수 있는 다른 함수가 이름을 쓰면 불릴 수 있다
+ *   (`setup(); var s = 'v'; function setup() { f(); } function f() { use(s); }`). 함수 선언은 끌어올려지므로 자리와 상관없다.
+ *   `const mount = (a) => use(s); var s = 'v'; mount(app);`처럼 앞에서 만들고 뒤에서만 부르는 함수는 불릴 수 없다.
+ * - 이름 없이 넘긴 함수(콜백 인자, 즉시 실행)는 그 위치보다 앞에서 만들어졌으면 불릴 수 있다고 본다.
+ *
+ * @param home 대입이 놓인 함수 또는 소스 파일
+ * @param fn 따질 함수(home 바로 아래의 함수)
+ * @param end 대입이 끝나는 위치
+ * @param seen 이미 따진 함수(순환 방지)
+ * @returns 불릴 수 있으면 true
+ */
+function mayRunBefore(home: ts.Node, fn: ts.Node, end: number, seen: Set<ts.Node>): boolean {
+  if (!ts.isFunctionDeclaration(fn) && fn.pos >= end) return false;
+  const holder = holderName(fn);
+  if (holder === undefined) return true;
+  if (seen.has(fn)) return false;
+  seen.add(fn);
+  const name = holder.text;
+  let found = false;
+  const visit = (node: ts.Node, owner: ts.Node | undefined): void => {
+    if (found) return;
+    if (ts.isIdentifier(node) && node.text === name && node !== holder) {
+      // 함수 밖(대입과 같은 층)에서 쓰면 위치로, 다른 함수 안에서 쓰면 그 함수가 먼저 불릴 수 있는지로 따진다.
+      found = owner === undefined ? node.pos < end : owner === fn ? false : mayRunBefore(home, owner, end, seen);
+      return;
+    }
+    const inner = owner === undefined && node !== home && ts.isFunctionLike(node) ? node : owner;
+    ts.forEachChild(node, (child) => visit(child, inner));
+  };
+  visit(home, undefined);
+  return found;
+}
+
+/**
+ * 함수에 닿는 유일한 이름을 찾는다: 함수 선언의 이름, 함수 식·화살표 함수를 담은 변수의 이름, 메서드를 가진 객체 리터럴·클래스
+ * 식을 담은 변수나 클래스 선언의 이름이다. 그 이름을 쓰지 않고는 함수를 부를 수 없다. 인자로 바로 넘긴 함수나 즉시 실행 함수처럼
+ * 이름을 거치지 않고 닿는 함수는 undefined다.
+ *
+ * @param fn 함수
+ * @returns 이름 식별자 또는 undefined
+ */
+function holderName(fn: ts.Node): ts.Identifier | undefined {
+  if (ts.isFunctionDeclaration(fn)) return fn.name;
+  // 메서드·접근자·생성자는 그것을 가진 객체 리터럴·클래스가 값이다.
+  let value: ts.Node = ts.isFunctionExpression(fn) || ts.isArrowFunction(fn) ? fn : fn.parent;
+  for (;;) {
+    if (ts.isClassDeclaration(value)) return value.name;
+    const parent: ts.Node = value.parent;
+    if (ts.isParenthesizedExpression(parent) || ts.isAsExpression(parent) || ts.isSatisfiesExpression(parent)) value = parent;
+    else if ((ts.isPropertyAssignment(parent) || ts.isPropertyDeclaration(parent)) && parent.initializer === value) value = parent.parent;
+    else return ts.isVariableDeclaration(parent) && parent.initializer === value && ts.isIdentifier(parent.name) ? parent.name : undefined;
+  }
 }
 
 /**
@@ -435,25 +500,6 @@ function functionContainer(node: ts.Node): ts.Node {
   let current = node.parent;
   while (current !== undefined && !ts.isFunctionLike(current) && !ts.isSourceFile(current)) current = current.parent;
   return current ?? node.getSourceFile();
-}
-
-/**
- * 범위 안에서 주어진 위치보다 앞에 그 이름의 식별자가 있는지 본다.
- *
- * @param scope 살필 범위
- * @param name 이름
- * @param end 이 위치 앞만 본다
- * @returns 있으면 true
- */
-function mentionsBefore(scope: ts.Node, name: string, end: number): boolean {
-  let found = false;
-  const visit = (node: ts.Node): void => {
-    if (found || node.pos >= end) return;
-    if (ts.isIdentifier(node) && node.text === name) found = true;
-    else ts.forEachChild(node, visit);
-  };
-  ts.forEachChild(scope, visit);
-  return found;
 }
 
 /** 소스를 걸으며 쓰기·변형·별칭을 모으는 수집기다. */

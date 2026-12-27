@@ -491,3 +491,39 @@ test('동적 모듈의 return마다 다른 컨트롤러·import는 식의 글자
   assert.deepEqual(factLines(same), ['GET root /a/x optional #0 ci']);
   assert.deepEqual(limitationsWith(same, 'route-coverage: '), []);
 });
+
+test('거쳤는지 모르는 var 초기값을 동적 모듈의 전개·목록으로 읽어 컨트롤러를 확정하지 않는다', async () => {
+  // PR #64 재검토 5차 H6: `if (flag) { var extra = { controllers: [A] }; return {…}; } return { module, controllers: [B], ...extra }`의
+  // 마지막 return에서 `extra`는 늘 undefined다(실제 `/b/x`). 예전에는 조건 아래의 초기값을 읽어 없는 `/a/x`를 선언으로 냈다.
+  const controller = (name: string, path: string): string => `import { Controller, Get } from '@nestjs/common';\n@Controller('${path}')\nexport class ${name} {\n  @Get('x')\n  x() { return '${path}'; }\n}\n`;
+  const project = (body: string): Record<string, string> => ({
+    'src/a.controller.ts': controller('AController', 'a'),
+    'src/b.controller.ts': controller('BController', 'b'),
+    'src/modules.ts': [
+      "import { Module } from '@nestjs/common';", "import { AController } from './a.controller.js';", "import { BController } from './b.controller.js';",
+      'declare const flag: boolean;',
+      '@Module({})', 'export class Feature {', `  static register(): any { ${body} }`, '}',
+      '@Module({ imports: [Feature.register()] })', 'export class Root {}', '',
+    ].join('\n'),
+    'src/main.ts': "import { NestFactory } from '@nestjs/core';\nimport { Root } from './modules.js';\nexport async function bootstrap() {\n  const app = await NestFactory.create(Root);\n  await app.listen(3000);\n}\n",
+  });
+  for (const body of [
+    'if (flag) { var extra: any = { controllers: [AController] }; return { module: Feature, controllers: [BController] }; } return { module: Feature, controllers: [BController], ...extra };',
+    'if (flag) { var list: any = [AController]; return { module: Feature, controllers: [BController] }; } return { module: Feature, controllers: list };',
+    'const first = { module: Feature, controllers: later }; var later: any = [AController]; return first;',
+  ]) {
+    const document = await scanNest(project(body));
+    assert.ok(!factLines(document).some((line) => line.includes('/a/x')), body);
+    assert.ok(limitationsWith(document, 'route-coverage: ').some((entry) => entry.text.includes('could not be fully read')), body);
+  }
+  // 조건 없이 거치는 var 초기값은 그대로 읽는다(과잉 보수 방지).
+  for (const body of [
+    '{ var extra: any = { controllers: [AController] }; } return { module: Feature, ...extra };',
+    'var extra: any = { controllers: [AController] }; return { module: Feature, controllers: [BController], ...extra };',
+    'var list: any = [AController]; return { module: Feature, controllers: list };',
+  ]) {
+    const document = await scanNest(project(body));
+    assert.deepEqual(factLines(document), ['GET root /a/x optional #0 ci'], body);
+    assert.deepEqual(limitationsWith(document, 'route-coverage: '), [], body);
+  }
+});
