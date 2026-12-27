@@ -250,3 +250,36 @@ test('typedSql만 바꾼 설정은 schema를 그대로 읽고, 계산한 키는 
   assert.deepEqual(readPrismaConfig('prisma.config.ts', "export default { get schema() { return 'live.prisma'; } };\n").schema, unresolved);
   assert.deepEqual(readPrismaConfig('prisma.config.ts', "export default { schema() { return 'live.prisma'; } };\n").schema, unresolved);
 });
+
+test('설정 객체의 메서드를 부르거나 메서드가 this로 필드를 바꾸면 그 필드의 리터럴 값을 믿지 않는다', () => {
+  // PR #64 재검토 6차 H10(@prisma/config 7.8.0): `module.exports = { schema: 'old.prisma', typedSql: { path: 'old' }, configure()
+  // { this.schema = 'prisma/schema.prisma'; this.typedSql.path = 'live'; } }; module.exports.configure();`의 로더는 바뀐 값을
+  // 읽는다. 예전에는 부른 멤버 이름 `configure`만 건드린 것으로 적어 두 경로를 옛 값으로 확정했다.
+  const unresolved = { kind: 'unresolved' };
+  const both = { schema: unresolved, typedSqlPath: unresolved };
+  const fields = "schema: 'old.prisma', typedSql: { path: 'old' }";
+  const configure = "configure() { this.schema = 'prisma/schema.prisma'; this.typedSql.path = 'live'; delete this.configure; }";
+  for (const text of [
+    `module.exports = { ${fields}, ${configure} };\nmodule.exports.configure();\n`,
+    // 본문을 보지 못하는 메서드 호출도 수신 객체 전체를 바꿀 수 있다.
+    `const tweak = require('./tweak.cjs');\nmodule.exports = { ${fields}, configure: tweak };\nmodule.exports.configure();\n`,
+    `const c = { ${fields}, init: require('./tweak.cjs') };\nc.init();\nmodule.exports = c;\n`,
+    `module.exports = { ${fields}, init: require('./tweak.cjs') };\nexports['init']?.();\n`,
+    // 부르는 자리가 보이지 않아도(별칭, `.call`, 접근자) 메서드가 `this`로 바꾸는 필드는 믿지 않는다.
+    `module.exports = { ${fields}, ${configure} };\nconst run = module.exports.configure;\nrun.call(module.exports);\n`,
+    `export default { ${fields}, get ready() { this.schema = 'live.prisma'; return Object.assign(this.typedSql, { path: 'live' }); } };\n`,
+    `export default { ${fields}, apply: function () { patch(this); } };\n`,
+    `export default { ${fields}, later() { return () => { this.schema = 'live.prisma'; this.typedSql = { path: 'live' }; }; } };\n`,
+  ]) assert.deepEqual(readPrismaConfig(text.includes('export default') ? 'prisma.config.ts' : 'prisma.config.cjs', text), both, text);
+  // 메서드가 건드리는 필드만 믿지 않는다. 안쪽 객체의 메서드는 그 최상위 필드만 건드린다.
+  const schema = { kind: 'literal', value: 'old.prisma' };
+  const typedSqlPath = { kind: 'literal', value: 'old' };
+  assert.deepEqual(readPrismaConfig('prisma.config.ts', `export default { ${fields}, move() { this.typedSql.path = 'live'; } };\n`), { schema, typedSqlPath: unresolved });
+  assert.deepEqual(readPrismaConfig('prisma.config.ts', `export default { ${fields}, move() { this.schema = 'live.prisma'; } };\n`), { schema: unresolved, typedSqlPath });
+  assert.deepEqual(readPrismaConfig('prisma.config.ts', "export default { schema: 'old.prisma', typedSql: { path: 'old', set(p) { this.path = p; } } };\n"), { schema, typedSqlPath: unresolved });
+  assert.deepEqual(readPrismaConfig('prisma.config.cjs', `module.exports = { ${fields} };\nmodule.exports.typedSql.toString();\n`), { schema, typedSqlPath: unresolved });
+  // `this`를 읽기만 하는 메서드, 화살표 함수의 `this`, 안쪽 보통 함수의 `this`는 설정을 바꾸지 않는다.
+  for (const member of ["describe() { return this.schema; }", "label: () => this.schema = 'x'", "make() { return function () { this.schema = 'x'; }; }"]) {
+    assert.deepEqual(readPrismaConfig('prisma.config.ts', `export default { ${fields}, ${member} };\n`), { schema, typedSqlPath }, member);
+  }
+});

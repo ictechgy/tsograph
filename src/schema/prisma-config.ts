@@ -84,7 +84,10 @@ export function readPrismaConfig(fileName: string, text: string): PrismaConfigPa
   if (sourceFile === TOO_DEEP) return { schema: UNRESOLVED, typedSqlPath: UNRESOLVED };
   const touched: TouchedFields = { all: false, keys: new Set() };
   const config = defaultExportObject(sourceFile, touched);
-  if (config !== undefined) recordExportTouches(sourceFile, config, touched);
+  if (config !== undefined) {
+    recordExportTouches(sourceFile, config, touched);
+    recordMethodTouches(config, config, undefined, touched);
+  }
   if (config === undefined || touched.all) return { schema: UNRESOLVED, typedSqlPath: UNRESOLVED };
   const typedSql = propertyValue(config, 'typedSql');
   return {
@@ -375,13 +378,16 @@ function isValueUse(node: ts.Identifier): boolean {
  * 바뀐 `typedSql.path` 대신 리터럴의 `'old'`를 확정했다(재검토 4차 H10).
  *
  * 읽기가 아니면 사슬의 첫 키가 바뀔 수 있는 최상위 필드다. 키가 없거나(객체 자체를 쓴다) 계산한 키면 어느 필드인지 모른다.
+ * 설정 객체의 메서드를 부르면(`module.exports.configure()`, `c.init()`) 그 본문의 `this`가 설정 객체라 어느 필드든 바꿀 수 있다.
+ * 예전에는 부른 멤버의 이름(`configure`)만 건드린 것으로 적어, `configure() { this.schema = …; this.typedSql.path = … }`가 바꾼
+ * 두 경로를 리터럴의 옛 값으로 확정했다(재검토 6차 H10). 안쪽 객체의 메서드(`c.typedSql.set()`)는 그 최상위 필드만 건드린다.
  *
- * @param node 식별자
+ * @param node 식별자(또는 설정 객체의 메서드 안에서 그 객체를 가리키는 `this`)
  * @param config 그 이름이 가리키는 설정 객체 리터럴. 주지 않으면 읽은 값이 객체인지 따지지 않는다
  * @param skip 사슬 앞에서 건너뛸 키 수(`module.exports.x`의 `exports`)
  * @returns 읽기만 하면 `'read'`, 아니면 바뀔 수 있는 최상위 키
  */
-function touchOf(node: ts.Identifier, config?: ts.ObjectLiteralExpression, skip = 0): Touch {
+function touchOf(node: ts.Expression, config?: ts.ObjectLiteralExpression, skip = 0): Touch {
   let top: ts.Expression = node;
   const keys: (string | undefined)[] = [];
   for (;;) {
@@ -397,8 +403,52 @@ function touchOf(node: ts.Identifier, config?: ts.ObjectLiteralExpression, skip 
   if (keys.length === 0 || isAssignmentTarget(top)) return touch;
   const parent = top.parent;
   if (ts.isDeleteExpression(parent) || ts.isPrefixUnaryExpression(parent) || ts.isPostfixUnaryExpression(parent)) return touch;
-  if (ts.isCallExpression(parent) && parent.expression === top) return touch;
+  if ((ts.isCallExpression(parent) && parent.expression === top) || (ts.isTaggedTemplateExpression(parent) && parent.tag === top)) {
+    return keys.length - skip <= 1 ? ANY_FIELD : touch;
+  }
   return config === undefined || !handsOutObject(config, keys.slice(skip)) || isValueDiscarded(top) ? 'read' : touch;
+}
+
+/**
+ * 설정 객체 리터럴에 적힌 메서드·접근자·함수 식이 `this`로 바꿀 수 있는 필드를 적는다. 그 함수를 누가 언제 부르는지는 따지지
+ * 않는다(접근자는 읽기만 해도 돌고, 메서드는 별칭이나 `.call()`로도 불린다): `this.schema = …`는 `schema`를,
+ * `this.typedSql.path = …`는 `typedSql`을, `this` 자체를 넘기면 모든 필드를 건드린 것이다. 안쪽 객체(`typedSql: { set(p) {
+ * this.path = p; } }`)의 `this`는 그 객체라서 그 최상위 필드를 건드린다. 화살표 함수의 `this`는 설정 객체가 아니므로 보지 않는다.
+ *
+ * @param config 설정 객체 리터럴(읽은 멤버가 객체인지 본다)
+ * @param object 살필 객체 리터럴(설정 자신 또는 그 안쪽 객체)
+ * @param field 안쪽 객체가 속한 최상위 필드. 설정 자신이면 undefined
+ * @param touched 바뀌었을 수 있는 필드(갱신된다)
+ */
+function recordMethodTouches(config: ts.ObjectLiteralExpression, object: ts.ObjectLiteralExpression, field: Touch | undefined, touched: TouchedFields): void {
+  for (const property of object.properties) {
+    if (ts.isSpreadAssignment(property) || ts.isShorthandPropertyAssignment(property)) continue;
+    const value = ts.isPropertyAssignment(property) ? unwrap(property.initializer) : property;
+    if (ts.isObjectLiteralExpression(value)) {
+      recordMethodTouches(config, value, field ?? { key: propertyKey(property.name) }, touched);
+      continue;
+    }
+    const body = ts.isMethodDeclaration(value) || ts.isAccessor(value) || ts.isFunctionExpression(value) ? value.body : undefined;
+    if (body === undefined) continue;
+    for (const receiver of ownThisReferences(body)) recordTouch(touched, field ?? touchOf(receiver, config));
+  }
+}
+
+/**
+ * 함수 본문에서 그 함수 자신의 `this`를 가리키는 자리를 모은다. 안쪽의 보통 함수와 클래스는 `this`가 따로라서 들어가지 않고,
+ * 화살표 함수는 바깥의 `this`를 이어받으므로 들어간다.
+ *
+ * @param body 함수 본문
+ * @returns `this` 식 목록
+ */
+function ownThisReferences(body: ts.Node): ts.Expression[] {
+  const found: ts.Expression[] = [];
+  const visit = (node: ts.Node): void => {
+    if (node.kind === ts.SyntaxKind.ThisKeyword) found.push(node as ts.Expression);
+    else if (ts.isArrowFunction(node) || !(ts.isFunctionLike(node) || ts.isClassLike(node))) ts.forEachChild(node, visit);
+  };
+  ts.forEachChild(body, visit);
+  return found;
 }
 
 /**

@@ -72,15 +72,16 @@ export function extractPersistenceFacts(root: string): ExtractionResult {
     dynamicRelations: 0, skippedSqlLiterals: 0, unresolvedReceivers: 0, unknownDelegates: 0,
     parseErrorFiles: [], deeplyNestedFiles: [],
   };
-  const relational = isRelational(project.catalog);
-  if (relational && project.catalog !== undefined) emitSchemaFacts(project.catalog, sink);
+  const relational = isRelational(project);
+  const catalog = relational ? sqlCatalog(project.catalog) : 'non-relational';
+  if (catalog !== undefined && catalog !== 'non-relational') emitSchemaFacts(catalog, sink);
   const candidates = readSources(root, project, reader);
   const ownership = sourceConfigPlan(root, candidates.map(source => source.absolutePath));
   const resolver = new ModuleResolver(root, new Set(candidates.map((source) => source.absolutePath)), ownership);
   const sources = persistenceSourceClosure(candidates, ownership.entries, resolver);
   const provenance = new ClientProvenance(resolver, new PrismaModuleMatcher(project.outputDirectories, resolver));
   const usage: UsageStage = {
-    provenance, catalog: relational ? project.catalog : 'non-relational', ownCatalogOf: ownCatalogResolver(project, candidates, resolver),
+    provenance, catalog, ownCatalogOf: ownCatalogResolver(project, candidates, resolver),
   };
   const entries = parseSources(sources, usage, counts);
   const orm = ormStage(entries, { resolver, sink, declarationFiles: () => declarationFiles(root, project, reader) });
@@ -384,14 +385,34 @@ function scanEntries(entries: readonly SourceEntry[], usage: UsageStage, consume
 }
 
 /**
- * 관계형 Prisma 스키마가 하나라도 있는지 본다. MongoDB 스키마는 SQL 관계가 아니다. 판정은 스키마(루트)마다 한다:
+ * 관계형 Prisma 스키마가 하나라도 있을 수 있는지 본다. MongoDB 스키마는 SQL 관계가 아니다. 판정은 스키마(루트)마다 한다:
  * 관계형과 MongoDB 스키마가 함께 있으면 관계형 스키마의 사실은 그대로 내고 MongoDB 쪽만 뺀다.
  *
- * @param catalog 이름 표
+ * 제 스키마를 가리켰지만 읽지 못한 패키지가 있으면 그 스키마가 SQL일 수 있다. 예전에는 읽은 스키마가 모두 MongoDB이면 프로젝트
+ * 전체의 delegate 접근을 건너뛰어, 설정을 풀지 못한 PostgreSQL 패키지의 `db.order.findMany()`가 사실 없이 사라졌다(재검토 6차
+ * H10). 읽은 MongoDB 스키마의 모델은 이름 표가 따로 걸러 여전히 내지 않는다.
+ *
+ * @param project Prisma 입력
  * @returns 관계형이면 true(스키마가 없으면 true — 원시 SQL은 여전히 읽는다)
  */
-function isRelational(catalog: PrismaCatalog | undefined): boolean {
-  return catalog === undefined || catalog.schemas.relational > 0 || catalog.schemas.nonRelational === 0;
+function isRelational(project: PrismaProject): boolean {
+  const { catalog } = project;
+  if (catalog === undefined || catalog.schemas.relational > 0 || catalog.schemas.nonRelational === 0) return true;
+  return project.scopes.some((scope) => scope.catalog === undefined);
+}
+
+/**
+ * 이름 표에서 SQL 관계만 남긴다. 스키마를 하나만 읽었으면 합친 표는 그 스키마의 표 그대로라서, 그 하나가 MongoDB이면 모델이
+ * 관계형처럼 들어 있다. 읽지 못한 패키지 때문에 delegate 접근을 계속 볼 때(재검토 6차 H10) 그 모델을 SQL 사실로 내지 않도록
+ * 모델을 비우고 delegate 이름을 비관계형 쪽으로 옮긴다. 관계형 스키마가 하나라도 있으면 이미 그렇게 합쳐져 있어 그대로 돌려준다.
+ *
+ * @param catalog 합친 이름 표
+ * @returns SQL 관계만 담은 이름 표
+ */
+function sqlCatalog(catalog: PrismaCatalog | undefined): PrismaCatalog | undefined {
+  if (catalog === undefined || catalog.schemas.relational > 0 || catalog.schemas.nonRelational === 0) return catalog;
+  const nonRelationalDelegates = new Set([...catalog.nonRelationalDelegates, ...catalog.delegates.keys()]);
+  return { ...catalog, models: [], joinTables: [], delegates: new Map(), nonRelationalDelegates };
 }
 
 /**

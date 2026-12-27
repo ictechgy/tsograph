@@ -506,6 +506,58 @@ test('제 스키마를 읽지 못한 패키지의 호출은 다른 패키지의 
   assert.ok(outside.limitations.some((line) => line.startsWith('schema-outside-project: 1 ')));
 });
 
+test('설정 메서드가 바꾼 스키마 경로는 믿지 않고, 읽은 스키마가 모두 MongoDB여도 읽지 못한 패키지의 호출은 dynamic으로 낸다', () => {
+  // PR #64 재검토 6차 H10. (가) `configure() { this.schema = …; }`를 부른 설정의 옛 `schema` 값으로 스키마를 읽어 사실을 확정했다.
+  // (나) 읽은 스키마가 MongoDB 하나뿐이면 프로젝트 전체의 delegate 접근을 건너뛰어, 설정을 풀지 못한 PostgreSQL 패키지의
+  // `db.order.findMany()`가 사실 없이 사라졌다.
+  const manifest = (name: string): string => JSON.stringify({ name, dependencies: { prisma: '7.8.0', '@prisma/client': '7.8.0' } });
+  const schema = (provider: string, body: string): string => `datasource db {\n  provider = "${provider}"\n}\n${body}`;
+  const usage = "import { PrismaClient } from '@prisma/client';\nconst db = new PrismaClient();\nexport async function run() { await db.order.findMany({ select: { id: true } }); }\n";
+  const run = (files: Record<string, string>): { lines: string[]; limitations: readonly string[] } => {
+    const result = extractProject({ 'package.json': '{}', ...files });
+    const lines = factLines(result).filter((line) => line.includes('/src/')).map((line) => `${line.slice(0, line.indexOf(':'))} ${line.slice(line.indexOf(' ') + 1, line.lastIndexOf(' @'))}`);
+    return { lines, limitations: result.limitations };
+  };
+  const pg = (config: string): Record<string, string> => ({
+    'packages/pg/package.json': manifest('@fixture/pg'),
+    'packages/pg/prisma/schema.prisma': schema('postgresql', 'model Order {\n  id Int @id\n  @@map("orders2")\n}\n'),
+    'packages/pg/prisma/old.prisma': schema('postgresql', oneModel('Order')),
+    'packages/pg/prisma.config.cjs': `${config}\n`,
+    'packages/pg/src/b.ts': usage,
+  });
+  const pgDynamic = ['packages/pg/src/b.ts db.order dyn'];
+  // (가) 메서드 호출·`this` 쓰기로 바뀐 `schema`: 옛 경로의 `Order`로 확정하지 않는다.
+  for (const config of [
+    "module.exports = { schema: 'prisma/old.prisma', configure() { this.schema = 'prisma/schema.prisma'; } };\nmodule.exports.configure();",
+    "module.exports = { schema: 'prisma/old.prisma', configure: require('./tweak.cjs') };\nmodule.exports.configure();",
+    "module.exports = { schema: 'prisma/old.prisma', get ready() { this.schema = 'prisma/schema.prisma'; return true; } };",
+  ]) {
+    const changed = run(pg(config));
+    assert.deepEqual(changed.lines, pgDynamic, config);
+    assert.ok(changed.limitations.some((line) => line.startsWith('unresolved-prisma-config: 1 ')), config);
+  }
+  assert.deepEqual(run(pg("module.exports = { schema: 'prisma/old.prisma', describe() { return this.schema; } };")).lines, ['packages/pg/src/b.ts Order', 'packages/pg/src/b.ts Order.id']);
+  // (나) MongoDB 패키지와 설정을 풀지 못한 PostgreSQL 패키지: pg의 호출은 dynamic 사실이고, MongoDB 쪽은 여전히 내지 않는다.
+  const doc = {
+    'packages/doc/package.json': manifest('@fixture/doc'),
+    'packages/doc/prisma/schema.prisma': schema('mongodb', oneModel('Order') + oneModel('Doc')),
+    'packages/doc/prisma.config.cjs': "module.exports = { schema: 'prisma/schema.prisma' };\nmodule.exports.datasource = { url: process.env.MONGO_URL };\n",
+    'packages/doc/src/a.ts': usage.replace('await db.order', 'await db.doc.findMany(); await db.order'),
+  };
+  const unresolved = "module.exports = { schema: 'prisma/' + ['schema', 'prisma'].join('.') };";
+  const mixed = run({ ...doc, ...pg(unresolved) });
+  assert.deepEqual(mixed.lines, pgDynamic);
+  assert.ok(mixed.limitations.some((line) => line.startsWith('unresolved-prisma-config: 1 ')));
+  assert.ok(mixed.limitations.includes('non-relational-stores: 1 of 1 Prisma schema(s) use the mongodb datasource provider; their collections are outside the relation join and are not emitted'));
+  assert.ok(!factLines(extractProject({ 'package.json': '{}', ...doc, ...pg(unresolved) })).some((line) => /Doc|doc\b/u.test(line.slice(line.indexOf(' ')))));
+  // 없는 스키마 경로를 가리킨 패키지도 같다.
+  assert.deepEqual(run({ ...doc, ...pg("module.exports = { schema: 'nowhere.prisma' };") }).lines, pgDynamic);
+  // 읽지 못한 패키지가 없으면 MongoDB만 있는 프로젝트의 delegate 접근은 그대로 사실이 아니다.
+  const alone = run(doc);
+  assert.deepEqual(alone.lines, []);
+  assert.ok(alone.limitations.some((line) => line.startsWith('non-relational-stores: the Prisma datasource provider is mongodb')));
+});
+
 test('exports가 가리킨 .js 파일이 있으면 옆의 .ts가 아니라 그 파일을 진입점으로 잇는다', () => {
   // PR #64 재검토 5차 H11: `"./list": "./src/list.js"`인데 `src/list.js`(패키지 밖 `tools/list.ts`를 다시 내보낸다)와
   // `src/list.ts`(`decoy`)가 함께 있으면 Node는 `.js`를 연다. 예전에는 확장자를 바꿔 `list.ts`에 이어 `tools/list.ts`가 pg와
