@@ -106,19 +106,24 @@ export function extractPersistenceFacts(root: string): ExtractionResult {
  *
  * 스키마가 둘 이상이고 합친 표에 정해지지 않은 delegate 이름이 있을 때만 import를 훑는다(그 밖에는 좁힐 것이 없다).
  * 스캔에서 빠진 소스의 import도 본다: 다른 패키지의 클라이언트가 건너올 길이 하나라도 있으면 좁히지 않기 위해서다.
+ * 제 스키마를 가리켰지만 읽지 못한 패키지가 있을 때도 훑는다: 그 패키지의 파일(과 import로 이어진 파일)은 `'unread'`를 받아
+ * 다른 패키지의 스키마 이름을 빌리지 않는다.
  *
  * @param project Prisma 입력
  * @param candidates 읽은 소스 전체
  * @param resolver 지정자 해석기
- * @returns 절대 경로 → 스키마 이름 표(좁힐 근거가 없으면 undefined)
+ * @returns 절대 경로 → 스키마 이름 표(읽지 못한 스키마에 닿으면 `'unread'`, 좁힐 근거가 없으면 undefined)
  */
 function ownCatalogResolver(
   project: PrismaProject,
   candidates: readonly SourceInput[],
   resolver: ModuleResolver,
-): (absolutePath: string) => PrismaCatalog | undefined {
-  const ambiguous = project.catalog !== undefined && [...project.catalog.delegates.values()].includes(undefined);
-  if (!ambiguous || project.scopes.length < 2) return () => undefined;
+): (absolutePath: string) => PrismaCatalog | 'unread' | undefined {
+  // 읽은 스키마가 하나도 없으면 빌릴 이름도 없다(모든 delegate가 이미 dynamic이다).
+  if (project.catalog === undefined) return () => undefined;
+  const ambiguous = [...project.catalog.delegates.values()].includes(undefined);
+  const unread = project.scopes.some((scope) => scope.catalog === undefined);
+  if (!unread && (!ambiguous || project.scopes.length < 2)) return () => undefined;
   const isolation = new ScopeIsolation(project.scopes, project.packages, resolver);
   for (const source of candidates) {
     for (const imported of ts.preProcessFile(source.text, true, true).importedFiles) isolation.observe(source.absolutePath, imported.fileName);
@@ -161,7 +166,7 @@ interface UsageStage {
   /** 스키마 이름 표. `'non-relational'`이면 delegate 접근을 사실로 내지 않는다. */
   readonly catalog: PrismaCatalog | undefined | 'non-relational';
   /** 파일(절대 경로)이 속한 패키지의 스키마 이름 표다. 좁힐 근거가 없으면 undefined다. */
-  readonly ownCatalogOf: (absolutePath: string) => PrismaCatalog | undefined;
+  readonly ownCatalogOf: (absolutePath: string) => PrismaCatalog | 'unread' | undefined;
 }
 
 /** 사용 스캔 결과를 넣는 곳이다. */
@@ -538,7 +543,7 @@ function prismaLimitations({ project, relational }: LimitationInput): string[] {
     result.push(`unresolved-generator-outputs: ${counts.generatorOutputsContainingProject} Prisma generator output(s) resolve to the project root or one of its ancestors; they were not excluded from the source scan and imports of those clients are not traced`);
   }
   if (counts.unresolvedTypedSql > 0) {
-    result.push(`unresolved-typed-sql: ${counts.unresolvedTypedSql} prisma.config typedSql path(s) are not string literals; TypedSQL files there were not read`);
+    result.push(`unresolved-typed-sql: ${counts.unresolvedTypedSql} prisma.config typedSql path(s) are not string literals tsograph can prove (a computed value, or a typedSql object changed after it is declared); TypedSQL files there were not read`);
   }
   return result;
 }

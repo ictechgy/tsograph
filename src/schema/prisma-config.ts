@@ -11,6 +11,11 @@
  * const의 속성을 뒤에서 바꾸거나(`c.schema = …`, 구조 분해 대입 `({ schema: c.schema } = …)`) 다른 곳에 넘기면 리터럴의 값을
  * 믿지 않는다. `require('prisma/config')`는 파일이 `require`라는 이름을 따로 선언하지 않을 때만(Node의 `createRequire()`로 만든
  * 로더 제외) 설정 모듈이다.
+ *
+ * 변경은 **최상위 필드별로** 센다. `module.exports.typedSql`을 바꾸거나 다른 이름에 담으면 `typedSql.path`만 믿지 않고,
+ * 건드리지 않은 `schema`는 그대로 읽는다. 어느 필드인지 모르는 변경(객체 전체를 넘기기, 계산한 키로 쓰기)만 둘 다 버린다.
+ * 예전에는 어떤 변경이든 설정 전체를 버려, `typedSql` 하나를 바꾼 패키지의 스키마가 통째로 빠지고 그 패키지의 호출이 다른
+ * 패키지의 스키마 이름으로 확정됐다(재검토 5차 H10).
  */
 
 import ts from 'typescript';
@@ -39,6 +44,32 @@ export const PRISMA_CONFIG_CANDIDATES: readonly string[] = [
 const ABSENT: ConfigValue = { kind: 'absent' };
 const UNRESOLVED: ConfigValue = { kind: 'unresolved' };
 
+/** 설정 객체에서 선언 뒤에 바뀌었을 수 있는 최상위 필드다. */
+interface TouchedFields {
+  /** 어느 필드인지 모르는 변경(객체 전체를 넘기기, 계산한 키로 쓰기)이 있으면 true다. */
+  all: boolean;
+  /** 바뀌었을 수 있는 최상위 키다. */
+  readonly keys: Set<string>;
+}
+
+/** 값 참조 하나가 설정 객체에 하는 일이다: 읽기만 하면 `'read'`, 바꿀 수 있으면 그 최상위 키(모르면 undefined)다. */
+type Touch = 'read' | { readonly key: string | undefined };
+
+/** 어느 필드인지 모르는 변경이다. */
+const ANY_FIELD: Touch = { key: undefined };
+
+/**
+ * 변경 하나를 필드 목록에 적는다.
+ *
+ * @param touched 필드 목록(갱신된다)
+ * @param touch 값 참조가 하는 일
+ */
+function recordTouch(touched: TouchedFields, touch: Touch): void {
+  if (touch === 'read') return;
+  if (touch.key === undefined) touched.all = true;
+  else touched.keys.add(touch.key);
+}
+
 /**
  * 설정 파일 텍스트에서 경로를 읽는다.
  *
@@ -51,12 +82,14 @@ export function readPrismaConfig(fileName: string, text: string): PrismaConfigPa
   // 파서가 스택을 넘기거나 구문이 소스와 같은 깊이 상한을 넘는 설정은 값을 읽지 않는다(읽지 못한 설정과 같은 계수).
   const sourceFile = parseWithinSyntaxDepth(() => ts.createSourceFile(fileName, text, ts.ScriptTarget.Latest, true, kind));
   if (sourceFile === TOO_DEEP) return { schema: UNRESOLVED, typedSqlPath: UNRESOLVED };
-  const config = defaultExportObject(sourceFile);
-  if (config === undefined || hasExportMemberWrites(sourceFile, config)) return { schema: UNRESOLVED, typedSqlPath: UNRESOLVED };
+  const touched: TouchedFields = { all: false, keys: new Set() };
+  const config = defaultExportObject(sourceFile, touched);
+  if (config !== undefined) recordExportTouches(sourceFile, config, touched);
+  if (config === undefined || touched.all) return { schema: UNRESOLVED, typedSqlPath: UNRESOLVED };
   const typedSql = propertyValue(config, 'typedSql');
   return {
-    schema: stringValue(propertyValue(config, 'schema')),
-    typedSqlPath: typedSql === 'absent' ? ABSENT : nestedString(typedSql, 'path'),
+    schema: touched.keys.has('schema') ? UNRESOLVED : stringValue(propertyValue(config, 'schema')),
+    typedSqlPath: touched.keys.has('typedSql') ? UNRESOLVED : typedSql === 'absent' ? ABSENT : nestedString(typedSql, 'path'),
   };
 }
 
@@ -69,9 +102,10 @@ const CONFIG_MODULES: ReadonlySet<string> = new Set(['prisma/config', '@prisma/c
  * (뒤의 `module.exports =`가 앞을 덮는다) 어느 것도 확정하지 않는다.
  *
  * @param sourceFile 소스 파일
+ * @param touched 바뀌었을 수 있는 필드(갱신된다)
  * @returns 객체 리터럴 또는 undefined
  */
-function defaultExportObject(sourceFile: ts.SourceFile): ts.ObjectLiteralExpression | undefined {
+function defaultExportObject(sourceFile: ts.SourceFile, touched: TouchedFields): ts.ObjectLiteralExpression | undefined {
   const exported: ts.Expression[] = [];
   for (const statement of sourceFile.statements) {
     if (ts.isExportAssignment(statement)) exported.push(statement.expression);
@@ -79,28 +113,31 @@ function defaultExportObject(sourceFile: ts.SourceFile): ts.ObjectLiteralExpress
       exported.push((statement.expression as ts.BinaryExpression).right);
     }
   }
-  return exported.length === 1 ? configObject(exported[0]!, sourceFile) : undefined;
+  return exported.length === 1 ? configObject(exported[0]!, sourceFile, touched) : undefined;
 }
 
 /**
- * 식을 설정 객체 리터럴로 푼다(래퍼·`prisma/config`의 `defineConfig` 호출·같은 파일의 바뀌지 않는 const).
+ * 식을 설정 객체 리터럴로 푼다(래퍼·`prisma/config`의 `defineConfig` 호출·같은 파일의 const). const를 거치면 그 이름으로
+ * 한 변경을 필드 목록에 적는다.
  *
  * @param expression 식
  * @param sourceFile 소스 파일
+ * @param touched 바뀌었을 수 있는 필드(갱신된다)
  * @param depth 재귀 깊이(순환 방지)
  * @returns 객체 리터럴 또는 undefined
  */
-function configObject(expression: ts.Expression, sourceFile: ts.SourceFile, depth = 0): ts.ObjectLiteralExpression | undefined {
+function configObject(expression: ts.Expression, sourceFile: ts.SourceFile, touched: TouchedFields, depth = 0): ts.ObjectLiteralExpression | undefined {
   if (depth > 8) return undefined;
   const inner = unwrap(expression);
   if (ts.isObjectLiteralExpression(inner)) return inner;
   if (ts.isCallExpression(inner) && inner.arguments.length === 1 && isDefineConfig(inner.expression, sourceFile)) {
-    return configObject(inner.arguments[0]!, sourceFile, depth + 1);
+    return configObject(inner.arguments[0]!, sourceFile, touched, depth + 1);
   }
   if (ts.isIdentifier(inner)) {
     const initializer = constInitializer(sourceFile, inner.text);
-    const literal = initializer === undefined ? undefined : configObject(initializer, sourceFile, depth + 1);
-    return literal !== undefined && isUntouchedBinding(sourceFile, inner, literal) ? literal : undefined;
+    const literal = initializer === undefined ? undefined : configObject(initializer, sourceFile, touched, depth + 1);
+    if (literal !== undefined) recordBindingTouches(sourceFile, inner, literal, touched);
+    return literal;
   }
   return undefined;
 }
@@ -294,24 +331,23 @@ function isCreateRequireBinding(name: ts.Identifier, sourceFile: ts.SourceFile):
 }
 
 /**
- * 설정 객체를 담은 const가 이 참조 말고는 읽히기만 하는지 본다. 속성 쓰기(`c.schema = …`, `delete c.x`,
- * `Object.assign(c, …)`), 메서드 호출, 값으로 다른 곳에 넘기기(인자·별칭·전개)가 하나라도 있으면 리터럴의 값이 export
- * 시점의 값이라고 증명하지 못한다. 이름만 보므로 안쪽 스코프의 같은 이름도 보수적으로 센다.
+ * 설정 객체를 담은 const를 이 참조 말고 어디서 바꿀 수 있는지 모은다. 속성 쓰기(`c.schema = …`, `delete c.x`)와 멤버를 값으로
+ * 넘기기(`const t = c.typedSql`)는 그 최상위 필드를, 객체 전체를 넘기기(`Object.assign(c, …)`, 인자·별칭·전개)와 계산한 키는
+ * 모든 필드를 건드린 것이다 — 그 필드의 리터럴 값이 export 시점의 값이라고 증명하지 못한다. 이름만 보므로 안쪽 스코프의 같은
+ * 이름도 보수적으로 센다.
  *
  * @param sourceFile 소스 파일
  * @param reference 설정으로 이어지는 참조(이 식별자는 세지 않는다)
  * @param config 그 const가 담은 설정 객체 리터럴(읽은 멤버가 객체인지 본다)
- * @returns 읽히기만 하면 true
+ * @param touched 바뀌었을 수 있는 필드(갱신된다)
  */
-function isUntouchedBinding(sourceFile: ts.SourceFile, reference: ts.Identifier, config: ts.ObjectLiteralExpression): boolean {
-  let untouched = true;
+function recordBindingTouches(sourceFile: ts.SourceFile, reference: ts.Identifier, config: ts.ObjectLiteralExpression, touched: TouchedFields): void {
   const visit = (node: ts.Node): void => {
-    if (!untouched) return;
-    if (ts.isIdentifier(node) && node.text === reference.text && node !== reference && isValueUse(node) && !isPlainRead(node, config)) untouched = false;
+    if (touched.all) return;
+    if (ts.isIdentifier(node) && node.text === reference.text && node !== reference && isValueUse(node)) recordTouch(touched, touchOf(node, config));
     ts.forEachChild(node, visit);
   };
   visit(sourceFile);
-  return untouched;
 }
 
 /**
@@ -338,12 +374,14 @@ function isValueUse(node: ts.Identifier): boolean {
  * 또는 값을 어디에도 넘기지 않는 자리(식 문장, 조건, 비교, `typeof`)일 때만 읽기다. 예전에는 사슬의 끝이 어디로 가는지 보지 않아
  * 바뀐 `typedSql.path` 대신 리터럴의 `'old'`를 확정했다(재검토 4차 H10).
  *
+ * 읽기가 아니면 사슬의 첫 키가 바뀔 수 있는 최상위 필드다. 키가 없거나(객체 자체를 쓴다) 계산한 키면 어느 필드인지 모른다.
+ *
  * @param node 식별자
  * @param config 그 이름이 가리키는 설정 객체 리터럴. 주지 않으면 읽은 값이 객체인지 따지지 않는다
  * @param skip 사슬 앞에서 건너뛸 키 수(`module.exports.x`의 `exports`)
- * @returns 읽기만 하면 true
+ * @returns 읽기만 하면 `'read'`, 아니면 바뀔 수 있는 최상위 키
  */
-function isPlainRead(node: ts.Identifier, config?: ts.ObjectLiteralExpression, skip = 0): boolean {
+function touchOf(node: ts.Identifier, config?: ts.ObjectLiteralExpression, skip = 0): Touch {
   let top: ts.Expression = node;
   const keys: (string | undefined)[] = [];
   for (;;) {
@@ -355,11 +393,22 @@ function isPlainRead(node: ts.Identifier, config?: ts.ObjectLiteralExpression, s
     } else if (!isTransparentWrapper(parent)) break;
     top = parent;
   }
-  if (keys.length === 0 || isAssignmentTarget(top)) return false;
+  const touch: Touch = { key: keys[skip] };
+  if (keys.length === 0 || isAssignmentTarget(top)) return touch;
   const parent = top.parent;
-  if (ts.isDeleteExpression(parent) || ts.isPrefixUnaryExpression(parent) || ts.isPostfixUnaryExpression(parent)) return false;
-  if (ts.isCallExpression(parent) && parent.expression === top) return false;
-  return config === undefined || !handsOutObject(config, keys.slice(skip)) || isValueDiscarded(top);
+  if (ts.isDeleteExpression(parent) || ts.isPrefixUnaryExpression(parent) || ts.isPostfixUnaryExpression(parent)) return touch;
+  if (ts.isCallExpression(parent) && parent.expression === top) return touch;
+  return config === undefined || !handsOutObject(config, keys.slice(skip)) || isValueDiscarded(top) ? 'read' : touch;
+}
+
+/**
+ * 값 참조가 속성을 읽기만 하는 자리인지 본다({@link touchOf}의 판정).
+ *
+ * @param node 식별자
+ * @returns 읽기만 하면 true
+ */
+function isPlainRead(node: ts.Identifier): boolean {
+  return touchOf(node) === 'read';
 }
 
 /**
@@ -451,45 +500,46 @@ function isAssignmentTarget(expression: ts.Node): boolean {
  * 인자로 넘기기(`Object.assign(module.exports, …)`, `tweak(module)`)는 모두 건드린 것이다. 예전에는 쓰기 모양을 하나씩 찾아
  * `const cfg = module.exports; cfg.schema = …`와 `module['exports'].schema = …`를 놓쳤다(재검토 2차 H10).
  *
+ * 건드린 자리마다 그 최상위 필드를 적는다: `module.exports.typedSql.path = …`·`const t = module.exports.typedSql`은 `typedSql`만,
+ * `module.exports.schema = …`·`delete exports.schema`는 `schema`만이다.
+ *
  * @param sourceFile 소스 파일
  * @param config export한 설정 객체 리터럴(읽은 멤버가 객체인지 본다)
- * @returns 건드리면 true
+ * @param touched 바뀌었을 수 있는 필드(갱신된다)
  */
-function hasExportMemberWrites(sourceFile: ts.SourceFile, config: ts.ObjectLiteralExpression): boolean {
-  let found = false;
+function recordExportTouches(sourceFile: ts.SourceFile, config: ts.ObjectLiteralExpression, touched: TouchedFields): void {
   const visit = (node: ts.Node): void => {
-    if (found) return;
+    if (touched.all) return;
     if (ts.isIdentifier(node) && isValueUse(node)) {
-      if (node.text === 'exports') found = !isPlainRead(node, config);
-      else if (node.text === 'module') found = touchesModuleExports(node, config);
+      if (node.text === 'exports') recordTouch(touched, touchOf(node, config));
+      else if (node.text === 'module') recordTouch(touched, moduleTouch(node, config));
     }
     ts.forEachChild(node, visit);
   };
   visit(sourceFile);
-  return found;
 }
 
 /**
- * `module` 참조가 export 객체를 건드리는지 본다({@link hasExportMemberWrites}의 허용 목록).
+ * `module` 참조가 export 객체에 하는 일을 본다({@link recordExportTouches}의 허용 목록).
  *
  * @param node `module` 식별자
  * @param config export한 설정 객체 리터럴
- * @returns 건드리면 true
+ * @returns 읽기만 하면 `'read'`, 아니면 바뀔 수 있는 최상위 키
  */
-function touchesModuleExports(node: ts.Identifier, config: ts.ObjectLiteralExpression): boolean {
+function moduleTouch(node: ts.Identifier, config: ts.ObjectLiteralExpression): Touch {
   const access = node.parent;
   const exportsAccess = ts.isPropertyAccessExpression(access) && access.expression === node && access.name.text === 'exports';
   // `module.id` 같은 다른 멤버는 읽기만 하면 상관없고, `module['exports']`·`module[key]`·값으로 쓴 `module`은 따라가지 않는다.
-  if (!exportsAccess) return !(ts.isPropertyAccessExpression(access) && access.expression === node && isPlainRead(node));
+  if (!exportsAccess) return ts.isPropertyAccessExpression(access) && access.expression === node && isPlainRead(node) ? 'read' : ANY_FIELD;
   const assignment = access.parent;
   if (isModuleExportsAssignment(assignment as ts.Expression) && (assignment as ts.BinaryExpression).left === access
-    && ts.isExpressionStatement(assignment.parent) && ts.isSourceFile(assignment.parent.parent)) return false;
+    && ts.isExpressionStatement(assignment.parent) && ts.isSourceFile(assignment.parent.parent)) return 'read';
   // `module.exports` 자체를 값으로 쓰면(별칭·인자) 그 뒤의 변경을 따라가지 못한다. 멤버는 읽기만 할 때 괜찮다.
   let holder: ts.Node = access;
   while (isTransparentWrapper(holder.parent)) holder = holder.parent;
   const member = holder.parent;
   const readsMember = (ts.isPropertyAccessExpression(member) || ts.isElementAccessExpression(member)) && member.expression === holder;
-  return !readsMember || !isPlainRead(node, config, 1);
+  return readsMember ? touchOf(node, config, 1) : ANY_FIELD;
 }
 
 /**
@@ -510,7 +560,10 @@ function constInitializer(sourceFile: ts.SourceFile, name: string): ts.Expressio
 }
 
 /**
- * 객체 리터럴에서 속성 값을 찾는다. 펼침(`...x`)이 있으면 값이 가려질 수 있어 읽지 못함이다.
+ * 객체 리터럴에서 속성 값을 찾는다. 펼침(`...x`)이나 어느 키인지 모르는 계산한 키(`[name()]: …`)가 뒤에 있으면 값이 가려질 수
+ * 있어 읽지 못함이다. 같은 키를 여러 번 쓰면 마지막이 이긴다: `{ path: 'old', [k]: 'live' }`에서 `const k = 'path'`면 `'live'`다.
+ * 예전에는 계산한 키를 없는 속성으로 넘겨 앞의 `'old'`를 확정했다(재검토 5차 H10). 그 키의 접근자·메서드·줄임 속성도 문자열
+ * 리터럴이 아니라 읽지 못함이다.
  *
  * @param object 객체 리터럴
  * @param key 속성 이름
@@ -519,9 +572,9 @@ function constInitializer(sourceFile: ts.SourceFile, name: string): ts.Expressio
 function propertyValue(object: ts.ObjectLiteralExpression, key: string): ts.Expression | 'absent' | 'unresolved' {
   let found: ts.Expression | 'absent' | 'unresolved' = 'absent';
   for (const property of object.properties) {
-    if (ts.isSpreadAssignment(property)) found = 'unresolved';
-    else if (ts.isPropertyAssignment(property) && propertyKey(property.name) === key) found = property.initializer;
-    else if (ts.isShorthandPropertyAssignment(property) && property.name.text === key) found = 'unresolved';
+    const name = ts.isSpreadAssignment(property) ? undefined : propertyKey(property.name);
+    if (name === undefined) found = 'unresolved';
+    else if (name === key) found = ts.isPropertyAssignment(property) ? property.initializer : 'unresolved';
   }
   return found;
 }
@@ -567,13 +620,20 @@ function unwrap(expression: ts.Expression): ts.Expression {
 }
 
 /**
- * 속성 이름의 정적 텍스트다.
+ * 속성 이름의 정적 텍스트다. 계산한 키는 문자열 리터럴(`['path']`)이거나 문자열 리터럴로 초기화한 최상위 const(`[k]`)일 때만
+ * 읽는다.
  *
  * @param name 속성 이름
  * @returns 텍스트 또는 undefined
  */
 function propertyKey(name: ts.PropertyName): string | undefined {
-  return ts.isIdentifier(name) || ts.isStringLiteral(name) ? name.text : undefined;
+  if (ts.isIdentifier(name) || ts.isStringLiteralLike(name) || ts.isNumericLiteral(name)) return name.text;
+  if (!ts.isComputedPropertyName(name)) return undefined;
+  const key = unwrap(name.expression);
+  if (ts.isStringLiteralLike(key)) return key.text;
+  const initializer = ts.isIdentifier(key) ? constInitializer(name.getSourceFile(), key.text) : undefined;
+  const value = initializer === undefined ? undefined : unwrap(initializer);
+  return value !== undefined && ts.isStringLiteralLike(value) ? value.text : undefined;
 }
 
 /**

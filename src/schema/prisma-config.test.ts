@@ -64,9 +64,26 @@ test('prisma/config의 defineConfig만 인자를 그대로 돌려주는 호출�
 test('선언 뒤에 바뀌거나 다른 곳으로 넘어간 설정 객체는 리터럴 값을 믿지 않는다', () => {
   const unresolved = { kind: 'unresolved' };
   // Prisma 7.8.0은 `live.prisma`를 읽는다. 예전에는 초기값 `old.prisma`를 골랐다.
-  for (const change of ["c.schema = 'live.prisma';", "c['schema'] = 'live.prisma';", 'delete c.schema;', "Object.assign(c, { schema: 'live.prisma' });", 'tweak(c);', 'const d = c; d.schema = 1;', "c.typedSql.path = 'x';"]) {
+  // 재검토 5차 H10: 변경은 최상위 필드별로 센다. `schema`만 바꾸면 `typedSql.path`는 그대로 읽고, 그 반대도 같다. 객체 전체를
+  // 넘기거나 별칭에 담으면 어느 필드가 바뀌는지 몰라 둘 다 읽지 못함이다.
+  const oldSchema = { kind: 'literal', value: 'old.prisma' };
+  const sqlPath = { kind: 'literal', value: 'sql' };
+  const changes: [string, object, object][] = [
+    ["c.schema = 'live.prisma';", unresolved, sqlPath],
+    ["c['schema'] = 'live.prisma';", unresolved, sqlPath],
+    ['delete c.schema;', unresolved, sqlPath],
+    ["c.typedSql.path = 'x';", oldSchema, unresolved],
+    ["c.typedSql = { path: 'x' };", oldSchema, unresolved],
+    ['delete c.typedSql;', oldSchema, unresolved],
+    ["c.datasource = { url: 'x' };", oldSchema, sqlPath],
+    ["Object.assign(c, { schema: 'live.prisma' });", unresolved, unresolved],
+    ['tweak(c);', unresolved, unresolved],
+    ['const d = c; d.schema = 1;', unresolved, unresolved],
+    ["c[key] = 'live.prisma';", unresolved, unresolved],
+  ];
+  for (const [change, schema, typedSqlPath] of changes) {
     const text = `const c = { schema: 'old.prisma', typedSql: { path: 'sql' } };\n${change}\nexport default c;\n`;
-    assert.deepEqual(readPrismaConfig('prisma.config.ts', text), { schema: unresolved, typedSqlPath: unresolved }, change);
+    assert.deepEqual(readPrismaConfig('prisma.config.ts', text), { schema, typedSqlPath }, change);
   }
   // 읽기만 하는 참조는 값을 바꾸지 않는다.
   assert.deepEqual(readPrismaConfig('prisma.config.ts', "const c = { schema: 'old.prisma' };\nconsole.log(c.schema);\nexport default c;\n").schema, { kind: 'literal', value: 'old.prisma' });
@@ -107,14 +124,16 @@ test('파일이 선언한 require는 설정 모듈의 로더로 보지 않는다
 test('구조 분해 대입의 대상으로 쓴 설정 속성은 쓰기다', () => {
   const unresolved = { kind: 'unresolved' };
   // 실제 모듈의 export는 `live.prisma`다(재검토 H10). 예전에는 `c.schema`를 속성 읽기로 세어 `old.prisma`를 골랐다.
+  // 쓴 필드만 읽지 못함이다(재검토 5차 H10): `c.schema`를 바꿔도 `typedSql.path`는 그대로 읽는다.
   for (const write of [
     "({ schema: c.schema } = { schema: 'live.prisma' });",
     "[c.schema] = ['live.prisma'];",
     "({ nested: { schema: c.schema } } = { nested: { schema: 'live.prisma' } });",
     "({ schema: c.schema = 'live.prisma' } = {});",
-    "({ ...c.typedSql } = { path: 'live' });",
     "for (c.schema of ['live.prisma']) {}",
-  ]) assert.deepEqual(readPrismaConfig('prisma.config.mjs', `const c = { schema: 'old.prisma', typedSql: { path: 'sql' } };\n${write}\nexport default c;\n`), { schema: unresolved, typedSqlPath: unresolved }, write);
+  ]) assert.deepEqual(readPrismaConfig('prisma.config.mjs', `const c = { schema: 'old.prisma', typedSql: { path: 'sql' } };\n${write}\nexport default c;\n`), { schema: unresolved, typedSqlPath: { kind: 'literal', value: 'sql' } }, write);
+  assert.deepEqual(readPrismaConfig('prisma.config.mjs', "const c = { schema: 'old.prisma', typedSql: { path: 'sql' } };\n({ ...c.typedSql } = { path: 'live' });\nexport default c;\n"),
+    { schema: { kind: 'literal', value: 'old.prisma' }, typedSqlPath: unresolved });
   assert.deepEqual(readPrismaConfig('prisma.config.cjs', "module.exports = { schema: 'old.prisma' };\n({ schema: module.exports.schema } = { schema: 'live.prisma' });\n").schema, unresolved);
   // 재검토 2차 H10: export 객체의 별칭과 대괄호 접근으로 쓴 멤버도 쓰기다(실제 로더는 `live.prisma`를 읽는다).
   for (const change of [
@@ -189,4 +208,45 @@ test('객체인 멤버를 변경 함수에 넘기거나 별칭에 담으면 그 
     assert.deepEqual(readPrismaConfig('prisma.config.cjs', `${base}\n${read}\n`), { schema: { kind: 'literal', value: 'prisma/schema.prisma' }, typedSqlPath: { kind: 'literal', value: 'old' } }, read);
   }
   assert.deepEqual(readPrismaConfig('prisma.config.ts', "const config = { schema: 'prisma/schema.prisma', typedSql: { path: 'old' } };\nconsole.log(config.schema, config.typedSql.path);\nexport default config;\n").typedSqlPath, { kind: 'literal', value: 'old' });
+});
+
+test('typedSql만 바꾼 설정은 schema를 그대로 읽고, 계산한 키는 풀리는 것만 읽는다', () => {
+  // PR #64 재검토 5차 H10: `typedSql`의 별칭·변경은 `typedSql.path`만 못 읽게 한다. 예전에는 설정 전체를 버려 그 패키지의
+  // 스키마가 통째로 빠지고, 그 패키지의 `db.order`가 다른 패키지의 스키마 이름으로 확정됐다.
+  const unresolved = { kind: 'unresolved' };
+  const schema = { kind: 'literal', value: 'prisma/schema.prisma' };
+  const base = "module.exports = { schema: 'prisma/schema.prisma', typedSql: { path: 'sql' } };";
+  for (const change of [
+    "const c = module.exports.typedSql; c.path = 'live';",
+    "Object.assign((module.exports).typedSql, { path: 'live' });",
+    "module.exports.typedSql.path = 'live';",
+    "exports.typedSql = { path: 'live' };",
+    'delete module.exports.typedSql;',
+  ]) assert.deepEqual(readPrismaConfig('prisma.config.cjs', `${base}\n${change}\n`), { schema, typedSqlPath: unresolved }, change);
+  // `schema` 자신을 바꾸면 `schema`만, 어느 필드인지 모르면(객체 전체의 별칭, 계산한 키) 둘 다 읽지 못함이다.
+  assert.deepEqual(readPrismaConfig('prisma.config.cjs', `${base}\nmodule.exports.schema = 'live.prisma';\n`), { schema: unresolved, typedSqlPath: { kind: 'literal', value: 'sql' } });
+  for (const change of ["const c = module.exports; c.typedSql.path = 'live';", "module.exports[key].path = 'live';", 'tweak(module.exports);']) {
+    assert.deepEqual(readPrismaConfig('prisma.config.cjs', `${base}\n${change}\n`), { schema: unresolved, typedSqlPath: unresolved }, change);
+  }
+  // 다른 필드를 바꾸는 것은 두 경로와 상관없다.
+  assert.deepEqual(readPrismaConfig('prisma.config.cjs', `${base}\nmodule.exports.datasource = { url: 'x' };\n`), { schema, typedSqlPath: { kind: 'literal', value: 'sql' } });
+
+  // 계산한 키: 문자열 리터럴이거나 문자열로 초기화한 최상위 const면 그 키로 읽는다(같은 키는 마지막이 이긴다). 실제 로더는
+  // `live`를 읽는데 예전에는 계산한 키를 없는 속성으로 넘겨 앞의 `old`를 확정했다.
+  const live = { kind: 'literal', value: 'live' };
+  assert.deepEqual(readPrismaConfig('prisma.config.cjs', "const k = 'path';\nmodule.exports = { schema: 'prisma/schema.prisma', typedSql: { path: 'old', [k]: 'live' } };\n"), { schema, typedSqlPath: live });
+  assert.deepEqual(readPrismaConfig('prisma.config.ts', "const k = 'schema' as const;\nexport default { schema: 'old.prisma', [k]: 'live' };\n").schema, live);
+  assert.deepEqual(readPrismaConfig('prisma.config.ts', "export default { schema: 'old.prisma', ['schema']: 'live' };\n").schema, live);
+  assert.deepEqual(readPrismaConfig('prisma.config.ts', "const k = 'typedSql';\nexport default { schema: 'live', [k]: { path: 'live' } };\n"), { schema: live, typedSqlPath: live });
+  // 뒤에 같은 키를 다시 쓰면 그 값이고, 다른 키로 풀리는 계산한 키는 상관없다.
+  assert.deepEqual(readPrismaConfig('prisma.config.ts', "const k = 'schema';\nexport default { [k]: 'old.prisma', schema: 'live' };\n").schema, live);
+  assert.deepEqual(readPrismaConfig('prisma.config.ts', "const k = 'other';\nexport default { schema: 'live', [k]: 'x' };\n").schema, live);
+  // 풀지 못한 키(환경 변수, 호출, `let`, 가져온 이름)는 어느 속성이든 덮었을 수 있다.
+  for (const key of ['process.env.KEY', 'name()', 'k', 'imported']) {
+    const text = `import { imported } from './keys.js';\nlet k = 'schema';\nexport default { schema: 'old.prisma', typedSql: { path: 'old', [${key}]: 'live' }, [${key}]: 'live' };\n`;
+    assert.deepEqual(readPrismaConfig('prisma.config.ts', text), { schema: unresolved, typedSqlPath: unresolved }, key);
+  }
+  // 그 키의 접근자·메서드는 문자열 리터럴이 아니다.
+  assert.deepEqual(readPrismaConfig('prisma.config.ts', "export default { get schema() { return 'live.prisma'; } };\n").schema, unresolved);
+  assert.deepEqual(readPrismaConfig('prisma.config.ts', "export default { schema() { return 'live.prisma'; } };\n").schema, unresolved);
 });

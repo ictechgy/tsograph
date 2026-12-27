@@ -426,3 +426,82 @@ test('다른 패키지가 클라이언트를 넘겨 부르는 함수는 제 패�
   const ambient = { ...rooted, 'tools/report.ts': rooted['tools/report.ts'].replace("export async", "import type { Prisma } from '@prisma/client';\nexport type P = Prisma.JsonValue;\nexport async") };
   assert.deepEqual(usageLines(ambient, 'tools/report.ts'), ['prisma.order dyn']);
 });
+
+test('제 스키마를 읽지 못한 패키지의 호출은 다른 패키지의 스키마 이름을 빌리지 않고, typedSql만 바꾼 설정은 스키마를 그대로 읽는다', () => {
+  // PR #64 재검토 5차 H10: pg의 설정이 `typedSql`만 바꿨는데 설정 전체를 버려 pg 스키마가 통째로 빠졌고, 스키마가 sql 하나만 남은
+  // 것처럼 pg의 `db.order`(실제 `orders2`)가 sql의 `Order`로 확정됐다.
+  const manifest = (name: string): string => JSON.stringify({ name, dependencies: { prisma: '6.19.2', '@prisma/client': '6.19.2' } });
+  const schema = (body: string): string => `datasource db {\n  provider = "postgresql"\n}\ngenerator client {\n  provider = "prisma-client-js"\n  previewFeatures = ["typedSql"]\n}\n${body}`;
+  const usage = "import { PrismaClient } from '@prisma/client';\nconst db = new PrismaClient();\nexport async function run() { await db.order.findMany({ select: { id: true } }); }\n";
+  const packages = {
+    'package.json': '{}',
+    'packages/sql/package.json': manifest('@fixture/sql'),
+    'packages/sql/prisma/schema.prisma': schema(oneModel('Order')),
+    'packages/sql/src/a.ts': usage,
+    'packages/pg/package.json': manifest('@fixture/pg'),
+    'packages/pg/prisma/schema.prisma': schema('model Order {\n  id Int @id\n  @@map("orders2")\n}\n'),
+    'packages/pg/src/b.ts': usage,
+    'packages/pg/sql/q.sql': 'SELECT id FROM old_sql\n',
+    'packages/pg/live/q.sql': 'SELECT id FROM live_sql\n',
+  };
+  const run = (config: string): { lines: string[]; limitations: readonly string[] } => {
+    const result = extractProject({ ...packages, 'packages/pg/prisma.config.cjs': `${config}\n` });
+    const lines = factLines(result).filter((line) => line.includes('/src/') || line.includes('.sql:')).map((line) => `${line.slice(0, line.indexOf(':'))} ${line.slice(line.indexOf(' ') + 1, line.lastIndexOf(' @'))}`);
+    return { lines, limitations: result.limitations };
+  };
+  const sqlOwn = ['packages/sql/src/a.ts Order', 'packages/sql/src/a.ts Order.id'];
+  const pgOwn = ['packages/pg/src/b.ts orders2', 'packages/pg/src/b.ts orders2.id'];
+  const base = "module.exports = { schema: 'prisma/schema.prisma', typedSql: { path: 'sql' } };";
+  assert.deepEqual(run(base).lines, ['packages/pg/sql/q.sql old_sql', ...pgOwn, ...sqlOwn]);
+  // typedSql만 바꾼 설정: 스키마는 읽고, 어느 디렉터리인지 모르는 TypedSQL 파일만 읽지 않는다.
+  for (const change of ["const c = module.exports.typedSql; c.path = 'live';", "Object.assign((module.exports).typedSql, { path: 'live' });"]) {
+    const changed = run(`${base} ${change}`);
+    assert.deepEqual(changed.lines, [...pgOwn, ...sqlOwn], change);
+    assert.ok(changed.limitations.some((line) => line.startsWith('unresolved-typed-sql: 1 ')), change);
+    assert.ok(!changed.limitations.some((line) => line.startsWith('unresolved-prisma-config:')), change);
+  }
+  // 계산한 키가 풀리면 그 값의 디렉터리를 읽는다(실제 로더는 `live`를 읽는다).
+  assert.deepEqual(run("const k = 'path'; module.exports = { schema: 'prisma/schema.prisma', typedSql: { path: 'sql', [k]: 'live' } };").lines,
+    ['packages/pg/live/q.sql live_sql', ...pgOwn, ...sqlOwn]);
+  // 스키마 경로 자체를 읽지 못한 패키지: 그 패키지의 호출은 dynamic이고, 다른 패키지의 사실은 그대로다.
+  for (const [config, limitation] of [
+    ['module.exports = { schema: process.env.SCHEMA };', 'unresolved-prisma-config: 1 '],
+    [`${base} module.exports.schema = 'live.prisma';`, 'unresolved-prisma-config: 1 '],
+    [`${base} const c = module.exports; c.schema = 'live.prisma';`, 'unresolved-prisma-config: 1 '],
+    ["module.exports = { schema: 'prisma/schema.prisma', [process.env.KEY]: 'live.prisma' };", 'unresolved-prisma-config: 1 '],
+    ["module.exports = { schema: 'nowhere.prisma' };", 'missing-prisma-schemas: 1 '],
+  ] as const) {
+    const unread = run(config);
+    assert.deepEqual(unread.lines, ['packages/pg/src/b.ts db.order dyn', ...sqlOwn], config);
+    assert.ok(unread.limitations.some((line) => line.startsWith(limitation)), config);
+  }
+  // 읽지 못한 패키지가 다른 패키지의 함수에 제 클라이언트를 넘기면 그 함수의 호출도 확정하지 않는다(상대 경로·패키지 이름 모두).
+  const list = "import type { PrismaClient } from '@prisma/client';\nexport function list(db: PrismaClient) { return db.order.findMany({ select: { id: true } }); }\n";
+  for (const specifier of ['../../sql/src/list', '@fixture/sql/src/list', '@fixture/sql/lib/unbuilt']) {
+    const crossed = extractProject({
+      ...packages,
+      'packages/pg/prisma.config.cjs': 'module.exports = { schema: process.env.SCHEMA };\n',
+      'packages/sql/src/list.ts': list,
+      'packages/pg/src/main.ts': `import { PrismaClient } from '@prisma/client';\nimport { list } from '${specifier}';\nexport const rows = () => list(new PrismaClient());\n`,
+    });
+    const lines = factLines(crossed).filter((line) => line.includes('packages/sql/src/list.ts')).map((line) => line.slice(line.indexOf(' ') + 1, line.lastIndexOf(' @')));
+    assert.deepEqual(lines, ['db.order dyn'], specifier);
+  }
+  // 루트의 설정을 읽지 못해도 제 스키마를 읽은 하위 패키지의 사실은 남고, 루트에 속한 파일만 dynamic이다.
+  const rooted = extractProject({
+    ...packages,
+    'prisma.config.ts': 'export default { schema: process.env.SCHEMA };\n',
+    'scripts/report.ts': usage,
+  });
+  const rootedLines = factLines(rooted).filter((line) => line.includes('/src/') || line.startsWith('scripts/')).map((line) => `${line.slice(0, line.indexOf(':'))} ${line.slice(line.indexOf(' ') + 1, line.lastIndexOf(' @'))}`);
+  assert.deepEqual(rootedLines, [...pgOwn, ...sqlOwn, 'scripts/report.ts db.order dyn']);
+  // 스키마가 `--project` 밖이라 읽지 못한 패키지도 같다(파일은 있지만 읽지 않는다).
+  const outside = extractLinkedApp({
+    ...Object.fromEntries(Object.entries(packages).map(([path, text]) => [`app/${path}`, text])),
+    'app/packages/pg/prisma.config.cjs': "module.exports = { schema: '../../../outside/schema.prisma' };\n",
+    'outside/schema.prisma': schema('model Order {\n  id Int @id\n  @@map("orders3")\n}\n'),
+  }, {});
+  const outsideLines = factLines(outside).filter((line) => line.includes('/src/')).map((line) => `${line.slice(0, line.indexOf(':'))} ${line.slice(line.indexOf(' ') + 1, line.lastIndexOf(' @'))}`);
+  assert.deepEqual(outsideLines, ['packages/pg/src/b.ts db.order dyn', ...sqlOwn]);
+  assert.ok(outside.limitations.some((line) => line.startsWith('schema-outside-project: 1 ')));
+});

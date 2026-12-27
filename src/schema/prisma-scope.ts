@@ -21,8 +21,8 @@ import type { PrismaCatalog } from './prisma-catalog.ts';
 export interface SchemaScope {
   /** 이 스키마를 찾은 기준 디렉터리(패키지 디렉터리)다. */
   readonly baseDirectories: readonly string[];
-  /** 이 스키마만으로 만든 이름 표다. */
-  readonly catalog: PrismaCatalog;
+  /** 이 스키마만으로 만든 이름 표다. 제 스키마를 가리켰지만 읽지 못한 패키지의 범위는 undefined다(이름을 모른다). */
+  readonly catalog: PrismaCatalog | undefined;
   /** 이 스키마의 클라이언트 generator output 절대 디렉터리다. */
   readonly outputDirectories: readonly string[];
   /** output 위치를 모두 읽었는지다. 읽지 못한 output은 클라이언트가 어디에 생기는지 모른다. */
@@ -136,6 +136,8 @@ export class ScopeIsolation {
   private readonly ambient = new Set<string>();
   /** 어느 파일인지 풀지 못한 import로 밖에서 소스를 가져간 범위다(그 범위의 어느 함수가 밖의 클라이언트를 받는지 모른다). */
   private readonly opaquelyEntered = new Set<SchemaScope>();
+  /** 그중 스키마를 읽지 못한 범위의 파일이 가져간 범위다(이름을 모르는 클라이언트가 그 범위의 함수에 올 수 있다). */
+  private readonly enteredFromUnread = new Set<SchemaScope>();
   /** 대표 파일 → 묶음의 판정 재료다(첫 조회 때 만든다). */
   private components: Map<string, ComponentEvidence> | undefined;
 
@@ -169,7 +171,10 @@ export class ScopeIsolation {
       if (target === from) continue;
       this.reached.add(target);
       // 파일로 풀리지 않은 소스 import(패키지 `exports`로만 풀리는 하위 경로 등)는 묶음으로 잇지 못하므로 그 범위 전체를 건너온 것으로 본다.
-      if (source && resolved === undefined) this.opaquelyEntered.add(target);
+      if (source && resolved === undefined) {
+        this.opaquelyEntered.add(target);
+        if (from !== undefined && from.catalog === undefined) this.enteredFromUnread.add(target);
+      }
     }
     if (AMBIENT_CLIENT.test(specifier)) this.ambient.add(importer);
     this.join(importer, resolved ?? importer);
@@ -208,14 +213,34 @@ export class ScopeIsolation {
    * 다른 패키지가 가져다 부르는 `list(db)`의 `db.order`를 이 파일의 패키지 스키마로 확정했고(재검토 2차 H11), 패키지 밖 파일은
    * 생성 클라이언트를 경로로 가져와도 늘 dynamic이었다.
    *
+   * 스키마를 읽지 못한 패키지의 파일, 그리고 그런 파일과 import로 이어진 파일은 `'unread'`다: 그 패키지의 클라이언트가 어떤
+   * 모델 이름을 어느 테이블에 잇는지 모르므로, 합친 표에 이름이 하나뿐이어도 그 이름으로 확정하지 않는다(재검토 5차 H10).
+   *
    * @param path 파일 절대 경로
-   * @returns 그 파일의 스키마 이름 표 또는 undefined
+   * @returns 그 파일의 스키마 이름 표, 스키마를 읽지 못한 패키지에 닿으면 `'unread'`, 좁힐 근거가 없으면 undefined
    */
-  ownCatalog(path: string): PrismaCatalog | undefined {
+  ownCatalog(path: string): PrismaCatalog | 'unread' | undefined {
+    if (this.reachesUnreadScope(path)) return 'unread';
     const bound = this.boundScope(path);
     if (bound === undefined) return undefined;
     const closed = this.scopes.every((scope) => scope === bound || (scope.outputsResolved && !this.reached.has(scope)));
     return closed ? bound.catalog : undefined;
+  }
+
+  /**
+   * 파일이 스키마를 읽지 못한 범위에 속하거나, 그 묶음 안에 그런 범위의 파일·그런 범위를 가리키는 import가 있거나, 그런 범위가
+   * 풀지 못한 import로 가져간 범위의 소스가 있는지 본다.
+   *
+   * @param path 파일 절대 경로
+   * @returns 읽지 못한 스키마의 클라이언트가 이 파일에 올 수 있으면 true
+   */
+  private reachesUnreadScope(path: string): boolean {
+    const owner = owningScope(this.scopes, path);
+    if (owner !== undefined && (owner.catalog === undefined || this.enteredFromUnread.has(owner))) return true;
+    const evidence = this.componentsByRoot().get(this.find(path));
+    if (evidence === undefined) return false;
+    return [...evidence.scopes].some((scope) => scope.catalog === undefined)
+      || [...evidence.sourceOwners].some((scope) => this.enteredFromUnread.has(scope));
   }
 
   /**

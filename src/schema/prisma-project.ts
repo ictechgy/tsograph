@@ -37,7 +37,10 @@ export interface PrismaProject {
   readonly location: SchemaLocation;
   readonly schemaFiles: readonly LoadedSchemaFile[];
   readonly catalog: PrismaCatalog | undefined;
-  /** 스키마 루트마다의 소유 범위와 그 스키마만의 이름 표다(스키마 파일이 있는 루트만). */
+  /**
+   * 스키마 루트마다의 소유 범위와 그 스키마만의 이름 표다(스키마 파일이 있는 루트만). 제 스키마를 가리켰지만 읽지 못한 패키지도
+   * 이름 표 없는 범위로 들어 있다.
+   */
   readonly scopes: readonly SchemaScope[];
   /** 이름이 있는 package.json이다(다른 패키지의 스키마를 이름으로 가져오는 import를 알아보는 데 쓴다). */
   readonly packages: readonly NamedPackage[];
@@ -89,8 +92,8 @@ export function loadPrismaProject(root: string, reader: ProjectReader): PrismaPr
   };
   const schemaFiles = loadSchemaFiles(root, location, reader, counts);
   const bySchema = filesBySchemaRoot(root, location, schemaFiles);
-  const scopes = schemaScopes(root, bySchema, naming);
-  const catalog = mergePrismaCatalogs(scopes.map((scope) => scope.catalog));
+  const scopes = [...schemaScopes(root, bySchema, naming), ...unreadScopes(location, bySchema)];
+  const catalog = mergePrismaCatalogs(scopes.flatMap((scope) => scope.catalog ?? []));
   const generators = generatorBlocks(root, schemaFiles);
   const sqlFiles = typedSqlFiles(root, bySchema, counts, paths);
   counts.skippedSymlinks = [...paths.skippedLinks].filter((link) => !walk.skippedSymlinkPaths.has(link)).length;
@@ -134,6 +137,29 @@ function schemaScopes(root: string, bySchema: ReadonlyMap<SchemaRoot, readonly L
     });
   }
   return scopes;
+}
+
+/**
+ * 제 스키마를 가리켰지만 읽지 못한 패키지의 범위를 만든다: 설정을 읽지 못했거나 가리킨 경로가 없거나, 스키마 파일이 모두
+ * 프로젝트 밖이라 하나도 읽지 못한 루트다. 이름 표가 없는 범위로 남겨, 그 패키지의 파일이 다른 패키지의 스키마 이름을 빌리지
+ * 않게 한다. 예전에는 이런 패키지가 범위 목록에서 빠져, 스키마가 하나만 남은 것처럼 그 패키지의 `db.order`를 다른 패키지의
+ * 테이블로 확정했다(재검토 5차 H10).
+ *
+ * @param location 스키마 탐색 결과
+ * @param bySchema 스키마 루트 → 그 루트의 스키마 파일
+ * @returns 이름 표 없는 범위 목록
+ */
+function unreadScopes(location: SchemaLocation, bySchema: ReadonlyMap<SchemaRoot, readonly LoadedSchemaFile[]>): SchemaScope[] {
+  const claimed = new Set<string>();
+  for (const [schemaRoot, files] of bySchema) {
+    if (files.length > 0) for (const path of schemaRoot.files) claimed.add(path);
+  }
+  // 파일을 하나도 읽지 못한 루트만이다. 다른 루트가 먼저 가져간 파일뿐인 루트는 그 루트의 범위가 이미 있다.
+  const unloaded = [...bySchema]
+    .filter(([schemaRoot, files]) => files.length === 0 && !schemaRoot.files.some((path) => claimed.has(path)))
+    .flatMap(([schemaRoot]) => schemaRoot.baseDirectories);
+  return [...new Set([...location.unreadBases, ...unloaded])].sort(compareStrings)
+    .map((base) => ({ baseDirectories: [base], catalog: undefined, outputDirectories: [], outputsResolved: true }));
 }
 
 /**

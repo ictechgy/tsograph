@@ -44,6 +44,11 @@ export interface SchemaLocation {
   readonly unresolvedConfigs: number;
   /** 설정·package.json이 가리켰지만 없는 스키마 경로 수다. */
   readonly missingSchemas: number;
+  /**
+   * 제 스키마를 가리켰지만 읽지 못한 기준 디렉터리다(읽지 못한 설정, 없는 경로, 따라가지 않은 링크). 그 패키지의 스키마가 무엇인지
+   * 모를 뿐 없는 것이 아니므로, 그 패키지의 호출을 다른 패키지의 스키마 이름으로 확정하지 않는 데 쓴다.
+   */
+  readonly unreadBases: readonly string[];
 }
 
 /** 탐색 입력이다. */
@@ -65,7 +70,7 @@ export interface LocateInput {
  * @returns 스키마 루트와 계수
  */
 export function locatePrismaSchemas(input: LocateInput): SchemaLocation {
-  const state = { unresolvedConfigs: 0, missingSchemas: 0 };
+  const state: LocateState = { unresolvedConfigs: 0, missingSchemas: 0, unreadBases: [] };
   const roots = new Map<string, { readonly schema: LocatedSchema; readonly bases: string[] }>();
   for (const base of baseDirectories(input)) {
     const schema = locateInBase(base, input, state);
@@ -83,6 +88,8 @@ export function locatePrismaSchemas(input: LocateInput): SchemaLocation {
 interface LocateState {
   unresolvedConfigs: number;
   missingSchemas: number;
+  /** 제 스키마를 가리켰지만 읽지 못한 기준 디렉터리다. */
+  readonly unreadBases: string[];
 }
 
 /**
@@ -134,15 +141,29 @@ function locateInBase(base: string, input: LocateInput, state: LocateState): Loc
     const config = text === undefined ? undefined : readPrismaConfig(configPath, text);
     if (config === undefined || config.schema.kind === 'unresolved') {
       state.unresolvedConfigs++;
+      state.unreadBases.push(base);
       return undefined;
     }
     const typedSql = typedSqlDirectory(config.typedSqlPath, dirname(configPath));
     if (config.schema.kind === 'literal') {
-      return schemaAt(resolve(dirname(configPath), config.schema.value), typedSql, state, input.paths);
+      return declaredSchema(base, schemaAt(resolve(dirname(configPath), config.schema.value), typedSql, state, input.paths), state);
     }
     return defaultSchema(base, typedSql, input, state);
   }
   return defaultSchema(base, undefined, input, state);
+}
+
+/**
+ * 설정·package.json이 가리킨 스키마를 읽은 결과를 그대로 돌려주고, 읽지 못했으면 그 기준 디렉터리를 적는다.
+ *
+ * @param base 기준 디렉터리
+ * @param schema 읽은 스키마(없는 경로·따라가지 않은 링크면 undefined)
+ * @param state 계수(갱신된다)
+ * @returns 받은 스키마
+ */
+function declaredSchema(base: string, schema: LocatedSchema | undefined, state: LocateState): LocatedSchema | undefined {
+  if (schema === undefined) state.unreadBases.push(base);
+  return schema;
 }
 
 /**
@@ -173,7 +194,7 @@ function defaultSchema(
   state: LocateState,
 ): LocatedSchema | undefined {
   const manifestSchema = legacyManifestSchema(base, input);
-  if (manifestSchema !== undefined) return schemaAt(resolve(base, manifestSchema), typedSql, state, input.paths);
+  if (manifestSchema !== undefined) return declaredSchema(base, schemaAt(resolve(base, manifestSchema), typedSql, state, input.paths), state);
   for (const candidate of [join(base, 'schema.prisma'), join(base, 'prisma', 'schema.prisma')]) {
     if (input.paths.kind(candidate) === 'file') {
       return { files: [candidate], rootDirectory: dirname(candidate), typedSqlDirectory: typedSql };

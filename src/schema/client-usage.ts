@@ -63,8 +63,11 @@ export interface UsageRecordOptions {
   readonly preconsumed?: ReadonlySet<ts.Node> | undefined;
   /** 스캔이 읽을 출처 표다. 기본은 고정점 표(`provenance.knowledge`)다. */
   readonly knowledge?: ProjectKnowledge;
-  /** 이 파일이 속한 패키지의 스키마 이름 표다. 합친 표에서 delegate 이름이 여러 스키마에 걸릴 때만 쓴다. */
-  readonly ownCatalog?: PrismaCatalog | undefined;
+  /**
+   * 이 파일이 속한 패키지의 스키마 이름 표다. 합친 표에서 delegate 이름이 여러 스키마에 걸릴 때만 쓴다. `'unread'`면 이 파일에
+   * 오는 클라이언트의 스키마를 읽지 못했다는 뜻이라 어떤 delegate 이름도 확정하지 않는다.
+   */
+  readonly ownCatalog?: PrismaCatalog | 'unread' | undefined;
 }
 
 /**
@@ -139,7 +142,7 @@ export class ClientUsageScanner {
   /** 스키마 이름 표(없으면 모든 delegate가 미해석)다. */
   private readonly catalog: PrismaCatalog | undefined;
   /** 이 파일이 속한 패키지의 스키마 이름 표다(없으면 합친 표만 본다). */
-  private readonly ownCatalog: PrismaCatalog | undefined;
+  private readonly ownCatalog: PrismaCatalog | 'unread' | undefined;
   /** delegate 접근을 사실로 낼지 여부다. 비관계(MongoDB) 스키마면 끈다. */
   private readonly emitsDelegates: boolean;
   /** 사실 수집기(또는 스캔 기록)다. */
@@ -167,7 +170,7 @@ export class ClientUsageScanner {
    * @param sink 사실 수집기(또는 스캔 기록)
    * @param counts 계수
    * @param preconsumed ORM·드라이버 게이트가 먼저 읽은 노드
-   * @param ownCatalog 이 파일이 속한 패키지의 스키마 이름 표
+   * @param ownCatalog 이 파일이 속한 패키지의 스키마 이름 표(스키마를 읽지 못한 패키지면 `'unread'`)
    */
   constructor(
     module: SourceModule,
@@ -176,7 +179,7 @@ export class ClientUsageScanner {
     sink: FactTarget,
     counts: UsageCounts,
     preconsumed: ReadonlySet<ts.Node> = new Set(),
-    ownCatalog?: PrismaCatalog,
+    ownCatalog?: PrismaCatalog | 'unread',
   ) {
     this.module = module;
     this.moduleScope = analysis.scope;
@@ -374,6 +377,8 @@ export class ClientUsageScanner {
    * @returns 모델, 모르면 undefined, SQL 관계가 아닌 스키마의 delegate면 `'non-relational'`
    */
   private delegateOf(name: string): CatalogModel | undefined | 'non-relational' {
+    // 이 파일에 오는 클라이언트의 스키마를 읽지 못했다: 합친 표의 이름은 다른 패키지의 것이라 빌리지 않는다(재검토 5차 H10).
+    if (this.ownCatalog === 'unread') return undefined;
     const merged = this.catalog?.delegates.get(name);
     if (merged !== undefined) return merged;
     if (this.catalog?.delegates.has(name) === true && this.ownCatalog !== undefined) {
