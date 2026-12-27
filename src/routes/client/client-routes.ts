@@ -342,7 +342,10 @@ function extractClientContext(project: NodeProject, service: string | undefined,
           const intercepted = sink.library === 'axios' && (sink.unsafe || options.unsafe) && values.requestInterceptorsSeen;
           if (intercepted) limitations.add('route-call-coverage: axios request interceptors can replace the request method; calls through a client that is mutated or escapes use methodDynamic');
           // 기본 method(`defaults.method = 'post'`)는 method를 쓰지 않은 호출(`axios('/users')`·`axios({ url })`)에 적용된다.
-          const defaulted = sink.library === 'axios' && sink.forcedMethod === undefined && methodExpression === undefined && (sink.unsafe || options.unsafe) && values.defaultMethodSeen;
+          // `create({ method: 'put' })`의 method도 인스턴스의 기본값이라 `api.defaults.method = 'post'`로 바뀐다. 예전에는 create 설정에
+          // method가 있으면 호출이 직접 쓴 것으로 보고 PUT으로 확정했다(재검토 3차 H7).
+          const ownMethod = sink.library === 'axios' ? configValue(sink.configs.slice(-1), 'method') : methodExpression;
+          const defaulted = sink.library === 'axios' && sink.forcedMethod === undefined && ownMethod === undefined && (sink.unsafe || options.unsafe) && values.defaultMethodSeen;
           if (defaulted) limitations.add('route-call-coverage: axios defaults can set the request method; calls without a method through a client that is mutated or escapes use methodDynamic');
           if (sink.unsafe) {
             uncertainReceiverCount++;

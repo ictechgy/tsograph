@@ -75,6 +75,12 @@
   `/a/x`를 냈다. 모든 `return`의 `module`이 같은 클래스면 그 클래스를 바탕으로 삼고, 갈래가 서로 다른 클래스를 가리키거나 하나라도
   풀지 못하거나 값 없는 `return`이 섞이면 어느 쪽도 내지 않고 `route-coverage:`로 알린다. 갈래마다 메타데이터가 다르면 바탕 모듈의
   컨트롤러만 내고 목록이 불완전하다고 센다.
+- routes(client): 대괄호·구조 분해로 꺼낸 axios `defaults` 별칭의 변경과, `create()`에 준 method의 변경을 놓치던 문제를 고쳤다
+  (재검토 3차 H7). `const d = axios['defaults']; d.method = 'post'; axios('/users')`는 실제 POST인데 GET이었고,
+  `d.baseURL = 'https://example.test/base'`면 실제 `/base/users`인데 `/users`였으며, `axios.create({ method: 'put' })` 뒤
+  `api.defaults.method = 'post'`면 실제 POST인데 PUT이었다. 문자열·상수 키의 대괄호 접근과 구조 분해(`const { defaults: d } = axios`,
+  `({ defaults: d } = axios)`)로 통째로 꺼낸 `defaults`도 그 클라이언트의 변경으로 세고, 호출이 직접 method를 쓰지 않았으면 create
+  설정의 method가 있어도 바뀐 클라이언트의 호출은 `methodDynamic`이다.
 - routes(Fastify): 뒤늦은 skip-override 쓰기의 순서를 두 군데에서 잘못 확정하던 문제를 고쳤다(재검토 2차 H4).
   `app.register(routes, { prefix: '/v1' }); fp(routes, { name: (await app.ready(), 'late') })`는 `fp()`가 인자를 다 평가한 뒤에
   쓰므로 실제 경로가 `/v1/x`인데, `await`가 쓰는 식 안에 있어 늦은 쓰기로 보지 않고 `/x`를 냈다. 다른 모듈의 도우미에

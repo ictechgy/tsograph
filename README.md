@@ -73,7 +73,9 @@ unknown bracket keys count as reads), axios calls through a mutated or escaped c
 `methodDynamic` as well. `defaults.method` applies to calls that state no method, so when the sources
 read `defaults` other than through a named property that is not `method` (`defaults.baseURL`), such
 calls (`axios('/users')`, `axios({ url })`) through a mutated or escaped client are `methodDynamic`;
-taking `defaults` out as a whole (`const d = axios.defaults`) counts as a change to that client. `axios(arg)`/`axios.request(arg)` whose argument is not proven to be a
+taking `defaults` out as a whole (`const d = axios.defaults`, `axios['defaults']`, `const { defaults: d } = axios`)
+counts as a change to that client. A `method` given to `axios.create()` is an instance default too, so
+`api.defaults.method = 'post'` makes `api('/users')` `methodDynamic` as well. `axios(arg)`/`axios.request(arg)` whose argument is not proven to be a
 string URL may carry a config object, so its method is `methodDynamic`; an options object with
 `__proto__: value` may inherit `method`, so it is unknown too. A function declaration that is
 reassigned (`request = other`) is not followed as a wrapper, and `require('axios')` is a package

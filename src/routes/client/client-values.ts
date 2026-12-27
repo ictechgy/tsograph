@@ -309,7 +309,11 @@ export class ClientValues {
         }
         // `const d = axios.defaults; d.baseURL = …`: 통째로 꺼낸 `defaults`는 별칭을 거쳐 바뀔 수 있어 그 클라이언트의 변경으로 센다
         // (재검토 2차 H7을 재현하다 찾았다: 별칭으로 바꾼 기본 URL·method가 다른 호출에 전해지지 않았다).
-        if (ts.isPropertyAccessExpression(node) && node.name.text === 'defaults' && takenAsValue(node)) target = node;
+        // 문자열 키의 대괄호 접근(`axios['defaults']`, 상수 키)과 구조 분해(`const { defaults: d } = axios`)로 꺼내도 같다. 예전에는 점
+        // 접근만 봐서 `const d = axios['defaults']; d.method = 'post'` 뒤의 `axios('/users')`를 GET으로 확정했다(재검토 3차 H7).
+        if (isDefaultsAccess(project.checker, node) && takenAsValue(node)) target = node;
+        const destructured = destructuredDefaultsSource(project.checker, node);
+        if (destructured !== undefined) this.markMutated(destructured, true, true, false);
         if (target !== undefined) {
           const value = unwrap(target);
           const access = ts.isPropertyAccessExpression(value) || ts.isElementAccessExpression(value);
@@ -2263,12 +2267,45 @@ function continuesOnlyWith(checker: ts.TypeChecker, node: ts.Node, name: string,
 }
 
 /**
+ * 노드가 `defaults` 속성 접근인지 본다: `x.defaults`, 그리고 키 값이 `defaults`로 정해지는 `x['defaults']`·`x[key]`다.
+ *
+ * @param checker 타입 검사기
+ * @param node 노드
+ * @returns 맞으면 true
+ */
+function isDefaultsAccess(checker: ts.TypeChecker, node: ts.Node): node is ts.PropertyAccessExpression | ts.ElementAccessExpression {
+  if (ts.isPropertyAccessExpression(node)) return node.name.text === 'defaults';
+  return ts.isElementAccessExpression(node) && literalKeys(checker, node.argumentExpression)?.includes('defaults') === true;
+}
+
+/**
+ * 구조 분해로 `defaults`를 통째로 꺼내는 자리면 그 원본 식이다: `const { defaults: d } = axios`, `({ defaults: d } = axios)`.
+ * 안쪽 패턴으로 더 좁혀 꺼내는 것(`{ defaults: { baseURL } }`)은 통째로 꺼내는 것이 아니다.
+ *
+ * @param checker 타입 검사기
+ * @param node 노드
+ * @returns 원본 식, 그런 자리가 아니면 undefined
+ */
+function destructuredDefaultsSource(checker: ts.TypeChecker, node: ts.Node): ts.Expression | undefined {
+  if (ts.isBindingElement(node)) {
+    const declaration = node.parent.parent;
+    if (!ts.isIdentifier(node.name) || !ts.isVariableDeclaration(declaration) || !readsMember(checker, node, 'defaults')) return undefined;
+    return declaration.initializer;
+  }
+  if (!ts.isPropertyAssignment(node) && !ts.isShorthandPropertyAssignment(node)) return undefined;
+  const assignment = node.parent.parent;
+  if (!ts.isBinaryExpression(assignment) || assignment.operatorToken.kind !== ts.SyntaxKind.EqualsToken || assignment.left !== node.parent) return undefined;
+  if (ts.isPropertyAssignment(node) && ts.isObjectLiteralExpression(unwrap(node.initializer))) return undefined;
+  return readsMember(checker, node, 'defaults') ? assignment.right : undefined;
+}
+
+/**
  * 속성 접근의 값이 더 좁은 속성으로 이어지지 않고 통째로 쓰이는지 본다(별칭에 담기, 인자로 넘기기).
  *
  * @param node 속성 접근
  * @returns 통째로 쓰이면 true
  */
-function takenAsValue(node: ts.PropertyAccessExpression): boolean {
+function takenAsValue(node: ts.PropertyAccessExpression | ts.ElementAccessExpression): boolean {
   let current: ts.Node = node;
   while (ts.isParenthesizedExpression(current.parent) || ts.isNonNullExpression(current.parent) || ts.isAsExpression(current.parent)) current = current.parent;
   const parent = current.parent;

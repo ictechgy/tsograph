@@ -227,3 +227,30 @@ test('구조 분해 대입·상수 키로 꺼낸 interceptors와 바뀐 defaults
     assert.deepEqual(await scan(['void local.defaults.baseURL;']), [['/users', 'GET', 'root'], ['/plain', 'GET', 'root'], ['/cfg', 'GET', 'root'], ['/explicit', 'PUT', 'root']], label);
   }
 });
+
+test('대괄호·구조 분해로 꺼낸 defaults 별칭과 바뀐 인스턴스 기본 method는 axios 호출을 확정하지 않는다', async () => {
+  // 실제 axios 1.20.0(재검토 3차 H7): `const d = axios['defaults']; d.method = 'post'; axios('/users')`는 POST이고,
+  // `d.baseURL = …`이면 그 아래 경로이며, `axios.create({ method: 'put' })` 뒤 `api.defaults.method = 'post'`면 POST다.
+  // 예전에는 차례로 GET `/users`, `/users`, PUT을 확정했다.
+  const config = { 'tsconfig.json': '{"compilerOptions":{"module":"commonjs","esModuleInterop":true,"target":"ES2022","strict":true}}' };
+  const scan = (lines: readonly string[], installed: Record<string, string>): Promise<[string | null, string, string][]> => scanCalls({ ...installed, ...config, 'src/api.ts': ["import axios from 'axios';", ...lines, ''].join('\n') });
+  for (const installed of [{}, INSTALLED_AXIOS]) {
+    const label = Object.keys(installed).length === 0 ? 'not installed' : 'installed';
+    for (const lines of [
+      ["const d = axios['defaults'];", "d.method = 'post';"],
+      ["const key = 'defaults' as const;", 'const d = axios[key];', "d.method = 'post';"],
+      ['const { defaults: d } = axios;', "d.method = 'post';"],
+      ['let d: any;', '({ defaults: d } = axios);', "d.method = 'post';"],
+      ["axios['defaults'].method = 'post';"],
+    ]) assert.deepEqual(await scan([...lines, "axios('/users');"], installed), [[null, 'dynamic', 'base']], `${label}: ${lines.join(' ')}`);
+    assert.deepEqual((await scan(["const d = axios['defaults'];", "d.baseURL = 'https://example.test/base';", "axios.get('/users');"], installed)).map((fact) => [fact[0], fact[2]]), [[null, 'base']], label);
+    // create()에 준 method는 인스턴스의 기본값이라 defaults로 바꿀 수 있다. 호출이 직접 쓴 method와 메서드 호출은 그대로다.
+    for (const change of ["api.defaults.method = 'post';", "const d = api['defaults']; d.method = 'post';"]) {
+      const facts = await scan(["const api = axios.create({ method: 'put' });", change, "api('/users');", "api({ url: '/cfg' });", "api({ url: '/explicit', method: 'delete' });", "api.get('/got');"], installed);
+      assert.deepEqual(facts.map((fact) => fact[1]), ['dynamic', 'dynamic', 'DELETE', 'GET'], `${label}: ${change}`);
+    }
+    // 바꾸지 않은 인스턴스와 읽기만 하는 대괄호 접근은 그대로 확정한다.
+    assert.deepEqual(await scan(["const api = axios.create({ method: 'put' });", "api('/users');"], installed), [['/users', 'PUT', 'root']], label);
+    assert.deepEqual(await scan(["void axios['defaults'].baseURL;", "axios('/users');"], installed), [['/users', 'GET', 'root']], label);
+  }
+});
