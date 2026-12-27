@@ -361,6 +361,22 @@ test('Drizzle: 읽지 못한 drizzle() 옵션·schema는 "없음"이 아니라 �
     ['let opts = { client, schema: { row: actual } };', 'opts = { client, schema: { row: actual } };', 'const cfg = opts;', 'const again = cfg;', 'const db = drizzle(again);'],
     ['let opts = { schema: { row: actual } };', 'opts = { schema: { row: actual } };', 'const cfg = opts;', 'const db = drizzle(client, cfg);'],
   ]) assert.deepEqual(usage(setup), unknown, setup.join(' '));
+  // 재검토 4차 H9: 조건 없이 실행되는 블록의 `var` 스키마는 그대로 읽는다. 3차 수정이 블록 안이기만 하면 읽지 못한 값으로 보고
+  // export 이름 `row`의 `decoy`를 냈다(실제 SQL은 `from "live"`).
+  for (const setup of [
+    ['{ var schema = { row: actual }; }', 'const db = drizzle(client, { schema });'],
+    ['if (true) { var schema = { row: actual }; }', 'const db = drizzle(client, { schema });'],
+    ['if (false) {} else { var schema = { row: actual }; }', 'const db = drizzle(client, { schema });'],
+    ['{ { var schema = { row: actual }; } }', 'const db = drizzle(client, { schema });'],
+  ]) assert.deepEqual(usage(setup), ['live @src/db.ts#run'], setup.join(' '));
+  // 초기값을 거쳤는지 모르는 `var` 스키마는 export 이름으로 대신하지 않는다(별칭에 옮겨 담아도 같다).
+  for (const setup of [
+    ['if (process.env.X) { var schema = { row: actual }; }', 'const db = drizzle(client, { schema });'],
+    ['if (false) { var schema = { row: actual }; }', 'const db = drizzle(client, { schema });'],
+    ['for (const i of []) { var schema = { row: actual }; }', 'const db = drizzle(client, { schema });'],
+    ['try { var schema = { row: actual }; } catch {}', 'const db = drizzle(client, { schema });'],
+    ['if (process.env.X) { var first = { row: actual }; }', 'const schema = first;', 'const db = drizzle(client, { schema });'],
+  ]) assert.deepEqual(usage(setup), unknown, setup.join(' '));
   // 바뀌지 않는 옵션은 별칭을 거쳐도 그대로 읽는다.
   assert.deepEqual(usage(['const opts = { schema: { row: actual } };', 'const schema = opts.schema;', 'const db = drizzle(client, { schema });']), ['live @src/db.ts#run']);
   assert.deepEqual(usage(['const opts = { client, schema: { row: actual } };', 'const cfg = opts;', 'const db = drizzle(cfg);']), ['live @src/db.ts#run']);
@@ -464,11 +480,18 @@ test('Drizzle: 조건 아래 var 초기값과 펼침으로 넘겨 바꾼 옵션�
       // 최상위에서 읽기보다 앞에 있는 var는 그대로 읽는다.
       "var ok = 'ok_t';",
       'export const t4 = pgTable(ok, { id: text() });',
+      // 조건 없이 실행되는 블록과 정적으로 참인 if의 var도 읽기보다 앞이면 그대로 읽는다(재검토 4차 H2).
+      "{ var plain = 'plain_t'; }",
+      'export const t5 = pgTable(plain, { id: text() });',
+      "if (true) { var truthy = 'truthy_t'; }",
+      'export const t6 = pgTable(truthy, { id: text() });',
+      "out: { if (process.env.X) break out; var left = 'old'; }",
+      'export const t7 = pgTable(left, { id: text() });',
       '',
     ].join('\n'),
   });
-  assert.deepEqual(lines.filter((line) => !line.endsWith(' dyn')), ['ok_t', 'ok_t.id']);
-  assert.equal(lines.filter((line) => line.endsWith(' dyn')).length, 3);
+  assert.deepEqual(lines.filter((line) => !line.endsWith(' dyn')), ['ok_t', 'ok_t.id', 'plain_t', 'plain_t.id', 'truthy_t', 'truthy_t.id']);
+  assert.equal(lines.filter((line) => line.endsWith(' dyn')).length, 4);
 });
 
 test('이름공간 import·기본 내보내기를 거친 nullish일 수 있는 값의 대체값으로 이름을 확정하지 않는다', () => {

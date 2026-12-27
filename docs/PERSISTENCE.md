@@ -22,7 +22,8 @@ Prisma 규칙은 [README](../README.ko.md#tsograph-schema)에 있다. 출력은 
   그 변수는 모르는 값이다(SQL 리터럴 자체의 관계는 그대로 내고 호출 인자는 dynamic 사실로 낸다). 객체 리터럴을 담은
   변수의 속성을 선언 뒤에 바꾸면(`T.u = 'b'`, `Object.assign(T, …)`, 별칭·프로젝트 함수의 매개변수를 통한 쓰기) 그
   속성은 리터럴의 값으로 읽지 않는다. 조건 아래 블록에서 초기화한 `var`(`if (flag) { var t = 'x'; }`)와 같은 함수에서 읽기보다
-  뒤에 초기화한 `var`는 읽는 값이 아닐 수 있어 모르는 값이다. `left ?? right`·`left || right`는 왼쪽이 `null`·`undefined` 리터럴이면 오른쪽,
+  뒤에 초기화한 `var`는 읽는 값이 아닐 수 있어 모르는 값이다(그냥 블록 `{ var t = 'x'; }`와 `if (true) { … }`처럼 조건 없이
+  실행되는 자리의 초기값은 그대로 읽는다). `left ?? right`·`left || right`는 왼쪽이 `null`·`undefined` 리터럴이면 오른쪽,
   왼쪽을 알면 왼쪽이다. 단 아는 왼쪽이 nullish일 수 있으면(`const maybe = flag ? 'old' : null`처럼 nullish 갈래가 있는
   조건식, 그런 값을 받은 변수, 그런 값을 담은 객체 속성 `names.table`, 이름공간 import(`import * as names`)·기본 import로 읽은
   다른 모듈의 그런 내보낸 값, 그런 값을 돌려주거나 값 없이 끝날 수 있는 프로젝트
@@ -93,7 +94,8 @@ tsograph는 기본 스키마(`public`)를 추측하지 않는다.
   (스키마 키는 export 이름이다). 다만 옵션·스키마를 **줬는데 읽지 못한** 경우는 "스키마 없음"이 아니다: `drizzle(client,
   opts)`의 둘째 인자를 객체로 읽지 못함(다시 대입한 변수, 호출 결과), 선언 뒤에 쓴 `opts.schema = …`·풀지 못한 전개가
   가린 `schema`, 다시 대입·변형한 변수나 그 변수에서 꺼낸 속성(`{ schema: opts.schema }`, 지역 변수에 옮겨 담은
-  `const schema = opts.schema`·`const { schema } = opts` 포함)·끝까지 읽지 못한 객체로 준 스키마,
+  `const schema = opts.schema`·`const { schema } = opts` 포함)·초기값을 거쳤는지 모르는 `var`
+  (`if (flag) { var schema = { row: actual }; }`)·끝까지 읽지 못한 객체로 준 스키마,
   모르는 값이 앞의 키를 덮은 스키마(`{ ...{ row }, row: choice }`), 객체 리터럴을 받은 적이 있지만 다시 대입해 읽지 못한
   하나뿐인 인자(`let opts = { client, schema }; opts = …; drizzle(opts)`, 그 변수를 옮겨 담은 `const cfg = opts; drizzle(cfg)`)는 키를 export 이름으로 대신하지 않고
   dynamic 사실과 `orm-naming-unverified:`로 낸다(읽지 못한 옵션은 `casing`도 모른다). `columns` 키는 컬럼, `with` 키는 `relations(table, ({ one, many }) => …)`의 대상

@@ -276,7 +276,7 @@ function soleAssignmentOf(checker: ts.TypeChecker, symbol: ts.Symbol, writes: Sy
   const assignment = writes.assignments[0]!;
   if (!ts.isVariableStatement(statement) || !ts.isExpressionStatement(assignment.parent)) return undefined;
   if (assignment.parent.parent !== statement.parent) return undefined;
-  if (read !== undefined && !dominatesRead(statement.parent, read)) return undefined;
+  if (read !== undefined && !dominatesRead(unconditionalHolder(statement), read)) return undefined;
   return read === undefined || runsBefore(assignment, read) ? assignment.right : undefined;
 }
 
@@ -294,11 +294,91 @@ export function initializerReaches(declaration: ts.VariableDeclaration, read: ts
   const list = declaration.parent;
   if (!ts.isVariableDeclarationList(list) || (list.flags & ts.NodeFlags.BlockScoped) !== 0) return true;
   // `for (var i = 0; …)`의 초기값은 그 반복문에 닿으면 실행된다.
-  const holder = list.parent;
-  const block = holder.parent;
+  const block = unconditionalHolder(list.parent);
   if (read === undefined) return ts.isSourceFile(block) || (ts.isBlock(block) && ts.isFunctionLike(block.parent));
   if (!dominatesRead(block, read)) return false;
   return functionContainer(read) !== functionContainer(declaration) || runsBefore(declaration, read);
+}
+
+/**
+ * 문장이 실행되면 반드시 함께 실행되는 가장 바깥의 문장 목록(블록·소스 파일·case 절)이나 문장을 찾는다. 그냥 블록
+ * (`{ var r = app; }`), 조건이 정적으로 정해진 `if`의 실행되는 갈래(`if (true) { … }`, `if (false) … else { … }`), 밖으로
+ * 빠져나가지 않는 레이블 문장은 앞 문장에 이어 조건 없이 실행되므로 건너 올라간다. 조건을 모르는 `if`·죽은 갈래·반복문·
+ * `switch`·`try`·함수 본문에서 멈춘다. 예전에는 블록 안이기만 하면 조건 아래로 봐서 `{ var r = app; } r.get('/x', h)`의
+ * 라우트와 `{ var schema = { row: actual }; }`의 Drizzle 스키마를 읽지 못했다(재검토 4차 H2·H9).
+ *
+ * @param statement 문장
+ * @returns 그 문장을 조건 없이 실행하는 가장 바깥의 문장 목록 또는 감싼 문장
+ */
+export function unconditionalHolder(statement: ts.Node): ts.Node {
+  let current = statement;
+  for (;;) {
+    const parent: ts.Node | undefined = current.parent;
+    if (parent === undefined) return current;
+    if (ts.isSourceFile(parent)) return parent;
+    if (ts.isBlock(parent)) {
+      const owner = parent.parent;
+      if (ts.isBlock(owner) || ts.isSourceFile(owner) || ts.isCaseOrDefaultClause(owner) || ts.isModuleBlock(owner)) current = parent;
+      else if (alwaysRunsChild(owner, parent)) current = owner;
+      else return parent;
+    } else if (alwaysRunsChild(parent, current)) current = parent;
+    else return parent;
+  }
+}
+
+/**
+ * 감싼 문장이 실행되면 그 자식 문장도 반드시 실행되는지 본다: 조건이 정적으로 참인 `if`의 then, 거짓인 `if`의 else, 자기
+ * 레이블로 빠져나가는 `break`가 없는 레이블 문장이다.
+ *
+ * @param owner 감싼 문장
+ * @param child 자식 문장
+ * @returns 반드시 실행되면 true
+ */
+function alwaysRunsChild(owner: ts.Node, child: ts.Node): boolean {
+  if (ts.isIfStatement(owner)) {
+    const truth = staticTruth(owner.expression);
+    return truth !== undefined && (truth ? owner.thenStatement === child : owner.elseStatement === child);
+  }
+  return ts.isLabeledStatement(owner) && !breaksOut(owner.statement, owner.label.text);
+}
+
+/**
+ * 조건식이 리터럴만으로 참·거짓이 정해지는지 본다(`true`, `false`, `0`, `''`, `null`, `!…`, 괄호). 이름(`undefined`,
+ * `DEBUG`)은 가려지거나 바뀔 수 있어 정하지 않는다.
+ *
+ * @param expression 조건식
+ * @returns 참·거짓, 정하지 못하면 undefined
+ */
+export function staticTruth(expression: ts.Expression): boolean | undefined {
+  let node = expression;
+  while (ts.isParenthesizedExpression(node)) node = node.expression;
+  if (node.kind === ts.SyntaxKind.TrueKeyword) return true;
+  if (node.kind === ts.SyntaxKind.FalseKeyword || node.kind === ts.SyntaxKind.NullKeyword) return false;
+  if (ts.isNumericLiteral(node)) return Number(node.text) !== 0;
+  if (ts.isStringLiteralLike(node)) return node.text !== '';
+  if (ts.isPrefixUnaryExpression(node) && node.operator === ts.SyntaxKind.ExclamationToken) {
+    const inner = staticTruth(node.operand);
+    return inner === undefined ? undefined : !inner;
+  }
+  return undefined;
+}
+
+/**
+ * 문장 안(안쪽 함수 제외)에 주어진 레이블로 빠져나가는 `break`·`continue`가 있는지 본다.
+ *
+ * @param statement 레이블이 붙은 문장
+ * @param label 레이블 이름
+ * @returns 있으면 true
+ */
+function breaksOut(statement: ts.Node, label: string): boolean {
+  let found = false;
+  const visit = (node: ts.Node): void => {
+    if (found || ts.isFunctionLike(node)) return;
+    if ((ts.isBreakStatement(node) || ts.isContinueStatement(node)) && node.label?.text === label) found = true;
+    else ts.forEachChild(node, visit);
+  };
+  visit(statement);
+  return found;
 }
 
 /**

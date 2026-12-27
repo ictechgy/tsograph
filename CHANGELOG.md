@@ -39,6 +39,15 @@
   멤버인지 모르는 호출·대입이 응답에 있으면(`res.setHeader('X', '1').status(404); const k = 'status'; res[k](200).end()`) 404가
   풀렸을 수 있으므로 404 처리기로 빼지 않고 그 접두사의 `route-coverage:`로 낸다. 바뀌는 동작: 404를 쓰는 처리기가 응답에
   계산한 키·`.call`·`.apply`를 함께 쓰면 예전에는 404 처리기였던 것도 한계가 된다.
+- routes·schema: 조건 없이 실행되는 블록 안의 `var` 초기값을 실행되지 않은 것으로 보던 문제를 고쳤다(재검토 4차 H2·H9,
+  회귀). `app.get('/ok', h); { var r = app; } r.get('/x', h)`는 실제 `/x`가 200인데 `/ok`만 냈고, `if (true) { … }`로 감싸도
+  같았다. 초기값이 읽기에 닿는지는 선언을 감싼 문장을 거슬러 올라가며 따진다: 그냥 블록, 조건이 리터럴로 정해진 `if`의 실행되는
+  갈래, 자기 레이블로 빠져나가지 않는 레이블 문장은 조건이 아니다. 조건을 모르는 `if`·죽은 갈래·반복문·`switch`·`try`에서 멈춘다.
+  닿는지 모르는 `var`로 받은 라우터는 초기값의 라우터를 조건부 후보로 두어, 그 위의 등록이 사라지지 않고 `route-coverage:`와
+  템플릿 스코프로 남는다. Drizzle에서는 같은 판정을 `drizzle()`의 `schema`에 썼다: `{ var schema = { row: actual }; }
+  const db = drizzle(client, { schema })`의 `db.query.row`는 실제 `live`인데 export 이름 `row`의 `decoy`를 냈다. 초기값을
+  거쳤는지 모르는 `var`(`if (flag) { var schema = … }`)로 준 스키마는 export 이름으로 대신하지 않고 dynamic 사실과
+  `orm-naming-unverified:`로 낸다.
 - routes: 한계마다의 스코프는 상한 안인데 문서 전체로는 isthmus 상한을 넘어 문서째 거부되던 문제를 고쳤다(재검토 3차 H12).
   서로 다른 패키지의 미들웨어 6개를 리터럴 경로 1,667개에 붙이면(`app.use(['/p0', …, '/p1666'], m0, …, m5)`) 스코프 경로 원소가
   10,002개가 되어 isthmus가 `Too many scoped channels or path templates.`로 끝났다. 이제 문서 전체에서 스코프 항목 1,000개와 경로

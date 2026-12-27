@@ -734,3 +734,39 @@ test('헤더를 보낸 뒤에 쓴 상태와 전송 전의 계산한 호출을 �
   assert.deepEqual(factLines(document).map((line) => line.split(' ').slice(0, 3).join(' ')), ['ANY root /sent', 'ANY root /sent/{**}', 'GET root /x']);
   assert.deepEqual(limitationsWith(document, 'route-coverage: ').map((entry) => [entry.text.includes(`1 ${UNCLEAR_404}`), entry.scope]), [[true, { templatePrefixes: ['/computed'] }]]);
 });
+
+test('조건 없이 실행되는 블록의 var 초기값은 그대로 읽고, 거쳤는지 모르는 var로 받은 라우터의 등록은 조건부 후보로 남긴다', async () => {
+  // PR #64 재검토 4차 H2: `{ var r = app; } r.get('/x', h)`의 실제 `/x`가 선언도 한계도 없이 빠졌다(`if (true)`로 감싸도 같았다).
+  const always = await scanNodeProject(expressApp([
+    'const h = (req, res) => res.end();',
+    "{ var r1 = app; } r1.get('/block', h);",
+    "if (true) { var r2 = app; } r2.get('/true', h);",
+    "if (false) {} else { var r3 = app; } r3.get('/else', h);",
+    "if (!0) var r4 = app; r4.get('/bare', h);",
+    "label: { var r5 = app; } r5.get('/label', h);",
+    "{ { var s = 'v2'; } } app.get('/api/' + s, h);",
+    "function setup() { { var r6 = app; } r6.get('/fn', h); }",
+    'setup();',
+  ]));
+  assert.deepEqual(factLines(always).map((line) => line.split(' ').slice(0, 3).join(' ')), [
+    'GET root /api/v2', 'GET root /bare', 'GET root /block', 'GET root /else', 'GET root /fn', 'GET root /label', 'GET root /true',
+  ]);
+  assert.deepEqual(limitationsWith(always, 'route-coverage: '), []);
+
+  // 조건을 모르는 if, 죽은 갈래, 반복문, switch, try, 밖으로 빠져나가는 레이블 블록은 초기값을 거쳤다고 볼 수 없다. 그 자리의 값은
+  // 초기값이거나 undefined이므로 초기값의 라우터를 조건부 후보로 남긴다.
+  const maybe = await scanNodeProject(expressApp([
+    'const h = (req, res) => res.end();',
+    "if (process.env.X) { var c1 = app; } c1.get('/cond', h);",
+    "if (false) { var c2 = app; } c2.get('/dead', h);",
+    "for (const i of []) { var c3 = app; } c3.get('/loop', h);",
+    "switch (process.env.X) { case 'a': var c4 = app; } c4.get('/switch', h);",
+    "try { var c5 = app; } catch {} c5.get('/try', h);",
+    "out: { if (process.env.X) break out; var c6 = app; } c6.get('/break', h);",
+    "c7.get('/early', h); var c7 = app;",
+  ]));
+  assert.deepEqual(factLines(maybe), []);
+  assert.deepEqual(limitationsWith(maybe, 'route-coverage: 7 route registration(s) run only under a condition').map((entry) => entry.scope), [
+    { methods: ['GET'], templates: ['/break', '/cond', '/dead', '/early', '/loop', '/switch', '/try'] },
+  ]);
+});

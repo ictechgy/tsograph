@@ -17,6 +17,7 @@ import { basename } from 'node:path';
 import ts from 'typescript';
 
 import type { SourceModule } from '../source-module.ts';
+import { initializerReaches } from '../../scan/write-index.ts';
 import { bump, type OrmCounts, unwrap, walk } from './orm-facts.ts';
 import { type DrizzleTable, type OrmColumn, qualifiedChannel, type TableName } from './orm-model.ts';
 import { type DrizzleSchemaSource, objectMember, type OrmEvaluator, type OrmValue, type OrmValueRules, propertyNameText, UNKNOWN } from './orm-values.ts';
@@ -150,7 +151,9 @@ export class DrizzleCatalog {
    * 식이 다시 대입되거나 속성이 바뀌는 프로젝트 변수, 또는 그런 변수에서 꺼낸 속성(`opts.schema`)인지 본다
    * (`let s = {…}; s = {…};`, `s.row = other`). 바뀌지 않는 지역 변수는 초기값과 구조 분해의 원본을 따라가 다시 따진다:
    * `const schema = opts.schema`·`const { schema } = opts`도 바뀐 `opts`에서 꺼낸 값이다. 예전에는 뿌리 이름만 보아 별칭에 한 번
-   * 옮겨 담으면 export 이름으로 대신했다(재검토 3차 H9).
+   * 옮겨 담으면 export 이름으로 대신했다(재검토 3차 H9). 읽는 자리에서 초기값을 거쳤는지 증명하지 못한 `var`
+   * (`if (flag) { var schema = { row: actual }; }`)도 어느 값인지 모르는 변수다 — export 이름으로 대신하면 `db.query.row`가
+   * 실제와 다른 테이블에 붙는다(재검토 4차 H9).
    *
    * @param expression 식
    * @param depth 초기값을 따라간 깊이
@@ -166,6 +169,7 @@ export class DrizzleCatalog {
     if (symbol === undefined) return false;
     const writes = this.evaluator.binder.writes;
     if (writes.isReassigned(symbol) || writes.isMutated(symbol) || writes.isDeeplyMutated(symbol)) return true;
+    if (declaration !== undefined && ts.isVariableDeclaration(declaration) && declaration.initializer !== undefined && !initializerReaches(declaration, node)) return true;
     if (depth > MAX_ALIAS_DEPTH) return true;
     const source = declaration === undefined ? undefined : bindingSource(declaration);
     return source !== undefined && this.isRewrittenBinding(source, depth + 1);

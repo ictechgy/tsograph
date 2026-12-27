@@ -25,7 +25,7 @@
 import ts from 'typescript';
 
 import { createBoundedResolutionHost, resolveProgramModule } from '../../graph/program.ts';
-import { createWriteIndex, isThisParameter, type WriteIndex } from '../../scan/write-index.ts';
+import { createWriteIndex, initializerReaches, isThisParameter, type WriteIndex } from '../../scan/write-index.ts';
 import { resolveHandler } from './handler-ref.ts';
 import type { NodeProject } from './node-project.ts';
 import {
@@ -518,7 +518,23 @@ class RouterInterpreter implements InterpreterContext {
     if (ts.isParameter(declaration)) return this.opaqueTargets(declaration);
     if (ts.isBindingElement(declaration)) return this.destructuredTargets(declaration, frame);
     const value = declarationValue(this, declaration, frame, read);
-    return value === undefined ? [] : this.resolveTargets(value.expression, value.frame);
+    return value === undefined ? this.unreachedInitialTargets(declaration, frame, read) : this.resolveTargets(value.expression, value.frame);
+  }
+
+  /**
+   * 초기값을 거쳤는지 증명하지 못한 `var`(`if (flag) { var r = app; } r.get('/x', h)`)의 대상이다. 그 자리의 값은 초기값이거나
+   * 아직 `undefined`이므로 초기값의 라우터를 **조건부** 후보로 돌려준다. 예전에는 후보를 버려 그 위의 등록이 선언도 한계도 없이
+   * 사라졌다(재검토 4차 H2).
+   *
+   * @param declaration 선언
+   * @param frame 프레임
+   * @param read 값을 읽는 자리
+   * @returns 조건부 대상 목록(해당하지 않으면 빈 목록)
+   */
+  private unreachedInitialTargets(declaration: ts.Declaration, frame: Frame, read: ts.Node): readonly RouterTarget[] {
+    if (!ts.isVariableDeclaration(declaration) || declaration.initializer === undefined || initializerReaches(declaration, read)) return [];
+    const evaluation = frameForDeclaration(this, declaration, frame);
+    return evaluation === undefined ? [] : conditionalTargets(this.resolveTargets(declaration.initializer, evaluation));
   }
 
   /**
