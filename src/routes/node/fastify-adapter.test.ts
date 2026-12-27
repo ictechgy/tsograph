@@ -1102,3 +1102,31 @@ test('등록하는 파일이 최상위 await로 플러그인을 먼저 돌리는
   });
   assert.deepEqual(factLines(acyclic), ['GET root /x strict']);
 });
+
+test('다른 모듈에서 가져온 함수를 fp()로 감싼 파일을 등록하는 파일이 불러오지 않으면 쓰기가 등록보다 앞이라고 확정하지 않는다', async () => {
+  // PR #64 재검토 6차 H4. 실제 fastify 5.12.5: `routes.js`가 함수를 내보내고, 진입 파일은 `import './mount.js'` 뒤에 그 함수를
+  // 가져와 `fp(routes)`로 감싼다. `mount.js`는 `routes.js`에서 바로 가져와 등록하고 최상위 `await app.ready()`로 플러그인을 돌린다.
+  // 순환 import가 없어도 `fp(routes)`는 플러그인이 캡슐화된 채 실행된 뒤라 실제 경로는 `/v1/x`다. 예전에는 순환일 때만 의심해
+  // 없는 `/x`를 냈다.
+  const manifest = JSON.stringify({ type: 'module', dependencies: { fastify: '5.2.0', 'fastify-plugin': '5.0.0' } });
+  const routes = "export async function routes(a) { a.get('/x', async () => 'x'); }\n";
+  const mount = (imports: readonly string[], tail: string): string => ["import fastify from 'fastify';", ...imports, "import { routes } from './routes.js';", 'export const app = fastify();', "app.register(routes, { prefix: '/v1' });", tail, ''].join('\n');
+  const wrap = (imports: readonly string[]): string => ["import fp from 'fastify-plugin';", ...imports, "import { routes } from './routes.js';", 'fp(routes);', ''].join('\n');
+  const unproven = 'GET root {dynamic} - dynamic{"templatePrefixes":["/"]}';
+  const sibling = await scanNodeProject({ 'package.json': manifest, 'src/routes.js': routes, 'src/app.js': wrap(["import './mount.js';"]), 'src/mount.js': mount([], 'await app.ready();') });
+  assert.deepEqual(factLines(sibling), [unproven]);
+  // 감싸는 파일을 누가 언제 불러오는지 모르면(등록하는 파일과 서로 닿지 않는다) 최상위 await가 없어도 같다.
+  const apart = await scanNodeProject({ 'package.json': manifest, 'src/routes.js': routes, 'src/wrap.js': wrap([]), 'src/mount.js': mount([], '') });
+  assert.deepEqual(factLines(apart), [unproven]);
+  // 등록하는 파일이 감싸는 파일을 불러오면 그 본문이 등록보다 먼저 끝난다: `fp()`가 먼저다(과잉 보수 방지).
+  const loaded = await scanNodeProject({ 'package.json': manifest, 'src/routes.js': routes, 'src/wrap.js': wrap([]), 'src/mount.js': mount(["import './wrap.js';"], 'await app.ready();') });
+  assert.deepEqual(factLines(loaded), ['GET root /x strict']);
+  // 감싼 결과를 내보내고 그것을 등록하는 흔한 모양도 그대로다.
+  const exported = await scanNodeProject({
+    'package.json': manifest,
+    'src/routes.js': routes,
+    'src/plugin.js': "import fp from 'fastify-plugin';\nimport { routes } from './routes.js';\nexport default fp(routes);\n",
+    'src/main.js': ["import fastify from 'fastify';", "import plugin from './plugin.js';", 'export const app = fastify();', "app.register(plugin, { prefix: '/v1' });", 'await app.ready();', ''].join('\n'),
+  });
+  assert.deepEqual(factLines(exported), ['GET root /x strict']);
+});

@@ -210,7 +210,7 @@ function verdictOf(census: SkipCensus, context: InterpreterContext, evidence: Ev
   for (const [file, recorded] of evidence) {
     const level = settleLate(recorded, file, call, order,
       () => importsTransitively(census, context, file, registrationFile) && importsTransitively(census, context, registrationFile, file),
-      () => runsPluginBeforeWrite(census, context, file, registrationFile));
+      () => runsPluginBeforeWrite(census, context, file, registrationFile, order.declarationFiles.has(file)));
     if (!privileged.has(file)) {
       const path = context.project.pathOf(file);
       if (path === undefined || (!context.includesFile(path) && !importedExcluded.has(file))) continue;
@@ -289,15 +289,24 @@ function importsTransitively(census: SkipCensus, context: InterpreterContext, fr
  * `import './mount.js'; export async function routes(a) { … } fp(routes);`의 실제 `/v1/x`를 `/x`로 냈다(재검토 5차 H4).
  * 최상위 `await`가 없으면 등록만 먼저 되고 플러그인은 쓰기 뒤에 실행되므로 그대로 참을 쓴 것이다.
  *
+ * 쓰는 파일이 플러그인을 선언한 파일이 아니면(다른 모듈에서 가져온 함수를 `fp(routes)`로 감싼다) 순환이 없어도 순서를 모른다:
+ * 등록하는 파일은 선언한 파일에서 함수를 바로 가져올 수 있어, 쓰는 파일이 평가됐는지와 상관없이 등록하고 실행할 수 있다
+ * (`entry.js`: `import './mount.js'; import { routes } from './routes.js'; fp(routes);`, `mount.js`: `app.register(routes, { prefix:
+ * '/v1' }); await app.ready();`). 예전에는 순환 import일 때만 의심해 이 실제 `/v1/x`를 `/x`로 냈다(재검토 6차 H4). 등록하는 파일이
+ * 쓰는 파일을 불러올 때만(그 모듈의 본문이 등록보다 먼저 끝난다) 쓰기가 앞이다.
+ *
  * @param census census
  * @param context 해석기 문맥
  * @param writer 참을 쓰는 파일
  * @param registration 등록 호출이 있는 파일
+ * @param declaresPlugin 쓰는 파일이 플러그인 함수나 그 바인딩을 선언한 파일인지
  * @returns 먼저 실행될 수 있으면 true
  */
-function runsPluginBeforeWrite(census: SkipCensus, context: InterpreterContext, writer: ts.SourceFile, registration: ts.SourceFile): boolean {
+function runsPluginBeforeWrite(census: SkipCensus, context: InterpreterContext, writer: ts.SourceFile, registration: ts.SourceFile, declaresPlugin: boolean): boolean {
+  const reachesWriter = importsTransitively(census, context, registration, writer);
+  if (!declaresPlugin && !reachesWriter) return true;
   const loaded = importedFiles(census, context, writer);
-  if (!loaded.has(registration) || !importsTransitively(census, context, registration, writer)) return false;
+  if (!loaded.has(registration) || !reachesWriter) return false;
   return [...loaded].some((file) => file !== writer && firstTopLevelAwaitEnd(file) !== undefined);
 }
 
