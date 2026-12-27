@@ -226,6 +226,15 @@ test('구조 분해 대입·delete·반복문 대상으로 바꾼 설정 객체�
     "const tweak = ({ alias = config } = {}) => { alias.basePath = '/new'; };\ntweak();",
     "{ let alias; ({ alias = config } = {}); alias.basePath = '/new'; }",
   ]) assert.equal(read(`const config = { basePath: '/old' };\n${write}\nexport default config;`, 'next.config.mjs').unresolvedReason, 'non-literal-export', write);
+  // 재검토 6차 M2: 논리 대입으로 담은 객체도 별칭이다(Next 16은 `/new`를 읽는다). 예전에는 `=`만 이어 `/old`를 확정했다.
+  for (const write of [
+    "let alias;\nalias ??= config;\nalias.basePath = '/new';",
+    "let alias;\nalias ||= config;\ndelete alias.basePath;",
+    "let alias = {};\nalias &&= config;\n({ basePath: alias.basePath } = { basePath: '/new' });",
+    "{ let alias; alias ??= false ? {} : config; alias.basePath = '/new'; }",
+  ]) assert.equal(read(`const config = { basePath: '/old' };\n${write}\nexport default config;`, 'next.config.mjs').unresolvedReason, 'non-literal-export', write);
+  // 계산 대입(`+=`)은 새 값을 만들므로 별칭이 아니다: 그 이름에 쓴 것이 설정에 닿지 않는다.
+  assert.equal(valueOf(read("const config = { basePath: '/old' };\nlet text = '';\ntext += config;\ntext.basePath = '/new';\nexport default config;", 'next.config.mjs').basePath), '/old');
   // 기본값으로 들어가도 읽기만 하면 그대로 읽는다.
   assert.equal(valueOf(read("const config = { basePath: '/old' };\n{ const { alias = config } = {}; console.log(alias.basePath); }\nexport default config;", 'next.config.mjs').basePath), '/old');
   // 재검토 3차 M2: 중첩 블록·함수 안에서 선언한 별칭, 속성·구조 분해로 꺼낸 일부, 대입으로 만든 별칭을 거친 쓰기도 같다.

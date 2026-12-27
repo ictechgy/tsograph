@@ -62,7 +62,7 @@ function withAliasedMutations(mutated: Set<string>, aliases: readonly (readonly 
 
 /**
  * 파일 어디서든(중첩 블록·함수 안 포함) 다른 이름의 객체를 옮겨 담는 자리를 모은다: 변수 선언(`const alias = config`,
- * `const part = config.images`, `const { images } = config`)과 단순 대입(`alias = config`)이다. 스코프를 따지지 않고 이름으로만
+ * `const part = config.images`, `const { images } = config`)과 단순·논리 대입(`alias = config`, `alias ??= config`)이다. 스코프를 따지지 않고 이름으로만
  * 잇는다 — 같은 이름의 다른 변수까지 이어져도 "바뀔 수 있음"이 늘 뿐이다. 예전에는 최상위 `const`만 보아
  * `if (true) { const alias = config; ({ basePath: alias.basePath } = …) }`의 쓰기가 `config`에 닿지 않았다(재검토 3차 M2).
  *
@@ -86,7 +86,9 @@ function collectAliasEdges(sourceFile: ts.SourceFile): [string, string][] {
     else if ((ts.isBindingElement(node) || ts.isParameter(node)) && node.initializer !== undefined) add(boundNames(node.name), node.initializer);
     else if (ts.isShorthandPropertyAssignment(node) && node.objectAssignmentInitializer !== undefined) add([node.name.text], node.objectAssignmentInitializer);
     // 이름에 담는 대입만 별칭이다. `module.exports = config` 같은 속성 대입은 내보낸 뒤의 키별 쓰기 규칙이 따로 본다.
-    else if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken) add(assignedNames(node.left, 0), node.right);
+    // 논리 대입(`alias ??= config`, `alias ||= config`, `alias &&= config`)도 오른쪽을 그 이름에 담을 수 있다. 예전에는 `=`만 보아
+    // `let alias; alias ??= config; alias.basePath = '/new'`의 쓰기가 `config`에 닿지 않았다(재검토 6차 M2).
+    else if (ts.isBinaryExpression(node) && isNameAssignment(node.operatorToken.kind)) add(assignedNames(node.left, 0), node.right);
     ts.forEachChild(node, visit);
   };
   visit(sourceFile);
@@ -116,6 +118,18 @@ function heldRoots(expression: ts.Expression, depth: number): string[] {
   if (ts.isBinaryExpression(inner) && isValueChoice(inner.operatorToken.kind)) return [...heldRoots(inner.left, depth + 1), ...heldRoots(inner.right, depth + 1)];
   const root = rootName(inner);
   return root === undefined ? [] : [root];
+}
+
+/**
+ * 오른쪽 값을 왼쪽 이름에 그대로 담을 수 있는 대입 연산자(`=`와 논리 대입 `??=`·`||=`·`&&=`)인지 본다. `+=` 같은 계산 대입은
+ * 새 값을 만들므로 별칭이 아니다.
+ *
+ * @param kind 연산자 토큰 종류
+ * @returns 그렇다면 true
+ */
+function isNameAssignment(kind: ts.SyntaxKind): boolean {
+  return kind === ts.SyntaxKind.EqualsToken || kind === ts.SyntaxKind.QuestionQuestionEqualsToken
+    || kind === ts.SyntaxKind.BarBarEqualsToken || kind === ts.SyntaxKind.AmpersandAmpersandEqualsToken;
 }
 
 /**
