@@ -209,3 +209,21 @@ test('sendFile·download·render는 호출한 자리에서 상태를 고정하�
   // Koa의 `ctx.redirect(주소, 대체 주소)`는 둘째 인자가 상태가 아니다.
   assert.equal(verdictOf("(ctx) => { ctx.redirect('/login', 404); }", 0), 'responds');
 });
+
+test('for await와 await using도 나중에 보내는 호출 뒤의 중단 지점이다', () => {
+  // PR #64 재검토 6차 H1. 실제 Express 5.2.1: `res.status(404).sendFile(path)` 뒤에 `for await`로 전송이 끝나기를 기다리면
+  // 뒤의 `res.status(200)`은 보낸 404를 바꾸지 못한다. 예전에는 `await` 식만 중단으로 보아 같은 틱의 쓰기로 읽고 200으로 확정했다.
+  const unclear = [
+    'async (q, res) => { res.status(404).sendFile(path); for await (const _ of [done]) {} res.status(200); }',
+    'async (q, res) => { res.status(200).sendFile(path); for await (const _ of [done]) {} res.status(404); }',
+    // 값이 없는 반복도 끝을 알려면 한 번은 기다린다.
+    'async (q, res) => { res.sendFile(path); for await (const _ of []) {} res.status(404); }',
+    // 본문 안의 쓰기도 기다린 뒤다.
+    'async (q, res) => { res.sendFile(path); for await (const _ of items) { res.status(404); } }',
+    'async (q, res) => { res.sendFile(path); await using lock = take(); res.status(404); }',
+  ];
+  for (const source of unclear) assert.equal(verdictOf(source), 'unclear', source);
+  // 나중에 보내는 호출이 없으면 기다린 뒤의 쓰기도 그대로 응답 상태다. 보통 `for…of`는 기다리지 않는다.
+  assert.equal(verdictOf('async (q, res) => { for await (const _ of items) {} res.status(404).end(); }'), 'not-found');
+  assert.equal(verdictOf('(q, res) => { res.sendFile(path); for (const _ of items) {} res.status(404); }'), 'not-found');
+});

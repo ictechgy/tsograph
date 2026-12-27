@@ -501,12 +501,17 @@ class StatusFlow {
   /**
    * 반복문을 따라간다. 본문은 0번 이상 돌 수 있으므로 상태가 더 늘지 않을 때까지 되풀이한다(비트 셋이라 곧 멈춘다).
    *
+   * `for await (… of …)`는 돌 때마다, 그리고 끝날 때도 다음 값을 기다린다: `await`와 같은 중단 지점이다. 예전에는 `await` 식만
+   * 보아 `res.status(404).sendFile(path); for await (const _ of [done]) {} res.status(200);`의 뒤 쓰기를 같은 틱의 쓰기로 읽고
+   * 실제 404를 200으로 확정했다(재검토 6차 H1).
+   *
    * @param node 반복문
    * @param state 들어올 때의 상태
    * @returns 문장 뒤의 상태
    */
   private loop(node: ts.IterationStatement, state: number): number {
     const target: JumpTarget = { breaks: 0, continues: 0, loop: true };
+    const waits = ts.isForOfStatement(node) && node.awaitModifier !== undefined;
     this.jumps.push(target);
     let entry = state;
     for (;;) {
@@ -514,6 +519,7 @@ class StatusFlow {
       ts.forEachChild(node, (child) => {
         if (child !== node.statement) head = this.expression(child, head);
       });
+      if (waits) head = untimed(head);
       const after = this.statement(node.statement, head) | target.continues | head;
       if ((after | entry) === entry) break;
       entry |= after;
@@ -576,7 +582,7 @@ class StatusFlow {
       const left = this.expression(node.left, state);
       return left | this.expression(node.right, left);
     }
-    if (ts.isAwaitExpression(node) || ts.isYieldExpression(node)) {
+    if (ts.isAwaitExpression(node) || ts.isYieldExpression(node) || isAwaitUsing(node)) {
       let waited = state;
       ts.forEachChild(node, (child) => { waited = this.expression(child, waited); });
       return untimed(waited);
@@ -770,6 +776,17 @@ class StatusFlow {
   private isResponse(receiver: ts.Expression): boolean {
     return isResponseExpression(receiver, this.responses);
   }
+}
+
+/**
+ * 노드가 `await using` 선언 목록인지 본다. 범위를 나갈 때 정리를 기다리므로 `await`와 같은 중단 지점으로 센다(선언한 자리에서
+ * 미리 센다: 그 뒤의 쓰기가 전송보다 먼저인지 모른다는 쪽으로만 틀린다).
+ *
+ * @param node 노드
+ * @returns 맞으면 true
+ */
+function isAwaitUsing(node: ts.Node): boolean {
+  return ts.isVariableDeclarationList(node) && (node.flags & ts.NodeFlags.AwaitUsing) === ts.NodeFlags.AwaitUsing;
 }
 
 /**
