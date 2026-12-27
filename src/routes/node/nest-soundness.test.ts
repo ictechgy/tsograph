@@ -511,6 +511,15 @@ test('매개변수 기본값·선택적 호출의 인자로 앱을 넘긴 Nest �
     ['const [y = apply(app)] = [1] as unknown[];'],
     ['let done: unknown = 1;', 'done ??= apply(app);'],
     ['let done: unknown = 1;', 'done ||= apply(app);'],
+    // 재검토 6차 H5: 구조 분해 **대입**의 기본값은 `BindingElement`가 아니라 줄임 속성의 기본값·리터럴 안의 `=` 식이다.
+    ['let x: unknown;', '({ x = apply(app) } = { x: true });'],
+    ['let x: unknown;', '[x = apply(app)] = [true];'],
+    ['let x: unknown;', '({ k: x = apply(app) } = { k: true });'],
+    ['let x: unknown;', '[[x = apply(app)]] = [[true]];'],
+    ['let x: unknown;', '({ k: [x = apply(app)] } = { k: [true] });'],
+    ['let x: unknown;', '[[x] = [apply(app)]] = [[true]];'],
+    ['const cfg = () => apply(app);', 'let x: unknown;', '({ x = cfg() } = { x: true });'],
+    ['const cfg = () => apply(app);', 'let x: unknown;', '[x = cfg()] = [true];'],
   ]) {
     const document = await scanNest({ ...controllers, 'src/main.ts': main(lines) });
     assert.deepEqual(factLines(document), ['GET base /a/x optional #0 ci'], lines.join(' '));
@@ -522,6 +531,11 @@ test('매개변수 기본값·선택적 호출의 인자로 앱을 넘긴 Nest �
     ['const run = (x: unknown) => x;', 'run(apply(app));'],
     ['function setup(x: unknown = 1) {}', 'setup(apply(app));'],
     ['const opts = { run: (x: unknown) => x };', 'opts.run(apply(app));'],
+    // 보통 대입의 오른쪽과 구조 분해 대입의 원본은 늘 평가한다.
+    ['let x: unknown;', 'x = apply(app);'],
+    ['let x: unknown;', '[x] = [apply(app)];'],
+    ['let x: unknown;', '({ x } = { x: apply(app) });'],
+    ['let x: unknown;', 'const list = [x = apply(app)];'],
   ]) assert.deepEqual(factLines(await scanNest({ ...controllers, 'src/main.ts': main(lines) })), ['GET root /api/a/x optional #0 ci'], lines.join(' '));
 });
 

@@ -238,6 +238,8 @@ export function stringList(scan: NestScan, expression: ts.Expression, fallback: 
  * 같은 블록의 앞 문장에 `return`이 있어 건너뛸 수 있는 자리다. 값이 없을 때만 평가하는 기본값(매개변수 `x = cfg()`, 구조 분해
  * `{ x = cfg() }`)과, 앞이 nullish면 건너뛰는 선택적 체인의 뒷부분(`opts.run?.(cfg())`의 인자, `a?.[cfg()]`의 키)도 조건
  * 아래다. 예전에는 이 자리를 늘 실행된다고 보아 `function setup(x = cfg()) {} setup(true)`의 설정을 확정했다(재검토 5차 H5).
+ * 구조 분해 **대입**의 기본값(`({ x = cfg() } = rhs)`, `[x = cfg()] = rhs`, `({ k: x = cfg() } = rhs)`)도 같다: 선언이 아니라
+ * 식이라 구문 트리에서는 줄임 속성의 기본값과 리터럴 안의 `=` 식으로 나온다(재검토 6차 H5).
  *
  * @param node 노드
  * @returns 조건 아래면 true
@@ -248,11 +250,53 @@ export function isConditionalSite(node: ts.Node): boolean {
     if (ts.isConditionalExpression(parent) && parent.condition !== child) return true;
     if (ts.isBinaryExpression(parent) && isShortCircuitOperator(parent.operatorToken.kind) && parent.right === child) return true;
     if ((ts.isParameter(parent) || ts.isBindingElement(parent)) && parent.initializer === child) return true;
+    if (isAssignmentPatternDefault(parent, child)) return true;
     if (isSkippableChainPart(parent, child)) return true;
     if (ts.isIterationStatement(parent, false) || ts.isCaseClause(parent) || ts.isDefaultClause(parent) || ts.isCatchClause(parent)) return true;
     if (ts.isBlock(parent) && parent.statements.slice(0, parent.statements.indexOf(child as ts.Statement)).some(containsReturn)) return true;
   }
   return false;
+}
+
+/**
+ * 자식이 구조 분해 대입 패턴의 기본값인지 본다: 줄임 속성의 기본값(`{ x = cfg() }`)이거나, 패턴인 배열·객체 리터럴의 원소·속성
+ * 값 자리에 놓인 `대상 = 기본값`의 오른쪽이다. 보통 대입(`x = cfg()`)의 오른쪽은 늘 평가하므로 아니다.
+ *
+ * @param parent 부모 노드
+ * @param child 자식 노드
+ * @returns 기본값이면 true
+ */
+function isAssignmentPatternDefault(parent: ts.Node, child: ts.Node): boolean {
+  if (ts.isShorthandPropertyAssignment(parent)) return parent.objectAssignmentInitializer === child;
+  if (!ts.isBinaryExpression(parent) || parent.operatorToken.kind !== ts.SyntaxKind.EqualsToken || parent.right !== child) return false;
+  return isPatternElement(parent);
+}
+
+/**
+ * 노드가 구조 분해 대입 패턴(대입의 왼쪽이나 `for…of`·`for…in`의 대상인 배열·객체 리터럴)의 원소·속성 값 자리인지 본다.
+ * 패턴 안의 패턴(`[[x = 1]] = rhs`, `({ a: [x = 1] } = rhs)`)과 기본값을 가진 안쪽 패턴(`[[x = 1] = []] = rhs`)도 따라간다.
+ *
+ * @param node 원소·속성 값 자리의 노드
+ * @returns 패턴의 일부면 true
+ */
+function isPatternElement(node: ts.Node): boolean {
+  let current = node;
+  for (;;) {
+    const holder: ts.Node = current.parent;
+    const literal = ts.isArrayLiteralExpression(holder) ? holder
+      : (ts.isPropertyAssignment(holder) && holder.initializer === current) || ts.isSpreadElement(holder) || ts.isSpreadAssignment(holder) ? holder.parent
+      : undefined;
+    if (literal === undefined || !(ts.isArrayLiteralExpression(literal) || ts.isObjectLiteralExpression(literal))) return false;
+    let target: ts.Node = literal;
+    while (ts.isParenthesizedExpression(target.parent)) target = target.parent;
+    const owner = target.parent;
+    if ((ts.isForOfStatement(owner) || ts.isForInStatement(owner)) && owner.initializer === target) return true;
+    if (ts.isBinaryExpression(owner) && owner.operatorToken.kind === ts.SyntaxKind.EqualsToken && owner.left === target) {
+      // 바깥 대입의 왼쪽이면 패턴이다. 그 대입 자체가 또 다른 패턴의 원소(기본값을 가진 안쪽 패턴)여도 마찬가지다.
+      return true;
+    }
+    current = target;
+  }
 }
 
 /**
