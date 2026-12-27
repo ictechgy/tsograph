@@ -79,11 +79,22 @@ test('설정 파일을 정적으로 읽지 못하면 앵커는 base이고 unreso
   });
 });
 
-test('basePath 비리터럴·잘못된 값은 base, 감싼 호출은 root와 limitation이다', async () => {
+test('basePath 비리터럴·잘못된 값·모르는 래퍼·내보낸 뒤 덮어쓰기는 base, 아는 패키지 래퍼는 root와 limitation이다', async () => {
   const cases: [string, string, RegExp][] = [
     ['export default { basePath: process.env.BASE };', 'GET base /api/items strict', /basePath is not a string literal/],
     ["export default { basePath: '/bad/' };", 'GET base /api/items strict', /basePath is not a value Next\.js accepts/],
-    ["const withX = (c) => c;\nexport default withX({ basePath: '/w' });", 'GET root /w/api/items strict', /passes its configuration through 1 wrapper call/],
+    // 프로젝트 함수는 basePath를 바꿔 돌려줄 수 있다. 예전에는 안쪽 리터럴의 `/w`를 root 사실로 확정했다.
+    ["const withX = (c) => c;\nexport default withX({ basePath: '/w' });", 'GET base /api/items -', /passes its configuration through 1 wrapper call\(s\) that tsograph does not know to leave basePath/],
+    ["const withPlugin = require('some-plugin');\nmodule.exports = withPlugin({ basePath: '/orig' });", 'GET base /api/items -', /does not know to leave basePath/],
+    // 경로 설정을 그대로 두는 것으로 아는 패키지의 래퍼는 안쪽 리터럴을 최종 값으로 쓴다.
+    ["const withBundleAnalyzer = require('@next/bundle-analyzer')({ enabled: false });\nmodule.exports = withBundleAnalyzer({ basePath: '/w' });", 'GET root /w/api/items strict', /passes its configuration through 1 known wrapper call/],
+    ["import { withSentryConfig } from '@sentry/nextjs';\nimport createNextIntlPlugin from 'next-intl/plugin';\nconst withNextIntl = createNextIntlPlugin();\nexport default withSentryConfig(withNextIntl({ basePath: '/w' }), {});", 'GET root /w/api/items strict', /passes its configuration through 2 known wrapper call/],
+    // 실제 `/second/api/items`. 예전에는 내보낸 뒤의 대입을 보지 않고 `/first`를 root 사실로 냈다.
+    ["const nextConfig = { basePath: '/first' };\nmodule.exports = nextConfig;\nmodule.exports.basePath = '/second';", 'GET base /api/items strict', /basePath is not a string literal/],
+    ["module.exports = { basePath: '/first' };\nexports['basePath'] = '/second';", 'GET base /api/items strict', /basePath is not a string literal/],
+    ["module.exports = { basePath: '/first' };\nObject.assign(module.exports, { basePath: '/second' });", 'GET base /api/items -', /basePath is not a string literal/],
+    // 다른 키에 쓴 대입은 basePath를 흔들지 않는다.
+    ["module.exports = { basePath: '/first' };\nmodule.exports.poweredByHeader = false;", 'GET root /first/api/items strict', /^(?![\s\S]*unresolved-route-prefix)/],
   ];
   for (const [config, expected, limitation] of cases) {
     await withProject({ 'package.json': nextPackage, 'next.config.js': config, 'app/api/items/route.ts': getRoute }, async (project) => {

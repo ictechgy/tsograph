@@ -227,7 +227,8 @@ function isFunctionArgument(argument: ts.Expression, frame: Frame, context: Inte
 }
 
 /**
- * 라우트 사건을 만든다. 옵션의 `constraints`는 조건부 표식이고 `prefixTrailingSlash`는 접두사 아래 `/` 등록 방식이다.
+ * 라우트 사건을 만든다. 옵션의 `constraints`는 조건부 표식이고 `prefixTrailingSlash`는 접두사 아래 `/` 등록 방식이다. 전개·계산된 키로
+ * 그 옵션이 있는지 모르면 모르는 값으로 실어, 기본값(`both`)으로 두 경로를 확정하지 않게 한다.
  *
  * @param target 대상
  * @param verbs 대문자 동사(ANY 포함)
@@ -257,7 +258,11 @@ function emitRoute(target: RouterTarget, verbs: readonly string[], path: PathArg
     methodDynamic,
     site,
     registrationNode: call,
-    ...(prefixTrailingSlash.kind === 'found' ? { prefixTrailingSlash: context.resolvePath(prefixTrailingSlash.expression, prefixTrailingSlash.frame) } : {}),
+    ...(prefixTrailingSlash.kind === 'found'
+      ? { prefixTrailingSlash: context.resolvePath(prefixTrailingSlash.expression, prefixTrailingSlash.frame) }
+      : prefixTrailingSlash.kind === 'unknown'
+        ? { prefixTrailingSlash: { kind: 'unknown' as const } }
+        : {}),
   };
   context.emit(event);
 }
@@ -290,13 +295,18 @@ function recordRegister(target: RouterTarget, call: ts.CallExpression, site: Eve
   }
   const description = packagePluginDescription(inner ?? pluginArgument!, context);
   if (description === undefined) return;
-  context.emit({ kind: 'provided', target, prefix, methods: description.methods, prefixKind: description.prefixKind, description: description.text, site });
+  // 본문을 보지 못한 플러그인은 캡슐화를 건너뛰는지(`fastify-plugin`) 알 수 없다. 건너뛰면 `prefix`가 붙지 않으므로, 그 접두사로 범위를
+  // 좁히면 실제 등록 경로(`/foo`)를 범위 밖으로 밀어낸다. 부모까지의 접두사만 범위로 쓴다.
+  const scopePrefix = description.usesOwnPrefix ? prefix : undefined;
+  context.emit({ kind: 'provided', target, prefix: scopePrefix, methods: description.methods, prefixKind: description.prefixKind, description: description.text, site });
 }
 
 /**
- * `fastify-plugin`으로 감싸 등록한 플러그인이 캡슐화를 건너뛰는지 본다. 감싸기가 참을 쓰면 건너뛰고(예전과 같다), 무엇을 쓰는지 모르면
- * 모른다. `encapsulate: true`로 거짓을 쓰면 다른 자리가 그 함수에 skip-override를 쓰는지 census({@link skipOverrideOf})로 보아, 아무 근거가
- * 없을 때만 건너뛰지 않는다 — 다른 자리가 참을 쓰면 어느 쪽이 마지막인지 모른다.
+ * `fastify-plugin`으로 감싸 등록한 플러그인이 캡슐화를 건너뛰는지 본다. 감싸기가 무엇을 쓰는지 모르면 모른다. `fastify-plugin`은 받은
+ * 함수 객체에 표식을 쓰고 그 함수를 돌려주므로, 같은 함수에 대한 다른 쓰기(다시 감싸기 `fp(routes, { encapsulate: true })`, 돌려받은 값에
+ * 직접 쓰기 `plugin[Symbol.for('skip-override')] = false`)가 마지막 값을 바꿀 수 있다. 그래서 census({@link skipOverrideOf})가 서로 다른
+ * 값을 쓰는 자리를 함께 보면 어느 쪽이 마지막인지 모른다 — 참을 쓰는 감싸기는 census가 섞이지 않았을 때만 건너뛰고, 거짓을 쓰는
+ * 감싸기(`encapsulate: true`)는 다른 근거가 전혀 없을 때만 건너뛰지 않는다.
  *
  * @param context 문맥
  * @param plugin 따라간 플러그인 식
@@ -308,8 +318,10 @@ function recordRegister(target: RouterTarget, call: ts.CallExpression, site: Eve
  */
 function wrappedSkipOverride(context: InterpreterContext, plugin: UnwrappedPlugin, wrapper: ts.CallExpression, fn: ts.SignatureDeclaration, call: ts.CallExpression, pluginEncapsulate: FastifyPluginEncapsulateLookup): SkipOverride {
   const effect = fastifyPluginEffect(context, wrapper, pluginEncapsulate);
-  if (effect !== 'encapsulate') return effect === 'skip' ? 'yes' : 'unknown';
-  return skipOverrideOf(context, plugin.symbols, fn, call, pluginEncapsulate) === 'no' ? 'no' : 'unknown';
+  if (effect === 'unknown') return 'unknown';
+  const census = skipOverrideOf(context, plugin.symbols, fn, call, pluginEncapsulate);
+  if (effect === 'skip') return census === 'unknown' ? 'unknown' : 'yes';
+  return census === 'no' ? 'no' : 'unknown';
 }
 
 /**
@@ -369,15 +381,27 @@ function unwrapPlugin(expression: ts.Expression, frame: Frame, context: Interpre
  * @param context 문맥
  * @returns 제공 경로 설명 또는 undefined
  */
-function packagePluginDescription(plugin: ts.Expression, context: InterpreterContext): { text: string; methods: readonly HttpMethod[] | undefined; prefixKind: ProvidedEvent['prefixKind'] } | undefined {
+function packagePluginDescription(plugin: ts.Expression, context: InterpreterContext): PluginDescription | undefined {
   const node = unwrap(plugin);
   const binding = packageBindingOf(context.checker, ts.isCallExpression(node) ? node.expression : node);
-  if (binding === undefined) return { text: 'a plugin tsograph could not resolve (dynamic import or computed value)', methods: undefined, prefixKind: 'route-coverage' };
+  if (binding === undefined) return { text: 'a plugin tsograph could not resolve (dynamic import or computed value)', methods: undefined, prefixKind: 'route-coverage', usesOwnPrefix: false };
   if (ROUTE_FREE_PLUGINS.has(binding.module)) return undefined;
-  if (binding.module === '@fastify/static') return { text: 'static files from @fastify/static', methods: ['GET', 'HEAD'], prefixKind: 'framework-provided-routes' };
-  if (binding.module === '@fastify/cors') return { text: 'preflight responses from @fastify/cors', methods: ['OPTIONS'], prefixKind: 'framework-provided-routes' };
-  if (binding.module === '@fastify/autoload') return { text: 'routes loaded from a directory by @fastify/autoload', methods: undefined, prefixKind: 'route-coverage' };
-  return { text: `plugin ${binding.module}`, methods: undefined, prefixKind: 'framework-provided-routes' };
+  if (binding.module === '@fastify/static') return { text: 'static files from @fastify/static', methods: ['GET', 'HEAD'], prefixKind: 'framework-provided-routes', usesOwnPrefix: true };
+  if (binding.module === '@fastify/cors') return { text: 'preflight responses from @fastify/cors', methods: ['OPTIONS'], prefixKind: 'framework-provided-routes', usesOwnPrefix: true };
+  if (binding.module === '@fastify/autoload') return { text: 'routes loaded from a directory by @fastify/autoload', methods: undefined, prefixKind: 'route-coverage', usesOwnPrefix: true };
+  return { text: `plugin ${binding.module}`, methods: undefined, prefixKind: 'framework-provided-routes', usesOwnPrefix: false };
+}
+
+/** 본문을 보지 않는 플러그인의 설명이다. */
+interface PluginDescription {
+  readonly text: string;
+  readonly methods: readonly HttpMethod[] | undefined;
+  readonly prefixKind: ProvidedEvent['prefixKind'];
+  /**
+   * 이 등록의 `prefix`가 플러그인의 경로에 붙는다고 아는지다. 확인한 패키지(@fastify/static은 `prefix` 옵션을 직접 읽고, cors·autoload는
+   * 예전 결정대로 붙인 접두사를 쓴다)만 참이다. 풀지 못한 값과 모르는 패키지는 `fastify-plugin`으로 캡슐화를 건너뛸 수 있어 거짓이다.
+   */
+  readonly usesOwnPrefix: boolean;
 }
 
 /**

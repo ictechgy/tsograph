@@ -53,6 +53,30 @@ export function acceptsGitignoreEntry(root: string, absolute: string, directory 
   return policy.accepts(absolute, directory);
 }
 
+/** 한 `.gitignore`의 규칙을 부모 디렉터리 판정 없이 경로 하나에 적용하는 `ignore` 내부 평가기 모양이다. */
+interface OwnRuleTester { readonly _rules?: { test?: (path: string, mode: 'regex') => { ignored: boolean; unignored: boolean } } }
+
+/**
+ * 한 `.gitignore`의 규칙이 경로 자체에 내린 판정을 구한다(부모 디렉터리의 제외를 물려받지 않는다).
+ *
+ * `ignore`의 공개 API에는 부모 재귀를 끄는 길이 없어 내부 `RuleManager.test`를 쓴다(의존성은 정확한 버전으로
+ * 고정한다). 그 모양이 없으면 다른 판정으로 조용히 바꾸지 않고 선택 전체를 거부한다.
+ *
+ * @param matcher 한 `.gitignore`의 matcher
+ * @param local 그 `.gitignore` 기준 경로(디렉터리는 끝에 `/`)
+ * @returns 마지막으로 맞은 규칙의 판정
+ */
+function ownDecision(matcher: Ignore, local: string): { ignored: boolean; unignored: boolean } {
+  const rules = (matcher as unknown as OwnRuleTester)._rules;
+  /* node:coverage ignore next */
+  if (typeof rules?.test !== 'function') throw new GitignoreInputError();
+  try { return rules.test(local, 'regex'); }
+  catch {
+    /* node:coverage ignore next */
+    throw new GitignoreInputError();
+  }
+}
+
 /** 루트와 하위 규칙을 origin별로 적용한다. 제외한 부모 아래의 negation은 부모를 복구할 수 없다. */
 class ProjectGitignore {
   readonly #root: string;
@@ -91,7 +115,14 @@ class ProjectGitignore {
     return accepted;
   }
 
-  /** 각 .gitignore에 상대적인 경로를 검사해 가장 가까운 명시 규칙을 우선한다. */
+  /**
+   * 각 .gitignore에 상대적인 경로를 검사해 가장 가까운 명시 규칙을 우선한다.
+   *
+   * 호출 전에 모든 부모 디렉터리가 선택됐음을 `accepts`가 확인한다. 그래서 여기서는 각 파일의 규칙이 **이 경로
+   * 자체**에 맞는지만 본다. matcher의 공개 `test()`는 같은 파일 안에서 부모가 제외되면 자식도 제외로 답하는데,
+   * 그 부모를 더 가까운 `.gitignore`가 `!dir/`로 다시 포함했다면 Git은 자식을 그 규칙으로 제외하지 않는다
+   * (루트 `pkg/generated/` + `pkg/.gitignore`의 `!generated/` 아래 `pkg/generated/x.ts`).
+   */
   #selected(path: string, directory: boolean): boolean {
     const origins: string[] = [];
     for (let cursor = dirname(path); ; cursor = dirname(cursor)) {
@@ -105,8 +136,7 @@ class ProjectGitignore {
       const local = relative(origin, path).split(sep).join('/') + (directory ? '/' : '');
       this.#work += group.rules * Math.max(local.length, 1);
       if (this.#work > GITIGNORE_LIMITS.comparisons) throw new GitignoreInputError();
-      let result;
-      try { result = group.matcher.test(local); } catch { throw new GitignoreInputError(); }
+      const result = ownDecision(group.matcher, local);
       if (result.ignored) selected = false;
       else if (result.unignored) selected = true;
     }

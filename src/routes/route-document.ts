@@ -27,6 +27,7 @@ import {
 import { dispatchOrderProblem } from '../exchange/dispatch-order.ts';
 import { httpLimitationScopeProblem } from '../exchange/http-limitation-scope.ts';
 import { compareStrings } from '../exchange/sorted-json.ts';
+import { gitignoreSelectionLimitation } from '../scan/gitignore.ts';
 import { MAX_SYNTAX_DEPTH, SYNTAX_DEPTH_CAUSE } from '../schema/syntax-depth.ts';
 import type { NextRouteConfig } from './next-config.ts';
 import type { DeclaredRoute, FrameworkSources, NextRoutesResult, RouteGaps } from './next-routes.ts';
@@ -35,7 +36,7 @@ import { MAX_ROUTE_FILE_BYTES } from './next-routes.ts';
 import { type ChannelPolicy, channelFor, dynamicChannel, normalizeBasePath, type RouteChannel } from './route-channel.ts';
 import { joinTemplate } from './next-path.ts';
 import { MAX_SCAN_DEPTH, MAX_SCANNED_ENTRIES } from './project-scan.ts';
-import { buildNodeFacts, type LimitationEntry as NodeLimitationEntry, MAX_FLATTENED_ROUTES_PER_FACT } from './node/node-facts.ts';
+import { buildNodeFacts, type LimitationEntry as NodeLimitationEntry, MAX_FLATTENED_ROUTES_PER_FACT, MAX_VISITS_PER_FLATTENED_ROUTE } from './node/node-facts.ts';
 import { nodeProjectLimitations } from './node/node-limitations.ts';
 import type { NodeRoutesResult } from './node/node-routes.ts';
 
@@ -46,11 +47,18 @@ export const MAX_ROUTE_FACTS = 100_000;
 export const MAX_FLATTENED_ROUTES = MAX_ROUTE_FACTS * MAX_FLATTENED_ROUTES_PER_FACT;
 
 /**
+ * Node 라우터를 펼치며 지나가는 레이어(라우트·mount·미들웨어·제공 경로) 수의 상한이다. 라우트 없이 mount와 미들웨어만 곱으로 느는
+ * 트리는 펼친 등록 수가 늘지 않으므로 이 수로 멈춘다.
+ */
+export const MAX_MOUNTED_LAYERS = MAX_FLATTENED_ROUTES * MAX_VISITS_PER_FLATTENED_ROUTE;
+
+/**
  * 사실 상한 실패의 원인이다. `facts`는 문서가 낼 서로 다른 사실이 상한을 넘은 경우다. `flattened-routes`는 Node 라우터를
  * 펼친 등록 수가 {@link MAX_FLATTENED_ROUTES}를 넘어 펼치기를 멈춘 경우다 — 같은 사실로 합쳐지거나 사실을 내지 않는(조건부)
  * 등록도 세므로 사실 수와 다르다. 사실이 거의 없는 프로젝트에 사실 수 초과를 알리면 거짓 원인이 되므로 둘을 나눈다.
+ * `mounted-layers`는 펼치며 지나간 레이어 수가 {@link MAX_MOUNTED_LAYERS}를 넘은 경우다(라우트가 없어도 넘을 수 있다).
  */
-export type RouteFactLimitCause = 'facts' | 'flattened-routes';
+export type RouteFactLimitCause = 'facts' | 'flattened-routes' | 'mounted-layers';
 
 /** 사실 수나 Node 라우터 펼치기가 상한을 넘었다. 부분 문서를 내지 않고 실패한다. */
 export class RouteFactLimitError extends Error {
@@ -63,7 +71,9 @@ export class RouteFactLimitError extends Error {
   constructor(limitCause: RouteFactLimitCause = 'facts') {
     super(limitCause === 'facts'
       ? `project produces more than ${MAX_ROUTE_FACTS} route-decl facts`
-      : `project routers expand to more than ${MAX_FLATTENED_ROUTES} route registrations`);
+      : limitCause === 'flattened-routes'
+        ? `project routers expand to more than ${MAX_FLATTENED_ROUTES} route registrations`
+        : `project routers expand to more than ${MAX_MOUNTED_LAYERS} mounted layers`);
     this.name = 'RouteFactLimitError';
     this.limitCause = limitCause;
   }
@@ -100,7 +110,7 @@ interface BasePathDecision {
 type LimitationRange = Omit<HttpLimitationScope, 'limitationIndex'>;
 
 /** limitation 문장 하나와, 상한을 증명했으면 그 범위다. */
-interface LimitationEntry {
+export interface LimitationEntry {
   readonly text: string;
   readonly range?: LimitationRange;
 }
@@ -347,22 +357,87 @@ function buildLimitations(input: NextDocumentPart, decision: BasePathDecision): 
 }
 
 /**
- * limitation 항목을 정렬해 문장과 스코프로 나눈다. 같은 문장은 하나로 줄인다(스코프가 다르면 스코프 없는 쪽이 이긴다).
+ * limitation 항목을 정렬해 문장과 스코프로 나눈다. 같은 문장은 {@link mergeLimitationEntries}로 하나로 줄인다.
  *
  * @param unsorted limitation 항목
  * @returns 정렬한 limitation 목록과 스코프
  */
 function assembleLimitations(unsorted: readonly LimitationEntry[]): Pick<RouteDeclDocument, 'limitations' | 'limitationScopes'> {
-  const byText = new Map<string, LimitationEntry>();
-  for (const entry of unsorted) {
-    const existing = byText.get(entry.text);
-    byText.set(entry.text, existing === undefined || (existing.range !== undefined && JSON.stringify(existing.range) === JSON.stringify(entry.range)) ? entry : { text: entry.text });
-  }
-  const entries = [...byText.values()].sort((left, right) => compareStrings(left.text, right.text));
-  const limitationScopes = entries.flatMap((entry, limitationIndex) => scopeOf(entry, limitationIndex));
+  // `--respect-gitignore`의 선택 설명은 색인을 만들기 전에 넣는다. 조립 뒤에 문장을 끼워 넣으면 정렬 위치가 밀려
+  // 스코프의 `limitationIndex`가 다른 문장을 가리키고, 원래 문장은 스코프 없는 전역 한계가 된다.
+  const selection = gitignoreSelectionLimitation();
+  const entries = mergeLimitationEntries(selection === undefined ? unsorted : [...unsorted, { text: selection }]).sort((left, right) => compareStrings(left.text, right.text));
+  const limitationScopes = capLimitationScopes(entries.flatMap((entry, limitationIndex) => scopeOf(entry, limitationIndex)));
   return {
     limitations: entries.map((entry) => entry.text),
     ...(limitationScopes.length === 0 ? {} : { limitationScopes }),
+  };
+}
+
+/** 문서 하나가 실을 수 있는 스코프 항목 수다(isthmus `MAX_LIMITATION_SCOPES`와 같다). */
+export const MAX_LIMITATION_SCOPES = 1_000;
+
+/** 문서 하나의 스코프가 실을 수 있는 경로 원소(`templates`·`templatePrefixes`·`templateSuffixes`) 수의 합이다(isthmus `MAX_SCOPED_CHANNELS`와 같다). */
+export const MAX_TOTAL_SCOPED_ITEMS = 10_000;
+
+/**
+ * 문서 전체의 스코프를 isthmus가 받는 상한 안으로 줄인다. 항목을 더하면 스코프 수가 {@link MAX_LIMITATION_SCOPES}를 넘거나 경로
+ * 원소의 누적 합이 {@link MAX_TOTAL_SCOPED_ITEMS}를 넘으면 그 스코프를 통째로 뺀다 — 문장은 `limitations`에 그대로 남아 문서
+ * 전체 한계가 된다(거짓 error가 생기지 않는 쪽). 일부 원소만 남기면 남은 범위 밖의 경로가 한계에서 빠져 거짓 error가 난다.
+ *
+ * 상한은 항목마다가 아니라 문서 전체에 걸린다. 예전에는 항목 하나의 크기만 보아, 미들웨어 6개를 리터럴 경로 1,667개에 건
+ * 문서가 6 × 1,667 = 10,002개를 싣고 isthmus에서 통째로 거부됐다(재검토 3차 H12).
+ *
+ * @param scopes `limitationIndex` 순서의 스코프
+ * @returns 상한 안에 드는 스코프(순서 유지)
+ */
+export function capLimitationScopes(scopes: readonly HttpLimitationScope[]): HttpLimitationScope[] {
+  const kept: HttpLimitationScope[] = [];
+  let items = 0;
+  for (const scope of scopes) {
+    const size = (scope.templates?.length ?? 0) + (scope.templatePrefixes?.length ?? 0) + (scope.templateSuffixes?.length ?? 0);
+    if (kept.length >= MAX_LIMITATION_SCOPES || items + size > MAX_TOTAL_SCOPED_ITEMS) continue;
+    kept.push(scope);
+    items += size;
+  }
+  return kept;
+}
+
+/**
+ * 같은 문장의 limitation 항목을 하나로 줄인다: 모두 스코프가 있으면 스코프를 합집합으로 묶고, 하나라도 스코프가 없으면
+ * (문서 전체 한계) 스코프 없는 항목이 된다. 예전에는 스코프가 서로 다르기만 해도 스코프를 버려, 좁은 한계 둘이 문서 전체
+ * 한계 하나가 됐다(재검토 2차 H12).
+ *
+ * @param entries limitation 항목
+ * @returns 문장마다 하나인 항목(처음 나온 순서)
+ */
+export function mergeLimitationEntries(entries: readonly LimitationEntry[]): LimitationEntry[] {
+  const byText = new Map<string, LimitationEntry>();
+  for (const entry of entries) {
+    const existing = byText.get(entry.text);
+    if (existing === undefined) byText.set(entry.text, entry);
+    else byText.set(entry.text, existing.range === undefined || entry.range === undefined ? { text: entry.text } : { text: entry.text, range: mergeRanges(existing.range, entry.range) });
+  }
+  return [...byText.values()];
+}
+
+/**
+ * 같은 문장의 두 범위를 합집합으로 묶는다. method는 한쪽이라도 모든 method면 모든 method다.
+ *
+ * @param left 범위
+ * @param right 범위
+ * @returns 두 범위를 모두 덮는 범위
+ */
+function mergeRanges(left: LimitationRange, right: LimitationRange): LimitationRange {
+  const union = <T extends string>(a: readonly T[] | undefined, b: readonly T[] | undefined): T[] => [...new Set([...(a ?? []), ...(b ?? [])])].sort(compareStrings);
+  const templates = union(left.templates, right.templates);
+  const templatePrefixes = union(left.templatePrefixes, right.templatePrefixes);
+  const templateSuffixes = union(left.templateSuffixes, right.templateSuffixes);
+  return {
+    ...(templates.length === 0 ? {} : { templates }),
+    ...(templatePrefixes.length === 0 ? {} : { templatePrefixes }),
+    ...(templateSuffixes.length === 0 ? {} : { templateSuffixes }),
+    ...(left.methods === undefined || right.methods === undefined ? {} : { methods: union(left.methods, right.methods) }),
   };
 }
 
@@ -424,13 +499,15 @@ function configLimitations(config: NextRouteConfig, decision: BasePathDecision):
   const lines: string[] = [];
   if (config.unresolvedReason !== undefined) {
     lines.push(`unresolved-route-prefix: ${name} could not be resolved statically (${reasons[config.unresolvedReason]}); basePath, trailingSlash, and pageExtensions are unknown, so facts use pathAnchor base and the default page extensions`);
+  } else if (config.unknownWrapperCalls > 0) {
+    lines.push(`unresolved-route-prefix: ${name} passes its configuration through ${config.unknownWrapperCalls} wrapper call(s) that tsograph does not know to leave basePath, trailingSlash, and pageExtensions unchanged (a project function or an unlisted package); those settings are unknown, so facts use pathAnchor base and the default page extensions`);
   } else if (decision.problem === 'unknown') {
     lines.push(`unresolved-route-prefix: ${name} basePath is not a string literal tsograph can resolve; facts use pathAnchor base`);
   } else if (decision.problem === 'invalid') {
     lines.push(`unresolved-route-prefix: ${name} basePath is not a value Next.js accepts (empty, or starting with "/" without a trailing "/"); facts use pathAnchor base`);
   }
-  if (config.unresolvedReason === undefined && config.wrapperCalls > 0) {
-    lines.push(`unresolved-route-prefix: ${name} passes its configuration through ${config.wrapperCalls} wrapper call(s); basePath and trailing-slash settings were read from the wrapped object literal, but a wrapper may change them or add routes`);
+  if (config.unresolvedReason === undefined && config.wrapperCalls > config.unknownWrapperCalls) {
+    lines.push(`unresolved-route-prefix: ${name} passes its configuration through ${config.wrapperCalls - config.unknownWrapperCalls} known wrapper call(s); basePath and trailing-slash settings were read from the wrapped object literal, but a wrapper may add routes`);
   }
   if (config.unresolvedReason === undefined && config.pageExtensions.kind === 'unknown') {
     lines.push(`route-coverage: ${name} pageExtensions is not a literal string array; the default extensions (tsx, ts, jsx, js) were used, so route files with other extensions may be missing`);

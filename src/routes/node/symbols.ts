@@ -49,6 +49,27 @@ export function symbolAt(checker: ts.TypeChecker, node: ts.Node): ts.Symbol | un
 }
 
 /**
+ * 식별자가 읽는 **값**의 심볼을 얻는다. 축약 속성의 이름(`{ app }`의 `app`)은 그 자리의 심볼이 객체의 속성이라, 값인 같은 이름의
+ * 변수·매개변수 심볼로 바꿔 준다.
+ *
+ * @param checker TypeChecker
+ * @param identifier 식별자
+ * @returns 값 심볼
+ */
+export function valueSymbolAt(checker: ts.TypeChecker, identifier: ts.Identifier): ts.Symbol | undefined {
+  const parent = identifier.parent as ts.Node | undefined;
+  if (parent !== undefined && ts.isShorthandPropertyAssignment(parent) && parent.name === identifier) {
+    try {
+      return checker.getShorthandAssignmentValueSymbol(parent);
+    } catch {
+      // 구문 오류가 있는 파일에서 checker가 던지는 경우는 해석하지 못한 것으로 본다.
+      return undefined;
+    }
+  }
+  return symbolAt(checker, identifier);
+}
+
+/**
  * 별칭(import·재수출)을 끝까지 따라간다. 풀 수 없으면 원래 심볼이다.
  *
  * @param checker TypeChecker
@@ -183,8 +204,226 @@ function destructuredBinding(element: ts.BindingElement): PackageBinding | undef
  */
 export function requireBinding(call: ts.CallExpression): PackageBinding | undefined {
   if (!ts.isIdentifier(call.expression) || call.expression.text !== 'require' || call.arguments.length !== 1) return undefined;
+  if (isLocalRequire(call.expression)) return undefined;
   const module = moduleText(call.arguments[0]!);
   return module === undefined ? undefined : { module, name: '*' };
+}
+
+/**
+ * 이 자리의 `require`가 CommonJS 로더가 아니라 프로젝트가 선언한 같은 이름의 바인딩(매개변수, 지역 함수·변수, 반복문 변수,
+ * import)인지 어휘 스코프로 본다. `const require = createRequire(import.meta.url)`은 Node의 로더를 만드는 표준 모양이라 로더로
+ * 두되, 그 `createRequire`가 `module`·`node:module`에서 온 것일 때만이다.
+ *
+ * @param identifier 호출 대상 `require`
+ * @returns 지역 바인딩이면 true
+ */
+function isLocalRequire(identifier: ts.Identifier): boolean {
+  const found = nearestBinding(identifier, 'require');
+  if (found === undefined) return false;
+  return !(found.kind === 'variable' && ts.isIdentifier(found.declaration.name) && isCreateRequireCall(found.declaration.initializer));
+}
+
+/** 어휘 스코프에서 찾은 이름의 바인딩이다. */
+type LexicalBinding =
+  /** 변수 선언(`const x = …`, `const { x } = …`) */
+  | { readonly kind: 'variable'; readonly declaration: ts.VariableDeclaration; readonly element: ts.BindingElement | undefined }
+  /** `import` 선언이 들여온 이름 */
+  | { readonly kind: 'import'; readonly module: string | undefined; readonly imported: string }
+  /** 매개변수, 함수·클래스 선언, catch 변수처럼 값의 출처를 따라가지 않는 바인딩 */
+  | { readonly kind: 'other' };
+
+/**
+ * 식별자가 있는 자리에서 보이는 가장 가까운 같은 이름의 바인딩을 구문만으로 찾는다(TypeChecker 없이, `declare` 선언 제외).
+ * 반복문 머리의 변수(`for (const require of …)`)와 함수·catch 매개변수, 블록의 선언을 안쪽 스코프부터 본다.
+ *
+ * @param identifier 식별자
+ * @param name 찾는 이름
+ * @returns 바인딩, 프로젝트가 선언하지 않았으면 undefined
+ */
+function nearestBinding(identifier: ts.Node, name: string): LexicalBinding | undefined {
+  let inner: ts.Node = identifier;
+  for (let node = identifier.parent as ts.Node | undefined; node !== undefined; inner = node, node = node.parent) {
+    if (ts.isFunctionLike(node) && node.parameters.some((parameter) => bindsName(parameter.name, name))) return { kind: 'other' };
+    if ((ts.isFunctionExpression(node) || ts.isClassExpression(node)) && node.name?.text === name) return { kind: 'other' };
+    if (ts.isCatchClause(node) && node.variableDeclaration !== undefined && bindsName(node.variableDeclaration.name, name)) return { kind: 'other' };
+    if ((ts.isForStatement(node) || ts.isForOfStatement(node) || ts.isForInStatement(node)) && node.initializer !== undefined && ts.isVariableDeclarationList(node.initializer)) {
+      // 반복문 머리의 변수는 반복마다 값을 받으므로 초기값이 있어도 출처를 따라가지 않는다.
+      if (node.initializer.declarations.some((declaration) => bindsName(declaration.name, name))) return { kind: 'other' };
+    }
+    const statements = ts.isBlock(node) || ts.isSourceFile(node) || ts.isModuleBlock(node) || ts.isCaseClause(node) || ts.isDefaultClause(node) ? node.statements : undefined;
+    for (const statement of statements ?? []) {
+      const found = statementBinding(statement, name);
+      if (found !== undefined) return found;
+    }
+    // `var`는 중첩 블록에 있어도 감싼 함수(또는 파일) 전체에서 보인다. 예전에는 블록의 직접 문장만 보아
+    // `function run() { if (true) { var require = …; } require('axios'); }`의 `require`를 Node의 로더로 읽었다(재검토 2차 M1).
+    // 다만 매개변수 기본값 식은 본문과 다른 스코프에서 평가되어 본문의 `var`를 보지 못한다:
+    // `function run(p = require('axios').get('/real')) { var require = …; }`의 기본값 속 `require`는 바깥의 로더다(재검토 3차 M1).
+    const inParameters = ts.isFunctionLike(node) && inner !== (node as { body?: ts.Node }).body;
+    if (!inParameters && (ts.isFunctionLike(node) || ts.isSourceFile(node) || ts.isModuleBlock(node) || ts.isClassStaticBlockDeclaration(node))) {
+      const hoisted = hoistedVarBinding(node, name);
+      if (hoisted !== undefined) return hoisted;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * 함수(또는 파일) 안의 중첩 문장에서 그 이름을 선언하는 `var`를 찾는다(안쪽 함수·클래스는 제 스코프라 건너뛴다). 선언이 하나면 그
+ * 변수의 바인딩이고, 둘 이상이면 어느 초기값인지 몰라 출처를 따라가지 않는 바인딩이다.
+ *
+ * @param scope 함수·파일
+ * @param name 찾는 이름
+ * @returns 바인딩 또는 undefined
+ */
+function hoistedVarBinding(scope: ts.Node, name: string): LexicalBinding | undefined {
+  const found: ts.VariableDeclaration[] = [];
+  const visit = (node: ts.Node): void => {
+    if (ts.isFunctionLike(node) || ts.isClassLike(node) || ts.isModuleDeclaration(node)) return;
+    if (ts.isVariableDeclarationList(node) && (node.flags & ts.NodeFlags.BlockScoped) === 0 && !(ts.isVariableStatement(node.parent) && isAmbient(node.parent))) {
+      for (const declaration of node.declarations) {
+        if (bindsName(declaration.name, name)) found.push(declaration);
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+  ts.forEachChild(scope, visit);
+  const [declaration] = found;
+  if (declaration === undefined) return undefined;
+  // 반복문 머리의 `var`는 반복마다 값을 받으므로 초기값을 따라가지 않는다.
+  const loopHead = !ts.isVariableStatement(declaration.parent.parent);
+  if (found.length > 1 || loopHead) return { kind: 'other' };
+  return { kind: 'variable', declaration, element: ts.isIdentifier(declaration.name) ? undefined : topLevelElement(declaration.name, name) };
+}
+
+/**
+ * 문장이 그 이름의 바인딩을 선언하면 돌려준다(`declare` 선언은 값을 만들지 않으므로 제외).
+ *
+ * @param statement 문장
+ * @param name 찾는 이름
+ * @returns 바인딩 또는 undefined
+ */
+function statementBinding(statement: ts.Statement, name: string): LexicalBinding | undefined {
+  if (isAmbient(statement)) return undefined;
+  if ((ts.isFunctionDeclaration(statement) || ts.isClassDeclaration(statement)) && statement.name?.text === name) return { kind: 'other' };
+  if (ts.isImportEqualsDeclaration(statement) && statement.name.text === name) {
+    const reference = statement.moduleReference;
+    return { kind: 'import', module: ts.isExternalModuleReference(reference) ? moduleText(reference.expression) : undefined, imported: '*' };
+  }
+  if (ts.isImportDeclaration(statement)) return importBinding(statement, name);
+  if (!ts.isVariableStatement(statement)) return undefined;
+  for (const declaration of statement.declarationList.declarations) {
+    if (bindsName(declaration.name, name)) return { kind: 'variable', declaration, element: ts.isIdentifier(declaration.name) ? undefined : topLevelElement(declaration.name, name) };
+  }
+  return undefined;
+}
+
+/**
+ * `import` 선언이 그 이름을 들여오면 모듈과 들여온 이름을 돌려준다.
+ *
+ * @param statement import 선언
+ * @param name 찾는 이름
+ * @returns 바인딩 또는 undefined
+ */
+function importBinding(statement: ts.ImportDeclaration, name: string): LexicalBinding | undefined {
+  const clause = statement.importClause;
+  const module = moduleText(statement.moduleSpecifier);
+  if (clause?.name?.text === name) return { kind: 'import', module, imported: 'default' };
+  const named = clause?.namedBindings;
+  if (named === undefined) return undefined;
+  if (ts.isNamespaceImport(named)) return named.name.text === name ? { kind: 'import', module, imported: '*' } : undefined;
+  const element = named.elements.find((entry) => entry.name.text === name);
+  return element === undefined ? undefined : { kind: 'import', module, imported: (element.propertyName ?? element.name).text };
+}
+
+/**
+ * 객체 구조 분해 패턴의 첫 단계에서 그 이름을 묶는 원소다(`const { createRequire } = …`). 중첩 패턴·배열 패턴이면 undefined다.
+ *
+ * @param pattern 패턴
+ * @param name 찾는 이름
+ * @returns 원소 또는 undefined
+ */
+function topLevelElement(pattern: ts.BindingPattern, name: string): ts.BindingElement | undefined {
+  if (!ts.isObjectBindingPattern(pattern)) return undefined;
+  return pattern.elements.find((element) => ts.isIdentifier(element.name) && element.name.text === name && element.dotDotDotToken === undefined);
+}
+
+/**
+ * 문장이 `declare`로 타입만 알리는 선언인지 본다. `declare const require: any`는 값을 만들지 않고 런타임의 CommonJS 로더에
+ * 타입을 붙일 뿐이라 지역 바인딩이 아니다.
+ *
+ * @param statement 문장
+ * @returns ambient 선언이면 true
+ */
+function isAmbient(statement: ts.Statement): boolean {
+  return ts.canHaveModifiers(statement) && ts.getModifiers(statement)?.some((modifier) => modifier.kind === ts.SyntaxKind.DeclareKeyword) === true;
+}
+
+/**
+ * 바인딩 이름(식별자 또는 구조 분해 패턴)이 그 이름을 묶는지 본다.
+ *
+ * @param name 바인딩 이름
+ * @param text 찾는 이름
+ * @returns 묶으면 true
+ */
+function bindsName(name: ts.BindingName, text: string): boolean {
+  if (ts.isIdentifier(name)) return name.text === text;
+  return name.elements.some((element) => !ts.isOmittedExpression(element) && bindsName(element.name, text));
+}
+
+/** Node의 `createRequire`를 내보내는 모듈 지정자다. */
+const NODE_MODULE_SPECIFIERS = new Set(['module', 'node:module']);
+
+/** 출처를 따지는 중인 `createRequire` 호출이다(`require`와 `createRequire`가 서로를 초기값으로 쓰는 순환을 끊는다). */
+const createRequireInProgress = new Set<ts.Node>();
+
+/**
+ * 초기값이 Node의 `createRequire(…)` 호출인지 본다. 이름만 같은 프로젝트 함수(`function createRequire() { … }`)가 만든 값은
+ * CommonJS 로더가 아니므로, 호출 대상이 `module`·`node:module`에서 온 것일 때만 인정한다: `import { createRequire } from`,
+ * `const { createRequire } = require('module')`, 그 모듈의 기본·네임스페이스 가져오기의 `.createRequire`,
+ * `require('module').createRequire`.
+ *
+ * @param initializer 초기값
+ * @returns 맞으면 true
+ */
+function isCreateRequireCall(initializer: ts.Expression | undefined): boolean {
+  const node = initializer === undefined ? undefined : unwrap(initializer);
+  if (node === undefined || !ts.isCallExpression(node) || createRequireInProgress.has(node)) return false;
+  createRequireInProgress.add(node);
+  try {
+    const callee = unwrap(node.expression);
+    if (ts.isIdentifier(callee)) return callee.text === 'createRequire' && nodeModuleMember(callee) === 'createRequire';
+    if (!ts.isPropertyAccessExpression(callee) || callee.name.text !== 'createRequire') return false;
+    const owner = unwrap(callee.expression);
+    if (ts.isCallExpression(owner)) return isNodeModule(requireBinding(owner));
+    return ts.isIdentifier(owner) && ['default', '*'].includes(nodeModuleMember(owner) ?? '');
+  } finally {
+    createRequireInProgress.delete(node);
+  }
+}
+
+/**
+ * 식별자가 `module`·`node:module`에서 들여온 바인딩이면 들여온 이름(`createRequire`, `default`, `*`)을 돌려준다.
+ *
+ * @param identifier 식별자
+ * @returns 들여온 이름, 그 모듈의 것이 아니면 undefined
+ */
+function nodeModuleMember(identifier: ts.Identifier): string | undefined {
+  const found = nearestBinding(identifier, identifier.text);
+  if (found === undefined || found.kind === 'other') return undefined;
+  if (found.kind === 'import') return found.module !== undefined && NODE_MODULE_SPECIFIERS.has(found.module) ? found.imported : undefined;
+  const binding = found.element !== undefined ? destructuredBinding(found.element) : ts.isIdentifier(found.declaration.name) && found.declaration.initializer !== undefined ? variableBinding(found.declaration) : undefined;
+  return binding !== undefined && isNodeModule(binding) ? binding.name : undefined;
+}
+
+/**
+ * 바인딩이 `module`·`node:module`의 것인지 본다.
+ *
+ * @param binding 바인딩
+ * @returns 맞으면 true
+ */
+function isNodeModule(binding: PackageBinding | undefined): boolean {
+  return binding !== undefined && NODE_MODULE_SPECIFIERS.has(binding.module);
 }
 
 /**

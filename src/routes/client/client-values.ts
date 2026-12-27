@@ -1,6 +1,7 @@
 /** 실행 없이 불변 상수와 요청 설정을 읽는다. 심볼로 스코프·import를 구분한다. */
 import ts from 'typescript';
-import { declarationOf, resolveAlias, symbolAt, unwrap } from '../node/symbols.ts';
+import { createWriteIndex, type WriteIndex } from '../../scan/write-index.ts';
+import { declarationOf, packageBindingOf, resolveAlias, symbolAt, unwrap } from '../node/symbols.ts';
 import { isNodeTestPath, type NodeProject } from '../node/node-project.ts';
 import type { UrlPart } from './url-compose.ts';
 
@@ -107,6 +108,21 @@ export type ConfigValue = ts.Expression | undefined | null;
 export class ClientValues {
   readonly project: NodeProject;
   readonly mutated = new Set<ts.Symbol>();
+  /**
+   * 바인딩 자체를 다시 쓰는 자리(`request = other`)의 색인이다. `mutated`는 값의 내용 변경을 따라가므로 본문이 있는 함수
+   * 선언의 재대입을 담지 않는다. 래퍼 요약은 이 색인으로 "호출 시점에도 그 함수인지"를 따로 확인한다.
+   */
+  readonly writes: WriteIndex;
+  /**
+   * 기본·네임스페이스로 가져온 값이 바뀌거나 밖으로 흘러간 패키지 이름이다(`axios.defaults.baseURL = …`,
+   * `axios.interceptors.request.use(…)`). 패키지의 전역 객체는 파일마다 import 심볼이 다르고 설치 여부에 따라 풀리는 선언도
+   * 달라서, 심볼이 아니라 패키지 이름으로 모든 파일에 전한다.
+   */
+  readonly #mutatedPackages = new Set<string>();
+  /** 분석하는 소스에 요청 interceptor를 다룰 수 있는 `interceptors` 접근이 있는지다({@link requestInterceptorsSeen}). */
+  #requestInterceptorsSeen = false;
+  /** 분석하는 소스에 기본 method를 바꿀 수 있는 `defaults` 접근이 있는지다({@link defaultMethodSeen}). */
+  #defaultMethodSeen = false;
   readonly #mutatedThisFields = new Set<ts.Symbol>();
   readonly #mutatedPrototypes = new Set<ts.Symbol>();
   #mutationAnalysisIncomplete = false;
@@ -165,6 +181,7 @@ export class ClientValues {
    */
   constructor(project: NodeProject, includeTests = false, budget: ClientMutationBudget = DEFAULT_CLIENT_MUTATION_BUDGET) {
     this.project = project;
+    this.writes = createWriteIndex(project.checker, () => [...project.files].filter(([path]) => includeTests || !isNodeTestPath(path)).map(([, source]) => source));
     this.#queryWorkLimit = budget.queryWork;
     this.#phaseWorkLimit = Math.max(budget.queryWork, budget.workPerSourceUnit * analyzedSourceUnits(project, includeTests));
     const constructions: ts.NewExpression[] = [];
@@ -212,6 +229,8 @@ export class ClientValues {
           } else this.#indexAssignmentSources(initializer, node.expression, null);
         }
         if (ts.isNewExpression(node)) constructions.push(node);
+        if (readsMember(project.checker, node, 'interceptors') && !continuesOnlyWith(project.checker, node, 'response', true)) this.#requestInterceptorsSeen = true;
+        if (readsMember(project.checker, node, 'defaults') && !continuesOnlyWith(project.checker, node, 'method', false)) this.#defaultMethodSeen = true;
         ts.forEachChild(node, indexAliases);
       };
       indexAliases(source);
@@ -288,6 +307,13 @@ export class ClientValues {
           if (node.expression.name.text === 'assign' && ts.isIdentifier(node.expression.expression) && node.expression.expression.text === 'Object') target = node.arguments[0];
           if (hasInterceptorAccess(node.expression)) target = node.expression.expression;
         }
+        // `const d = axios.defaults; d.baseURL = …`: 통째로 꺼낸 `defaults`는 별칭을 거쳐 바뀔 수 있어 그 클라이언트의 변경으로 센다
+        // (재검토 2차 H7을 재현하다 찾았다: 별칭으로 바꾼 기본 URL·method가 다른 호출에 전해지지 않았다).
+        // 문자열 키의 대괄호 접근(`axios['defaults']`, 상수 키)과 구조 분해(`const { defaults: d } = axios`)로 꺼내도 같다. 예전에는 점
+        // 접근만 봐서 `const d = axios['defaults']; d.method = 'post'` 뒤의 `axios('/users')`를 GET으로 확정했다(재검토 3차 H7).
+        if (isDefaultsAccess(project.checker, node) && takenAsValue(node)) target = node;
+        const destructured = destructuredDefaultsSource(project.checker, node);
+        if (destructured !== undefined) this.markMutated(destructured, true, true, false);
         if (target !== undefined) {
           const value = unwrap(target);
           const access = ts.isPropertyAccessExpression(value) || ts.isElementAccessExpression(value);
@@ -1158,6 +1184,42 @@ export class ClientValues {
     }
   }
 
+  /**
+   * 변경된 값이 패키지의 기본·네임스페이스 가져오기면 그 패키지를 변경된 것으로 적는다.
+   *
+   * @param identifier 변경된 값을 가리키는 식별자
+   */
+  #notePackageMutation(identifier: ts.Identifier): void {
+    const binding = packageBindingOf(this.project.checker, identifier);
+    if (binding !== undefined && (binding.name === 'default' || binding.name === '*')) this.#mutatedPackages.add(binding.module);
+  }
+
+  /**
+   * 패키지의 전역 객체(기본·네임스페이스 가져오기)가 프로젝트 어디선가 바뀌거나 밖으로 흘러갔는지 본다.
+   *
+   * @param module 패키지 이름
+   * @returns 바뀔 수 있으면 true
+   */
+  packageIsMutated(module: string): boolean {
+    return this.#mutatedPackages.has(module);
+  }
+
+  /**
+   * 프로젝트가 요청 interceptor를 등록할 수 있는지다. `interceptors` 속성을 읽는 자리(응답 쪽 `interceptors.response`만 쓰는
+   * 접근은 제외)가 분석하는 소스에 하나라도 있으면 true다. 요청 interceptor는 config를 통째로 바꿔 돌려줄 수 있어
+   * (`(c) => ({ ...c, url: '/other', method: 'post' })`) 변경·유출된 클라이언트의 호출은 URL뿐 아니라 method도 선언대로라고
+   * 볼 수 없다.
+   */
+  get requestInterceptorsSeen(): boolean { return this.#requestInterceptorsSeen; }
+
+  /**
+   * 프로젝트가 axios의 기본 method를 바꿀 수 있는지다(`local.defaults.method = 'post'` 뒤의 `axios('/users')`는 POST다).
+   * `defaults` 속성을 읽는 자리 가운데 `method`가 아닌 이름 있는 속성으로 바로 이어지는 접근(`defaults.baseURL`·
+   * `defaults.headers`)을 뺀 것 — `defaults.method`, 통째로 꺼내거나 넘긴 `defaults`, 구조 분해, 모르는 키 — 이 분석하는 소스에
+   * 하나라도 있으면 true다. 변경·유출된 클라이언트에서 method를 쓰지 않은 호출은 GET으로 확정할 수 없다.
+   */
+  get defaultMethodSeen(): boolean { return this.#defaultMethodSeen; }
+
   /** 속성 접근의 루트 식별자에 붙은 심볼이다. */
   rootSymbol(expression: ts.Expression): ts.Symbol | undefined {
     let node = unwrap(expression);
@@ -1514,13 +1576,22 @@ export class ClientValues {
       const symbol = ts.isIdentifier(node) ? this.rootSymbol(node) : undefined;
       const declaration = symbol?.valueDeclaration ?? symbol?.declarations?.[0];
       const callbackBody = symbol === undefined ? undefined : this.#callableBindingBody(symbol);
-      if (symbol !== undefined && current.projection.length > 0
-        && (declaration === undefined || !ts.isVariableDeclaration(declaration) && !ts.isBindingElement(declaration))) {
-        this.mutated.add(symbol);
-      }
-      if (symbol !== undefined && current.projection.length === 0
+      // 프로젝트 밖(설치된 패키지의 타입 선언)의 변수는 따라갈 초기값이 없으므로 그 심볼 자체를 변경된 것으로 적는다.
+      const externalVariable = declaration !== undefined && ts.isVariableDeclaration(declaration)
+        && this.project.pathOf(declaration.getSourceFile()) === undefined;
+      const memberChanged = symbol !== undefined && current.projection.length > 0
+        && (declaration === undefined || externalVariable || !ts.isVariableDeclaration(declaration) && !ts.isBindingElement(declaration));
+      const wholeChanged = symbol !== undefined && current.projection.length === 0
         && callbackBody === undefined
-        && (!current.contentsMayEscape || !this.#definitelyPrimitive(node as ts.Expression))) this.mutated.add(symbol);
+        && (!current.contentsMayEscape || !this.#definitelyPrimitive(node as ts.Expression));
+      if (symbol !== undefined && (memberChanged || wholeChanged)) {
+        this.mutated.add(symbol);
+        this.#notePackageMutation(node as ts.Identifier);
+      } else if (symbol !== undefined && current.projection.length > 0) {
+        // `const local = require('axios'); local.defaults.baseURL = …`: TS 파일의 `local`은 프로젝트 변수라 위에서 걸리지 않지만,
+        // 바뀌는 것은 다른 파일의 `import axios from 'axios'`와 같은 패키지 전역 객체다.
+        this.#notePackageMutation(node as ts.Identifier);
+      }
       if (ts.isArrowFunction(node) && current.contentsMayEscape) {
         if (ts.isBlock(node.body)) pending.push({ kind: 'capture', node: node.body,
           projection: current.projection, unresolvedIsIncomplete: current.unresolvedIsIncomplete,
@@ -1836,7 +1907,10 @@ export class ClientValues {
     return node !== undefined && ts.isStringLiteralLike(node) ? node.text : undefined;
   }
 
-  /** 객체 속성을 읽는다. 전개·계산된 이름·메서드가 있으면 추측하지 않는다. */
+  /**
+   * 객체 속성을 읽는다. 전개·계산된 이름·메서드가 있으면 추측하지 않는다. `__proto__: 값`은 속성이 아니라 프로토타입을 정하는
+   * 구문이라, 그 객체가 `method` 같은 설정을 물려줄 수 있다 — `null`이 아니면 설정 전체를 모르는 값으로 본다.
+   */
   config(expression: ts.Expression | undefined): ClientConfig {
     if (expression === undefined) return new Map();
     if (this.mutationAnalysisIncomplete) return null;
@@ -1844,7 +1918,9 @@ export class ClientValues {
     if (node === undefined || !ts.isObjectLiteralExpression(node)) return null;
     const properties = new Map<string, ts.Expression>();
     for (const property of node.properties) {
-      if (ts.isPropertyAssignment(property) && (ts.isIdentifier(property.name) || ts.isStringLiteral(property.name))) properties.set(property.name.text, property.initializer);
+      if (ts.isPropertyAssignment(property) && (ts.isIdentifier(property.name) || ts.isStringLiteral(property.name)) && property.name.text === '__proto__') {
+        if (unwrap(property.initializer).kind !== ts.SyntaxKind.NullKeyword) return null;
+      } else if (ts.isPropertyAssignment(property) && (ts.isIdentifier(property.name) || ts.isStringLiteral(property.name))) properties.set(property.name.text, property.initializer);
       else if (ts.isShorthandPropertyAssignment(property)) properties.set(property.name.text, property.name);
       else return null;
     }
@@ -2073,6 +2149,257 @@ function bindingSources(declaration: ts.BindingElement): readonly {
     return ts.isVariableDeclaration(owner) && owner.initializer !== undefined
       ? [{ expression: owner.initializer, projection }] : [];
   }
+}
+
+/**
+ * 노드가 이름이 `name`일 수 있는 속성을 읽는지 본다: `x.name`, `x['name']`, 상수 키 `x[key]`(`const key = 'name' as const`),
+ * 구조 분해 선언 `const { name } = x`와 구조 분해 대입 `({ name: local } = x)`다. 값을 정하지 못한 키는 그 이름일 수 있다
+ * (재검토 2차 H7: 구조 분해 대입과 상수 키로 꺼낸 `interceptors`를 놓쳐 method를 GET으로 확정했다).
+ *
+ * @param checker 타입 검사기
+ * @param node 노드
+ * @param name 속성 이름
+ * @returns 읽을 수 있으면 true
+ */
+function readsMember(checker: ts.TypeChecker, node: ts.Node, name: string): boolean {
+  if (ts.isPropertyAccessExpression(node)) return node.name.text === name;
+  if (ts.isElementAccessExpression(node)) return keyMayBe(checker, node.argumentExpression, name, node.expression);
+  if (ts.isBindingElement(node)) {
+    if (!ts.isObjectBindingPattern(node.parent) || node.dotDotDotToken !== undefined) return false;
+    const key = node.propertyName ?? node.name;
+    return ts.isObjectBindingPattern(key) || ts.isArrayBindingPattern(key) ? false : propertyNameMayBe(checker, key, name);
+  }
+  if (ts.isShorthandPropertyAssignment(node)) return node.name.text === name && isAssignmentPattern(node.parent);
+  return ts.isPropertyAssignment(node) && isAssignmentPattern(node.parent) && propertyNameMayBe(checker, node.name, name);
+}
+
+/**
+ * 속성 이름 노드가 `name`일 수 있는지 본다(계산된 이름은 키 식으로 따진다).
+ *
+ * @param checker 타입 검사기
+ * @param key 속성 이름
+ * @param name 속성 이름
+ * @returns 그럴 수 있으면 true
+ */
+function propertyNameMayBe(checker: ts.TypeChecker, key: ts.PropertyName, name: string): boolean {
+  if (ts.isComputedPropertyName(key)) return keyMayBe(checker, key.expression, name, undefined);
+  const text = staticName(key);
+  return text === undefined || text === name;
+}
+
+/**
+ * 키 식의 값이 `name`일 수 있는지 본다. 리터럴과 리터럴 타입(`const key = 'interceptors' as const`)은 값으로 정하고, 숫자 키는
+ * 아니다. 그 밖의 모르는 키는 수신자 타입에 그 속성이 있거나 타입을 모를 때(`any`)만 그럴 수 있다고 본다.
+ *
+ * @param checker 타입 검사기
+ * @param key 키 식
+ * @param name 속성 이름
+ * @param receiver 수신자 식(구조 분해의 계산된 키처럼 없으면 undefined)
+ * @returns 그럴 수 있으면 true
+ */
+function keyMayBe(checker: ts.TypeChecker, key: ts.Expression, name: string, receiver: ts.Expression | undefined): boolean {
+  const keys = literalKeys(checker, key);
+  if (keys !== undefined) return keys.includes(name);
+  if (receiver === undefined) return true;
+  const type = checker.getTypeAtLocation(receiver);
+  if ((type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0 || type.getProperty(name) !== undefined) return true;
+  // 문자열 인덱스 시그니처로 넓힌 수신자(`const bag: Record<string, any> = axios`)는 어떤 이름이든 가질 수 있다. 예전에는 선언된
+  // 속성만 보아 이 별칭으로 꺼낸 `bag[key]`를 놓쳤다(재검토 5차 H7). 다만 꺼낸 값이 원시값뿐인 사전(`Record<string, string>`)은
+  // `defaults`·`interceptors` 같은 객체를 내줄 수 없다. 그런 조회까지 세면 axios와 무관한 사전 하나가 모든 호출을 미확정으로
+  // 만든다(재검토 6차 H7).
+  const indexed = type.getStringIndexType();
+  return indexed !== undefined && !isPrimitiveOnly(indexed);
+}
+
+/** 객체가 될 수 없는 원시 타입 플래그다. */
+const PRIMITIVE_FLAGS = ts.TypeFlags.StringLike | ts.TypeFlags.NumberLike | ts.TypeFlags.BooleanLike | ts.TypeFlags.BigIntLike
+  | ts.TypeFlags.ESSymbolLike | ts.TypeFlags.Null | ts.TypeFlags.Undefined | ts.TypeFlags.Void | ts.TypeFlags.Never;
+
+/**
+ * 타입이 원시값만 가질 수 있는지 본다(유니언은 모든 갈래가 그래야 한다). `any`·`unknown`·객체·타입 매개변수는 객체일 수 있다.
+ *
+ * @param type 타입
+ * @returns 원시값뿐이면 true
+ */
+function isPrimitiveOnly(type: ts.Type): boolean {
+  return (type.isUnion() ? type.types : [type]).every((part) => (part.flags & PRIMITIVE_FLAGS) !== 0);
+}
+
+/**
+ * 키 식이 가질 수 있는 문자열 값이다(리터럴·리터럴 타입·그 유니언). 숫자 타입은 속성 이름이 아니라 빈 목록이다. 타입 표기로
+ * 넓힌 상수(`const key: string = 'defaults'`)는 타입이 `string`이어도 값은 초기값 하나라서 초기값을 읽는다 — 예전에는 타입만 봐서
+ * 이 키로 꺼낸 `axios[key]`를 `defaults`로 알아보지 못했다(재검토 4차 H7). 초기값으로 정하지 못하면 타입으로 정한다.
+ *
+ * @param checker 타입 검사기
+ * @param key 키 식
+ * @param depth 상수 초기값을 따라간 깊이
+ * @returns 값 목록, 정하지 못하면 undefined
+ */
+function literalKeys(checker: ts.TypeChecker, key: ts.Expression, depth = 0): readonly string[] | undefined {
+  const node = unwrap(key);
+  if (ts.isStringLiteralLike(node)) return [node.text];
+  if (ts.isNumericLiteral(node)) return [];
+  const initializer = ts.isIdentifier(node) && depth < 8 ? constInitializerOf(checker, node) : undefined;
+  // 초기값을 읽지 못한 상수(`const key: 'defaults' = JSON.parse(…)`)는 선언한 타입으로 본다. 예전에는 초기값만 보고 포기해
+  // 리터럴 타입 `'defaults'`인 키를 모르는 키로 넘겼다(재검토 5차 H7).
+  const initial = initializer === undefined ? undefined : literalKeys(checker, initializer, depth + 1);
+  if (initial !== undefined) return initial;
+  // `any` 값은 타입 표기·단언을 거스르지 않고 들어간다: `const key: 'get' = JSON.parse('"defaults"')`의 값은 `defaults`다. 표기가
+  // 검사되지 않은 자리의 리터럴 타입은 믿지 않는다. 예전에는 표기 `'get'`만 보고 `defaults`일 가능성을 지웠다(재검토 6차 H7).
+  if (holdsUncheckedValue(checker, node)) return undefined;
+  const type = checker.getTypeAtLocation(node);
+  const keys: string[] = [];
+  for (const part of type.isUnion() ? type.types : [type]) {
+    if (part.isStringLiteral()) keys.push(part.value);
+    else if ((part.flags & ts.TypeFlags.NumberLike) === 0) return undefined;
+  }
+  return keys;
+}
+
+/**
+ * 키 식의 타입이 검사되지 않은 값(`any`) 위에 적은 표기·단언인지 본다: `any`인 식을 단언한 것(`x as 'get'`)이거나, 초기값이
+ * `any`인 변수(`const key: 'get' = JSON.parse(…)`)를 가리키는 이름이다. 초기값이 없는 선언(`declare const key: 'get'`)과
+ * 타입이 정해진 초기값(`const key: 'get' = pick()`)은 표기를 믿는다.
+ *
+ * @param checker 타입 검사기
+ * @param node 껍질을 벗긴 키 식
+ * @returns 표기를 믿을 수 없으면 true
+ */
+function holdsUncheckedValue(checker: ts.TypeChecker, node: ts.Expression): boolean {
+  if (!ts.isIdentifier(node)) return isAnyValue(checker, node);
+  const declaration = checker.getSymbolAtLocation(node)?.valueDeclaration;
+  if (declaration === undefined || !ts.isVariableDeclaration(declaration) || declaration.initializer === undefined) return false;
+  return isAnyValue(checker, declaration.initializer);
+}
+
+/**
+ * 식이 타입 단언·괄호를 벗기면 `any`인 값인지 본다.
+ *
+ * @param checker 타입 검사기
+ * @param expression 식
+ * @returns `any`면 true
+ */
+function isAnyValue(checker: ts.TypeChecker, expression: ts.Expression): boolean {
+  let inner = expression;
+  while (ts.isParenthesizedExpression(inner) || ts.isAsExpression(inner) || ts.isTypeAssertionExpression(inner) || ts.isSatisfiesExpression(inner) || ts.isNonNullExpression(inner)) inner = inner.expression;
+  return (checker.getTypeAtLocation(inner).flags & ts.TypeFlags.Any) !== 0;
+}
+
+/**
+ * 식별자가 `const`로 선언한 변수면 그 초기값이다(다시 대입할 수 없으므로 값이 그것 하나다).
+ *
+ * @param checker 타입 검사기
+ * @param node 식별자
+ * @returns 초기값, `const` 변수가 아니면 undefined
+ */
+function constInitializerOf(checker: ts.TypeChecker, node: ts.Identifier): ts.Expression | undefined {
+  const declaration = checker.getSymbolAtLocation(node)?.valueDeclaration;
+  if (declaration === undefined || !ts.isVariableDeclaration(declaration) || !ts.isIdentifier(declaration.name)) return undefined;
+  return (declaration.parent.flags & ts.NodeFlags.Const) !== 0 ? declaration.initializer : undefined;
+}
+
+/**
+ * 객체 리터럴이 구조 분해 대입의 대상 자리에 있는지 본다(`({ a: b } = x)`, 중첩 패턴, `for ({ a } of xs)`).
+ *
+ * @param literal 객체 리터럴
+ * @returns 대상 자리면 true
+ */
+function isAssignmentPattern(literal: ts.Node): boolean {
+  let current = literal;
+  for (;;) {
+    const parent = current.parent;
+    if (ts.isParenthesizedExpression(parent) || ts.isArrayLiteralExpression(parent) || ts.isSpreadElement(parent) || ts.isSpreadAssignment(parent)) current = parent;
+    else if (ts.isPropertyAssignment(parent) && parent.initializer === current) current = parent.parent;
+    else if (ts.isBinaryExpression(parent)) {
+      if (parent.operatorToken.kind !== ts.SyntaxKind.EqualsToken || parent.left !== current) return false;
+      // `{ a: { b } = {} }`의 안쪽 `=`는 기본값이라 바깥 패턴으로 더 올라간다.
+      if (!ts.isPropertyAssignment(parent.parent) || parent.parent.initializer !== parent) return true;
+      current = parent;
+    } else return (ts.isForOfStatement(parent) || ts.isForInStatement(parent)) && parent.initializer === current;
+  }
+}
+
+/**
+ * 속성 읽기가 바로 이어지는 접근으로 범위가 좁혀지는지 본다. `only`가 true면 `name`으로만 이어질 때(`interceptors.response`),
+ * false면 `name`이 아닌 것으로만 이어질 때(`defaults.baseURL`) 좁혀진 것이다. 이어지는 접근이 없거나 키를 모르면 좁혀지지 않는다.
+ *
+ * @param checker 타입 검사기
+ * @param node 속성 읽기
+ * @param name 이어지는 속성 이름
+ * @param only `name`으로만 이어지는지(true) `name`을 피해 이어지는지(false)
+ * @returns 좁혀지면 true
+ */
+function continuesOnlyWith(checker: ts.TypeChecker, node: ts.Node, name: string, only: boolean): boolean {
+  if (!ts.isPropertyAccessExpression(node) && !ts.isElementAccessExpression(node)) return false;
+  let parent = node.parent;
+  while (ts.isParenthesizedExpression(parent) || ts.isNonNullExpression(parent) || ts.isAsExpression(parent)) parent = parent.parent;
+  const keys = ts.isPropertyAccessExpression(parent) ? [parent.name.text]
+    : ts.isElementAccessExpression(parent) && unwrap(parent.expression) === unwrap(node as ts.Expression) ? literalKeys(checker, parent.argumentExpression) : undefined;
+  if (keys === undefined) return false;
+  return only ? keys.length > 0 && keys.every((key) => key === name) : !keys.includes(name);
+}
+
+/**
+ * 노드가 `defaults` 속성 접근인지 본다: `x.defaults`, 그리고 키 값이 `defaults`로 정해지는 `x['defaults']`·`x[key]`다. 값을
+ * 정하지 못한 키(`let key: string`, 매개변수)는 수신자에 `defaults`가 있을 수 있으면 그럴 수 있다고 본다. 다만 바로 부르는 자리
+ * (`api[method]('/users')`)는 메서드를 고르는 것이라 `defaults`를 꺼내는 것이 아니다.
+ *
+ * @param checker 타입 검사기
+ * @param node 노드
+ * @returns 맞거나 그럴 수 있으면 true
+ */
+function isDefaultsAccess(checker: ts.TypeChecker, node: ts.Node): node is ts.PropertyAccessExpression | ts.ElementAccessExpression {
+  if (ts.isPropertyAccessExpression(node)) return node.name.text === 'defaults';
+  if (!ts.isElementAccessExpression(node)) return false;
+  const keys = literalKeys(checker, node.argumentExpression);
+  if (keys !== undefined) return keys.includes('defaults');
+  return !isCalled(node) && keyMayBe(checker, node.argumentExpression, 'defaults', node.expression);
+}
+
+/**
+ * 식이 (괄호·단언을 벗기면) 호출의 대상 자리에 있는지 본다.
+ *
+ * @param node 식
+ * @returns 바로 부르면 true
+ */
+function isCalled(node: ts.Expression): boolean {
+  let current: ts.Node = node;
+  while (ts.isParenthesizedExpression(current.parent) || ts.isNonNullExpression(current.parent) || ts.isAsExpression(current.parent)) current = current.parent;
+  return ts.isCallExpression(current.parent) && current.parent.expression === current;
+}
+
+/**
+ * 구조 분해로 `defaults`를 통째로 꺼내는 자리면 그 원본 식이다: `const { defaults: d } = axios`, `({ defaults: d } = axios)`.
+ * 안쪽 패턴으로 더 좁혀 꺼내는 것(`{ defaults: { baseURL } }`)은 통째로 꺼내는 것이 아니다.
+ *
+ * @param checker 타입 검사기
+ * @param node 노드
+ * @returns 원본 식, 그런 자리가 아니면 undefined
+ */
+function destructuredDefaultsSource(checker: ts.TypeChecker, node: ts.Node): ts.Expression | undefined {
+  if (ts.isBindingElement(node)) {
+    const declaration = node.parent.parent;
+    if (!ts.isIdentifier(node.name) || !ts.isVariableDeclaration(declaration) || !readsMember(checker, node, 'defaults')) return undefined;
+    return declaration.initializer;
+  }
+  if (!ts.isPropertyAssignment(node) && !ts.isShorthandPropertyAssignment(node)) return undefined;
+  const assignment = node.parent.parent;
+  if (!ts.isBinaryExpression(assignment) || assignment.operatorToken.kind !== ts.SyntaxKind.EqualsToken || assignment.left !== node.parent) return undefined;
+  if (ts.isPropertyAssignment(node) && ts.isObjectLiteralExpression(unwrap(node.initializer))) return undefined;
+  return readsMember(checker, node, 'defaults') ? assignment.right : undefined;
+}
+
+/**
+ * 속성 접근의 값이 더 좁은 속성으로 이어지지 않고 통째로 쓰이는지 본다(별칭에 담기, 인자로 넘기기).
+ *
+ * @param node 속성 접근
+ * @returns 통째로 쓰이면 true
+ */
+function takenAsValue(node: ts.PropertyAccessExpression | ts.ElementAccessExpression): boolean {
+  let current: ts.Node = node;
+  while (ts.isParenthesizedExpression(current.parent) || ts.isNonNullExpression(current.parent) || ts.isAsExpression(current.parent)) current = current.parent;
+  const parent = current.parent;
+  return !((ts.isPropertyAccessExpression(parent) || ts.isElementAccessExpression(parent)) && parent.expression === current);
 }
 
 /** 소스 trivia에 영향받지 않고 interceptor 속성 접근 사슬을 찾는다. */

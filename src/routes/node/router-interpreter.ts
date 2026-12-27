@@ -11,7 +11,13 @@
  *   본문을 걷는다(매개변수 → 호출 인자 바인딩, 깊이 상한). 같은 호출·프레임은 한 번만 걷는다. 본문에 라우터 문법이 없는 함수는
  *   걷지 않는다 — 인자로 라우터를 넘기는데 걷지 않은 호출(받은 라우터를 다른 도우미에 넘기기만 하는 함수, 풀지 못한 프로젝트 쪽 함수)은
  *   그 아래 등록이 빠질 수 있으므로 호출 자리 수를 센다(`unfollowedRouterCalls`, 패키지·lib 함수는 세지 않는다).
- * - if·switch·반복문·catch·`?:`·`&&`·`||`·`??` 아래의 사건은 조건부로 표시한다.
+ * - if·switch·반복문·catch·`?:`·`&&`·`||`·`??` 아래의 사건은 조건부로 표시한다. 조건 없는 `return`·`throw`·`break`·`continue` 뒤의
+ *   문장은 실행되지 않으므로 걷지 않고, 조건부로 빠져나갈 수 있는 문장(`if (!enabled) return;`) 뒤의 사건은 조건부다.
+ * - 수신자 식이 여러 대상 중 하나로 풀리면(`?:`·`||`·`??`의 갈래, 다시 대입되는 변수의 후보 값, return이 여러 개인 함수) 그 대상에
+ *   대한 사건은 조건부다. 다시 대입되는 변수를 초기값 하나로 접지 않는다.
+ * - 매개변수는 호출 인자에 자리대로 묶는다. TypeScript의 `this` 의사 매개변수는 자리를 차지하지 않고, 전개 인자(`...args`)부터
+ *   뒤와 나머지 매개변수는 묶지 않는다. 구조 분해 매개변수(`{ app }`)는 인자의 객체 리터럴 속성으로 묶는다. 라우터를 담은 인자를
+ *   묶지 못하면 그 아래 등록이 빠질 수 있어 호출 자리를 센다(`unboundRouterArguments`).
  * - 어느 프레임에서도 걷지 않은 함수 중 라우터 문법이 있는 것은 마지막에 독립 프레임으로 걷는다(프로젝트 밖에서 부르는
  *   `export default function (app: Hono)` 등). 이 사건들은 타임라인 뿌리가 달라 순서를 증명하지 않는다.
  */
@@ -19,6 +25,7 @@
 import ts from 'typescript';
 
 import { createBoundedResolutionHost, resolveProgramModule } from '../../graph/program.ts';
+import { createWriteIndex, isThisParameter, type WriteIndex } from '../../scan/write-index.ts';
 import { resolveHandler } from './handler-ref.ts';
 import type { NodeProject } from './node-project.ts';
 import {
@@ -32,7 +39,7 @@ import {
   type RouterInstance,
   type RouterTarget,
 } from './router-model.ts';
-import { enclosingFunction, packageBindingOf, requireBinding, resolveAlias, symbolAt, unwrap } from './symbols.ts';
+import { enclosingFunction, packageBindingOf, requireBinding, resolveAlias, symbolAt, unwrap, valueSymbolAt } from './symbols.ts';
 import {
   booleanOption,
   declarationValue,
@@ -116,7 +123,22 @@ export interface InterpretationResult {
   readonly truncatedCalls: number;
   /** 라우터를 인자로 넘기지만 본문에 라우터 문법이 없어 걷지 않은 프로젝트 함수 호출 자리 수 */
   readonly unfollowedRouterCalls: number;
+  /** 라우터를 담은 인자를 함수의 매개변수에 묶지 못한 호출 자리 수(전개 인자·나머지 매개변수·풀지 못한 구조 분해) */
+  readonly unboundRouterArguments: number;
+  /** 인자를 라우터로 풀지 못한 (타입 주석 없는) 매개변수에 경로와 핸들러를 등록하는 모양의 호출 자리 수 */
+  readonly unresolvedParameterRoutes: number;
+  /** 따라가지 못하는 쓰기를 거친 라우터 참조 수 */
+  readonly unfollowedWriteRouters: number;
 }
+
+/** 문장을 걸은 뒤 제어가 어디로 가는지다. */
+type Completion =
+  /** 다음 문장으로 이어진다 */
+  | 'continues'
+  /** 경우에 따라 감싼 문장 목록을 빠져나간다(조건부 `return` 등): 뒤 문장은 조건부다 */
+  | 'may-exit'
+  /** 언제나 빠져나간다(`return`·`throw`·`break`·`continue`): 뒤 문장은 실행되지 않는다 */
+  | 'exits';
 
 /**
  * 프로젝트를 해석한다.
@@ -141,6 +163,7 @@ export function interpretProject(project: NodeProject, adapters: readonly Framew
 class RouterInterpreter implements InterpreterContext {
   readonly project: NodeProject;
   readonly checker: ts.TypeChecker;
+  readonly writes: WriteIndex;
   private readonly adapters: readonly FrameworkAdapter[];
   private readonly memberNames: ReadonlySet<string>;
   private readonly moduleFrames = new Map<ts.SourceFile, Frame>();
@@ -148,6 +171,13 @@ class RouterInterpreter implements InterpreterContext {
   private readonly events: RouterEvent[] = [];
   private readonly targetCache = new Map<ts.Node, Map<string, readonly RouterTarget[]>>();
   private readonly resolving = new Set<string>();
+  /**
+   * 지금 풀고 있는 라우터 대상에 "값을 정하지 못한 속성"이 섞였는지다. 바뀔 수 있는 속성(`alias.r = b` 뒤의 `box.r`)을 읽으면
+   * 선다. 대상 목록은 변수 초기값·대입·인자를 거치며 옮겨지므로, 목록과 따로 이 표시를 함께 옮긴다.
+   */
+  private unknownTarget = false;
+  /** 대상 캐시의 항목 중 모르는 값이 섞인 것(식 → 프레임 id)이다. */
+  private readonly unknownTargetCache = new Map<ts.Node, Set<string>>();
   private readonly callFrames = new Map<string, Frame>();
   private readonly interpretedFunctions = new Set<ts.Node>();
   private readonly activeFunctions = new Set<ts.Node>();
@@ -162,6 +192,14 @@ class RouterInterpreter implements InterpreterContext {
   private truncatedCalls = 0;
   /** 라우터를 인자로 넘기지만 걷지 않은 프로젝트 함수 호출 자리(여러 프레임에서 만나도 한 번 센다) */
   private readonly unfollowedRouterCalls = new Set<ts.Node>();
+  /** 라우터를 담은 인자를 매개변수에 묶지 못한 호출 자리 */
+  private readonly unboundRouterArguments = new Set<ts.Node>();
+  /** 인자를 라우터로 풀지 못한 매개변수에 대한 라우트 등록 모양의 호출 자리 */
+  private readonly unresolvedParameterRoutes = new Set<ts.Node>();
+  /** 따라가지 못하는 쓰기(구조 분해·반복문 대상·복합 대입·별칭을 통한 속성 쓰기)를 거친 라우터 참조 자리(선언 또는 등록 호출) */
+  private readonly unfollowedWriteRouters = new Set<ts.Node>();
+  /** 파일별 식별자 글자 → 나온 횟수(참조 없는 함수 선언을 가리는 데 쓴다) */
+  private readonly identifierCounts = new Map<ts.SourceFile, Map<string, number>>();
 
   /** 해석 대상 파일인지(테스트 소스 제외 등) */
   private readonly includeFile: (path: string) => boolean;
@@ -176,6 +214,8 @@ class RouterInterpreter implements InterpreterContext {
     this.checker = project.checker;
     this.adapters = adapters;
     this.includeFile = includeFile;
+    // 해석하지 않는 파일(테스트 소스)의 쓰기는 실행되는 앱의 값을 바꾸지 않으므로 색인에 넣지 않는다.
+    this.writes = createWriteIndex(project.checker, () => [...project.files].filter(([path]) => includeFile(path)).map(([, sourceFile]) => sourceFile));
     this.memberNames = new Set(adapters.flatMap((adapter) => [...adapter.memberNames]));
   }
 
@@ -190,7 +230,7 @@ class RouterInterpreter implements InterpreterContext {
    * @returns 결과
    */
   result(): InterpretationResult {
-    return { instances: [...this.instances.values()], events: this.events, truncatedCalls: this.truncatedCalls, unfollowedRouterCalls: this.unfollowedRouterCalls.size };
+    return { instances: [...this.instances.values()], events: this.events, truncatedCalls: this.truncatedCalls, unfollowedRouterCalls: this.unfollowedRouterCalls.size, unboundRouterArguments: this.unboundRouterArguments.size, unresolvedParameterRoutes: this.unresolvedParameterRoutes.size, unfollowedWriteRouters: this.unfollowedWriteRouters.size };
   }
 
   /**
@@ -212,13 +252,42 @@ class RouterInterpreter implements InterpreterContext {
       if (isWalkableFunction(node) && !this.interpretedFunctions.has(node) && this.hasRouterSyntax(node)) {
         const path = this.project.pathOf(sourceFile) ?? sourceFile.fileName;
         const root = `standalone:${path}:${node.getStart(sourceFile)}`;
-        const frame = this.newFrame({ id: root, root, timeline: [], parent: this.moduleFrame(sourceFile), functionNode: node, bindings: new Map(), conditional: false, depth: 1 });
+        // 조건 아래에서 정의한 함수(`if (flag) { exports.setup = (app) => … }`)는 정의 자체가 조건부다. 내보내지도 참조하지도 않는
+        // 함수 선언은 프로젝트 밖에서도 부를 수 없으니, 그 등록을 선언으로 내지 않는다.
+        const conditional = isDefinedUnderCondition(node) || this.isUnreferencedFunction(node, sourceFile);
+        const frame = this.newFrame({ id: root, root, timeline: [], parent: this.moduleFrame(sourceFile), functionNode: node, bindings: new Map(), conditional, depth: 1 });
         this.interpretedFunctions.add(node);
         this.walkFunctionBody(node, frame);
       }
       ts.forEachChild(node, visit);
     };
     visit(sourceFile);
+  }
+
+  /**
+   * 함수 선언이 내보내지지 않았고 같은 파일에서 이름이 한 번(선언 자신)만 나오는지 본다. 그런 함수는 어디서도 부를 수 없다.
+   *
+   * @param node 함수
+   * @param sourceFile 소스
+   * @returns 참조 없는 함수 선언이면 true
+   */
+  private isUnreferencedFunction(node: ts.SignatureDeclaration, sourceFile: ts.SourceFile): boolean {
+    if (!ts.isFunctionDeclaration(node) || node.name === undefined) return false;
+    if ((ts.getCombinedModifierFlags(node) & ts.ModifierFlags.Export) !== 0) return false;
+    // 스크립트 파일(모듈 구문 없음)의 최상위 함수는 전역이라 다른 파일에서 부를 수 있다.
+    if (ts.isSourceFile(node.parent) && !ts.isExternalModule(sourceFile) && (sourceFile as { commonJsModuleIndicator?: ts.Node }).commonJsModuleIndicator === undefined) return false;
+    let counts = this.identifierCounts.get(sourceFile);
+    if (counts === undefined) {
+      counts = new Map();
+      const tally = counts;
+      const visit = (child: ts.Node): void => {
+        if (ts.isIdentifier(child)) tally.set(child.text, (tally.get(child.text) ?? 0) + 1);
+        ts.forEachChild(child, visit);
+      };
+      visit(sourceFile);
+      this.identifierCounts.set(sourceFile, counts);
+    }
+    return counts.get(node.name.text) === 1;
   }
 
   /**
@@ -270,7 +339,7 @@ class RouterInterpreter implements InterpreterContext {
 
   /** @inheritdoc */
   resolveHandler(expression: ts.Expression, frame: Frame, nextParameterIndex: number, call: ts.Node): HandlerInfo {
-    return resolveHandler(this.project, expression, frame, nextParameterIndex, call);
+    return resolveHandler({ checker: this.checker, pathOf: (sourceFile) => this.project.pathOf(sourceFile), writes: this.writes }, expression, frame, nextParameterIndex, call);
   }
 
   /** @inheritdoc */
@@ -313,8 +382,10 @@ class RouterInterpreter implements InterpreterContext {
       return exported === undefined ? undefined : this.functionOf(unwrap(exported.expression), exported.frame, depth + 1);
     }
     if (!ts.isIdentifier(node) && !ts.isPropertyAccessExpression(node)) return undefined;
-    const symbol = symbolAt(this.checker, ts.isIdentifier(node) ? node : node.name);
+    const symbol = ts.isIdentifier(node) ? valueSymbolAt(this.checker, node) : symbolAt(this.checker, node.name);
     if (symbol === undefined) return undefined;
+    // 다시 대입되는 함수 이름(`register = other`)·매개변수는 호출 시점에 어느 함수인지 모른다.
+    if (this.writes.isReassigned(symbol) && this.writes.soleAssignment(symbol, node) === undefined) return undefined;
     const binding = findBinding(frame, symbol);
     if (binding?.expression !== undefined) return this.functionOf(unwrap(binding.expression), binding.frame, depth + 1);
     const declaration = resolveAlias(this.checker, symbol).valueDeclaration;
@@ -323,7 +394,7 @@ class RouterInterpreter implements InterpreterContext {
       const definition = frameForDeclaration(this, declaration, frame) ?? this.moduleFrame(declaration.getSourceFile());
       return { node: declaration, frame: definition };
     }
-    const value = declarationValue(this, declaration, frame);
+    const value = declarationValue(this, declaration, frame, node);
     return value === undefined ? undefined : this.functionOf(unwrap(value.expression), value.frame, depth + 1);
   }
 
@@ -344,11 +415,21 @@ class RouterInterpreter implements InterpreterContext {
     const node = unwrap(expression);
     let byFrame = this.targetCache.get(node);
     const cached = byFrame?.get(frame.id);
-    if (cached !== undefined) return cached;
+    if (cached !== undefined) {
+      if (this.unknownTargetCache.get(node)?.has(frame.id) === true) this.unknownTarget = true;
+      return cached;
+    }
     const key = `${frame.id}\u0000${node.pos}:${node.end}:${node.getSourceFile().fileName}`;
     if (this.resolving.has(key)) return [];
     this.resolving.add(key);
+    const outer = this.unknownTarget;
+    this.unknownTarget = false;
     const targets = this.computeTargets(node, frame);
+    if (this.unknownTarget) {
+      const frames = this.unknownTargetCache.get(node) ?? new Set<string>();
+      this.unknownTargetCache.set(node, frames.add(frame.id));
+    }
+    this.unknownTarget ||= outer;
     this.resolving.delete(key);
     if (byFrame === undefined) {
       byFrame = new Map();
@@ -370,8 +451,50 @@ class RouterInterpreter implements InterpreterContext {
     if (ts.isNewExpression(node)) return this.creationTargets(node, frame);
     if (ts.isCallExpression(node)) return this.callTargets(node, frame);
     if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) return this.memberTargets(node, frame);
-    if (ts.isConditionalExpression(node)) return [...this.resolveTargets(node.whenTrue, frame), ...this.resolveTargets(node.whenFalse, frame)];
+    if (ts.isConditionalExpression(node)) return this.choiceTargets([node.whenTrue, node.whenFalse], frame);
+    if (ts.isBinaryExpression(node)) return this.binaryTargets(node, frame);
     return [];
+  }
+
+  /**
+   * 여러 갈래 중 하나가 값이 되는 식의 대상이다: 갈래마다의 대상을 합친 **조건부** 후보다. 한 갈래는 라우터로 풀었는데 다른
+   * 갈래의 값을 풀지 못했으면(`false ? a : routers[0]`) 후보 목록이 실제 라우터를 모두 담지 못한 것이므로 "정하지 못함"을 남긴다
+   * ({@link noteUnreadCandidates}).
+   *
+   * @param branches 갈래 식
+   * @param frame 프레임
+   * @returns 조건부 대상 목록
+   */
+  private choiceTargets(branches: readonly ts.Expression[], frame: Frame): readonly RouterTarget[] {
+    const resolved = branches.map((branch) => ({ expression: branch, targets: this.resolveTargets(branch, frame) }));
+    this.noteUnreadCandidates(resolved);
+    return conditionalTargets(resolved.flatMap((entry) => entry.targets));
+  }
+
+  /**
+   * 후보 가운데 일부만 라우터로 풀었으면 "정하지 못함"을 남긴다. 풀지 못한 후보(`routers[0]`, 호출 결과, 매개변수)는 앱의 어느
+   * 라우터든 될 수 있으므로, 푼 후보의 경로만 범위로 삼으면 실제 라우터의 경로가 범위 밖에 남는다. 예전에는 푼 후보만 범위에
+   * 넣어 `let { r } = false ? { r: a } : { r: routers[0] }`의 실제 `/b/ping`이 빠졌다(재검토 6차 H3). 라우터가 아님이 보이는
+   * 값(`null`·`undefined`·리터럴)과 모든 후보를 풀지 못한 경우는 그대로 둔다.
+   *
+   * @param candidates 후보 식과 그 대상
+   */
+  private noteUnreadCandidates(candidates: readonly { readonly expression: ts.Expression; readonly targets: readonly RouterTarget[] }[]): void {
+    if (hasUnreadCandidate(this.checker, candidates)) this.unknownTarget = true;
+  }
+
+  /**
+   * 이항 식의 대상: `a || b`·`a ?? b`는 두 피연산자, `a && b`는 오른쪽이 조건부 후보다. 쉼표 식은 오른쪽 값이다.
+   *
+   * @param node 이항 식
+   * @param frame 프레임
+   * @returns 대상 목록
+   */
+  private binaryTargets(node: ts.BinaryExpression, frame: Frame): readonly RouterTarget[] {
+    const kind = node.operatorToken.kind;
+    if (kind === ts.SyntaxKind.CommaToken) return this.resolveTargets(node.right, frame);
+    if (kind === ts.SyntaxKind.BarBarToken || kind === ts.SyntaxKind.QuestionQuestionToken) return this.choiceTargets([node.left, node.right], frame);
+    return kind === ts.SyntaxKind.AmpersandAmpersandToken ? conditionalTargets(this.resolveTargets(node.right, frame)) : [];
   }
 
   /**
@@ -382,8 +505,8 @@ class RouterInterpreter implements InterpreterContext {
    * @returns 대상 목록
    */
   private identifierTargets(node: ts.Identifier, frame: Frame): readonly RouterTarget[] {
-    const symbol = symbolAt(this.checker, node);
-    return symbol === undefined ? [] : this.symbolTargets(symbol, frame);
+    const symbol = valueSymbolAt(this.checker, node);
+    return symbol === undefined ? [] : this.symbolTargets(symbol, frame, node);
   }
 
   /**
@@ -391,18 +514,163 @@ class RouterInterpreter implements InterpreterContext {
    *
    * @param symbol 심볼
    * @param frame 프레임
+   * @param read 값을 읽는 자리(한 번만 대입한 변수의 실행 순서를 본다)
    * @returns 대상 목록
    */
-  private symbolTargets(symbol: ts.Symbol, frame: Frame): readonly RouterTarget[] {
+  private symbolTargets(symbol: ts.Symbol, frame: Frame, read: ts.Node): readonly RouterTarget[] {
     const binding = findBinding(frame, symbol);
-    if (binding !== undefined) return this.bindingTargets(binding);
     const resolved = resolveAlias(this.checker, symbol);
     const declaration = resolved.valueDeclaration ?? resolved.declarations?.[0];
-    if (declaration === undefined) return [];
+    if (this.writes.isReassigned(symbol) && this.writes.soleAssignment(symbol, read) === undefined) return this.reassignedTargets(symbol, binding, declaration, frame);
+    if (binding === undefined) return declaration === undefined ? [] : this.declaredTargets(declaration, frame, read);
+    const bound = this.bindingTargets(binding);
+    // 인자를 라우터로 풀지 못했어도(`helper(routers[0])`) 타입 주석이 라우터인 매개변수면 붙는 위치를 모르는 라우터로 본다 — 그 위의
+    // 등록을 조용히 버리지 않고 base 앵커 사실로 남긴다.
+    if (bound.length > 0 || binding.expression === undefined || declaration === undefined || !ts.isParameter(declaration)) return bound;
+    return this.opaqueTargets(declaration);
+  }
+
+  /**
+   * 선언이 가리키는 대상: 모듈 기본 내보내기, 타입 주석으로만 아는 매개변수, 선언의 값 식.
+   *
+   * @param declaration 선언
+   * @param frame 프레임
+   * @param read 값을 읽는 자리
+   * @returns 대상 목록
+   */
+  private declaredTargets(declaration: ts.Declaration, frame: Frame, read: ts.Node): readonly RouterTarget[] {
     if (ts.isSourceFile(declaration)) return this.moduleDefaultTargets(declaration);
     if (ts.isParameter(declaration)) return this.opaqueTargets(declaration);
-    const value = declarationValue(this, declaration, frame);
-    return value === undefined ? [] : this.resolveTargets(value.expression, value.frame);
+    if (ts.isBindingElement(declaration)) return this.destructuredTargets(declaration, frame);
+    const value = declarationValue(this, declaration, frame, read);
+    return value === undefined ? this.unreachedInitialTargets(declaration, frame, read) : this.resolveTargets(value.expression, value.frame);
+  }
+
+  /**
+   * 초기값을 거쳤는지 증명하지 못한 `var`(`if (flag) { var r = app; } r.get('/x', h)`)의 대상이다. 그 자리의 값은 초기값이거나
+   * 아직 `undefined`이므로 초기값의 라우터를 **조건부** 후보로 돌려준다. 예전에는 후보를 버려 그 위의 등록이 선언도 한계도 없이
+   * 사라졌다(재검토 4차 H2).
+   *
+   * @param declaration 선언
+   * @param frame 프레임
+   * @param read 값을 읽는 자리
+   * @returns 조건부 대상 목록(해당하지 않으면 빈 목록)
+   */
+  private unreachedInitialTargets(declaration: ts.Declaration, frame: Frame, read: ts.Node): readonly RouterTarget[] {
+    if (!ts.isVariableDeclaration(declaration) || declaration.initializer === undefined || this.writes.initializerReaches(declaration, read)) return [];
+    const evaluation = frameForDeclaration(this, declaration, frame);
+    return evaluation === undefined ? [] : conditionalTargets(this.resolveTargets(declaration.initializer, evaluation));
+  }
+
+  /**
+   * 변수 선언의 객체 구조 분해 원소(`const { r } = box`)가 가리키는 대상이다. 원본 객체의 그 속성을 읽는 것과 같다. 속성이
+   * 바뀔 수 있으면 조회가 "정하지 못함"을 알려 그 위의 등록이 범위 없는 한계가 된다.
+   *
+   * 원소에 기본값이 있으면(`{ r = a }`) 속성이 없을 때는 기본값이 값이고, 속성이 있어도 그 값이 `undefined`일 수 있으므로 속성의
+   * 값과 기본값이 모두 **조건부** 후보다. 예전에는 기본값을 보지 않아 `let { r = a } = { r: false ? b : undefined }`의 실제 라우터
+   * `a`가 후보에서 빠졌다(재검토 4차 H3).
+   *
+   * 원본이 갈래로 고른 값이면(`false ? {} : { r: b }`, `box ?? { r: b }`) 갈래마다 따로 읽어 후보를 합친다: 어느 갈래가 값인지
+   * 정하지 않으므로 모두 조건부다. 예전에는 갈래로 고른 원본을 읽지 못한 것으로만 보고 기본값 `a` 하나를 후보로 삼아, 실제 라우터
+   * `b`의 경로가 범위에서 빠졌다(재검토 5차 H3).
+   *
+   * @param element 구조 분해 원소
+   * @param frame 프레임
+   * @returns 대상 목록
+   */
+  private destructuredTargets(element: ts.BindingElement, frame: Frame): readonly RouterTarget[] {
+    const pattern = element.parent;
+    const declaration = pattern.parent;
+    const key = element.propertyName ?? element.name;
+    if (!ts.isObjectBindingPattern(pattern) || !ts.isVariableDeclaration(declaration) || declaration.initializer === undefined) return [];
+    if (element.dotDotDotToken !== undefined || !(ts.isIdentifier(key) || ts.isStringLiteralLike(key))) return [];
+    const evaluation = frameForDeclaration(this, declaration, frame);
+    if (evaluation === undefined) return [];
+    const fallback = element.initializer === undefined ? [] : this.resolveTargets(element.initializer, evaluation);
+    const branches = choiceBranches(declaration.initializer, 0);
+    const unread = { found: false };
+    if (branches.length === 1) {
+      const targets = this.propertyTargets(declaration.initializer, key.text, fallback, evaluation, unread);
+      if (unread.found && targets.length > 0) this.unknownTarget = true;
+      return targets;
+    }
+    const candidates = new Set<RouterTarget>();
+    for (const branch of branches) for (const target of this.propertyTargets(branch, key.text, fallback, evaluation, unread)) candidates.add(target);
+    // 속성을 찾고도 그 값을 라우터로 풀지 못한 갈래가 있으면(`{ r: routers[0] }`) 다른 갈래의 후보만으로는 모자란다(재검토 6차 H3).
+    if (unread.found && candidates.size > 0) this.unknownTarget = true;
+    return conditionalTargets([...candidates]);
+  }
+
+  /**
+   * 원본 객체 하나에서 구조 분해 원소가 받는 대상이다({@link destructuredTargets}의 한 갈래).
+   *
+   * @param source 원본 객체 식
+   * @param name 속성 이름
+   * @param fallback 원소 기본값의 대상(없으면 빈 목록)
+   * @param frame 원본을 평가할 프레임
+   * @param unread 속성을 찾고도 그 값을 라우터로 풀지 못했으면 `found`를 켠다(라우터가 아님이 보이는 값은 제외)
+   * @returns 대상 목록
+   */
+  private propertyTargets(source: ts.Expression, name: string, fallback: readonly RouterTarget[], frame: Frame, unread: { found: boolean }): readonly RouterTarget[] {
+    const lookup = lookupProperty(this, source, name, frame);
+    if (lookup.kind === 'absent') return fallback;
+    // 원본의 속성을 읽지 못했으면 기본값만으로는 후보가 모자란다. 기본값을 후보로 돌려주더라도 "정하지 못함"은 따로 남겨야 그 위의
+    // 등록이 범위 없는 한계가 된다(재검토 5차 H3). 기본값이 없을 때도 같다: 후보가 없다고 등록을 조용히 버리지 않는다.
+    if (lookup.kind === 'unknown') this.unknownTarget = true;
+    const found = lookup.kind === 'found' ? this.resolveTargets(lookup.expression, lookup.frame) : [];
+    if (lookup.kind === 'found' && found.length === 0 && !isPlainlyNotRouter(this.checker, lookup.expression)) unread.found = true;
+    // 속성의 값이 조건 없이 라우터면 `undefined`가 아니므로 기본값은 쓰이지 않는다.
+    if (fallback.length === 0 || (found.length > 0 && found.every((target) => target.conditional !== true))) return found;
+    return conditionalTargets([...new Set([...found, ...fallback])]);
+  }
+
+  /**
+   * 속성 조회가 값을 정하지 못했음을 적는다({@link ValueEnvironment.noteUnsettledProperty}).
+   */
+  noteUnsettledProperty(): void {
+    this.unknownTarget = true;
+  }
+
+  /**
+   * 다시 대입되는 변수·매개변수의 대상이다. 사용 지점에 어느 값이 들어 있는지 증명하지 않으므로 초기값(매개변수는 호출 인자)과
+   * 단순 대입의 우변을 모두 **조건부** 후보로 돌려준다 — 그 위의 등록은 선언이 아니라 `route-coverage:` 범위가 된다.
+   *
+   * @param symbol 심볼
+   * @param binding 매개변수 바인딩(있으면)
+   * @param declaration 선언
+   * @param frame 프레임
+   * @returns 조건부 대상 목록
+   */
+  private reassignedTargets(symbol: ts.Symbol, binding: Binding | undefined, declaration: ts.Declaration | undefined, frame: Frame): readonly RouterTarget[] {
+    const candidates: RouterTarget[] = [];
+    // 구조 분해로 선언한 변수(`let { r } = { r: a }`)의 초기값도 후보다. 예전에는 초기값을 빼고 대입한 값만 후보로 삼아,
+    // `if (false) r = b` 뒤의 등록이 실제 라우터 `a`의 경로를 범위에서 빠뜨렸다(재검토 3차 H3). 초기값을 풀지 못하면(배열 패턴,
+    // 매개변수 패턴) 후보 목록이 실제 값을 모두 담지 못한 것이다.
+    let unreadInitial = false;
+    // 초기값·대입값 가운데 라우터로 풀지 못한 것이 있으면(`let r = a; if (flag) r = routers[0]`) 푼 후보만으로는 모자란다(재검토 6차 H3).
+    const sources: { expression: ts.Expression; targets: readonly RouterTarget[] }[] = [];
+    if (binding !== undefined) candidates.push(...this.bindingTargets(binding));
+    else if (declaration !== undefined && ts.isParameter(declaration)) candidates.push(...this.opaqueTargets(declaration));
+    else if (declaration !== undefined && ts.isBindingElement(declaration)) {
+      const initial = this.destructuredTargets(declaration, frame);
+      candidates.push(...initial);
+      unreadInitial = initial.length === 0;
+    } else if (declaration !== undefined && ts.isVariableDeclaration(declaration) && declaration.initializer !== undefined) {
+      const evaluation = frameForDeclaration(this, declaration, frame);
+      if (evaluation !== undefined) sources.push({ expression: declaration.initializer, targets: this.resolveTargets(declaration.initializer, evaluation) });
+    }
+    const writes = this.writes.writes(symbol);
+    for (const assignment of writes?.assignments ?? []) {
+      const evaluation = frameForDeclaration(this, assignment, frame);
+      if (evaluation !== undefined) sources.push({ expression: assignment.right, targets: this.resolveTargets(assignment.right, evaluation) });
+    }
+    candidates.push(...sources.flatMap((source) => source.targets));
+    // 읽는 자리(등록 호출)가 "정하지 못함"을 범위 없는 한계로 남긴다. 값을 정하지 못한 속성(`r = box.r`)이 이미 남긴 표시와 겹쳐도 한 번이다.
+    if (candidates.length > 0 && sources.some((source) => source.targets.length === 0 && !isPlainlyNotRouter(this.checker, source.expression))) this.unknownTarget = true;
+    // 구조 분해 대입(`[r] = [b]`)·반복문 대상·복합 대입은 우변을 따라가지 않는다. 후보 목록이 실제 값을 모두 담지 못하므로,
+    // 아는 후보의 경로만 범위로 삼으면 나머지 라우터의 실제 경로가 오류로 남는다. 범위 없는 한계로 알린다.
+    if ((writes?.plain === false || unreadInitial) && candidates.length > 0 && declaration !== undefined) this.unfollowedWriteRouters.add(declaration);
+    return conditionalTargets([...new Set(candidates)]);
   }
 
   /**
@@ -463,7 +731,12 @@ class RouterInterpreter implements InterpreterContext {
     const member = memberNameOf(node.expression);
     if (member !== undefined) {
       const receivers = this.resolveTargets(receiverOf(node.expression)!, frame);
-      if (receivers.length > 0) return receivers.flatMap((receiver) => this.adapterOf(receiver).chain(receiver, member, node, frame, this));
+      if (receivers.length > 0) {
+        return receivers.flatMap((receiver) => {
+          const chained = this.adapterOf(receiver).chain(receiver, member, node, frame, this);
+          return receiver.conditional === true ? conditionalTargets(chained) : chained;
+        });
+      }
     }
     const fn = this.functionOf(unwrap(node.expression), frame, 0);
     if (fn === undefined || !this.hasRouterSyntax(fn.node)) return [];
@@ -489,14 +762,17 @@ class RouterInterpreter implements InterpreterContext {
     }
     const lookup = lookupProperty(this, node.expression, name, frame);
     if (lookup.kind === 'found') return this.resolveTargets(lookup.expression, lookup.frame);
+    // 객체까지는 찾았지만 그 속성이 바뀔 수 있으면(`alias.r = b`) 선언의 초기값으로 되돌려 읽지 않는다.
+    if (lookup.kind === 'unknown' && lookup.settled === true) return [];
     const symbol = symbolAt(this.checker, ts.isPropertyAccessExpression(node) ? node.name : node.argumentExpression);
     const declaration = symbol === undefined ? undefined : resolveAlias(this.checker, symbol).valueDeclaration;
-    const value = declaration === undefined ? undefined : declarationValue(this, declaration, frame);
+    const value = declaration === undefined ? undefined : declarationValue(this, declaration, frame, node);
     return value === undefined ? [] : this.resolveTargets(value.expression, value.frame);
   }
 
   /**
-   * 함수 본문의 return 식(화살표 식 본문 포함)이 가리키는 대상이다.
+   * 함수 본문의 return 식(화살표 식 본문 포함)이 가리키는 대상이다. return이 둘 이상이면 어느 것이 실행되는지 모르므로
+   * 모두 조건부 후보다.
    *
    * @param fn 함수
    * @param frame 호출 프레임
@@ -507,13 +783,17 @@ class RouterInterpreter implements InterpreterContext {
     if (body === undefined) return [];
     if (!ts.isBlock(body)) return this.resolveTargets(body as ts.Expression, frame);
     const targets: RouterTarget[] = [];
+    let returns = 0;
     const visit = (node: ts.Node): void => {
       if (ts.isFunctionLike(node)) return;
-      if (ts.isReturnStatement(node) && node.expression !== undefined) targets.push(...this.resolveTargets(node.expression, frame));
+      if (ts.isReturnStatement(node)) {
+        returns += 1;
+        if (node.expression !== undefined) targets.push(...this.resolveTargets(node.expression, frame));
+      }
       ts.forEachChild(node, visit);
     };
     ts.forEachChild(body, visit);
-    return targets;
+    return returns > 1 ? conditionalTargets(targets) : targets;
   }
 
   /**
@@ -583,22 +863,26 @@ class RouterInterpreter implements InterpreterContext {
    */
   private moduleExportExpression(sourceFile: ts.SourceFile, name: string): { expression: ts.Expression; frame: Frame } | undefined {
     const frame = this.moduleFrame(sourceFile);
+    const assigned: { expression: ts.Expression; frame: Frame }[] = [];
     for (const statement of sourceFile.statements) {
       if (ts.isExportAssignment(statement) && name === 'default') return { expression: statement.expression, frame };
       const assignment = commonJsAssignment(statement);
       if (assignment === undefined) continue;
-      if (assignment.name === name) return { expression: assignment.value, frame };
-      if (assignment.name === 'default' && name !== 'default') {
+      if (assignment.name === name) assigned.push({ expression: assignment.value, frame });
+      else if (assignment.name === 'default' && name !== 'default') {
         const lookup = lookupProperty(this, assignment.value, name, frame);
-        if (lookup.kind === 'found') return { expression: lookup.expression, frame: lookup.frame };
+        if (lookup.kind === 'found') assigned.push({ expression: lookup.expression, frame: lookup.frame });
       }
     }
+    // 같은 이름을 두 번 내보내면(`module.exports = a; module.exports = b`) 첫 값이 마지막 값이라는 근거가 없다.
+    if (assigned.length > 1) return undefined;
+    if (assigned.length === 1) return assigned[0];
     const moduleSymbol = symbolAt(this.checker, sourceFile);
     const exported = moduleSymbol === undefined ? undefined : this.checker.getExportsOfModule(moduleSymbol).find((symbol) => symbol.name === name);
     const declaration = exported === undefined ? undefined : resolveAlias(this.checker, exported).valueDeclaration;
     if (declaration === undefined) return undefined;
     if (ts.isFunctionDeclaration(declaration) || ts.isClassDeclaration(declaration)) return undefined;
-    return declarationValue(this, declaration, frame);
+    return declarationValue(this, declaration, frame, undefined);
   }
 
   // --- 인스턴스·사건 ---
@@ -622,7 +906,7 @@ class RouterInterpreter implements InterpreterContext {
   /** @inheritdoc */
   interpretFunction(fn: ts.SignatureDeclaration, definitionFrame: Frame, site: EventSite, firstParameter?: readonly RouterTarget[]): void {
     const bindings = new Map<ts.Symbol, Binding>();
-    const first = fn.parameters[0];
+    const first = fn.parameters.find((parameter) => !isThisParameter(parameter));
     if (firstParameter !== undefined && first !== undefined && ts.isIdentifier(first.name)) {
       const symbol = symbolAt(this.checker, first.name);
       if (symbol !== undefined) bindings.set(symbol, { expression: undefined, frame: site.frame, targets: firstParameter });
@@ -642,12 +926,66 @@ class RouterInterpreter implements InterpreterContext {
    */
   private interpretCall(fn: ts.SignatureDeclaration, definitionFrame: Frame, call: ts.CallExpression, frame: Frame, conditional: boolean): Frame | undefined {
     const bindings = new Map<ts.Symbol, Binding>();
-    fn.parameters.forEach((parameter, index) => {
-      if (!ts.isIdentifier(parameter.name)) return;
-      const symbol = symbolAt(this.checker, parameter.name);
-      if (symbol !== undefined) bindings.set(symbol, { expression: call.arguments[index], frame });
-    });
+    if (!this.bindArguments(fn, call, frame, bindings)) this.unboundRouterArguments.add(call);
     return this.enterFunction(fn, definitionFrame, call, frame, conditional, bindings);
+  }
+
+  /**
+   * 매개변수를 호출 인자에 자리대로 묶는다. `this` 의사 매개변수는 자리를 차지하지 않는다. 전개 인자를 만나면 그 뒤의 자리는 실행 시
+   * 길이에 달렸으므로 묶지 않고, 나머지 매개변수도 묶지 않는다(묶지 않은 매개변수는 모르는 값이다).
+   *
+   * @param fn 함수
+   * @param call 호출 식
+   * @param frame 호출한 프레임
+   * @param bindings 채울 바인딩
+   * @returns 라우터를 담은 인자를 모두 묶었으면 true
+   */
+  private bindArguments(fn: ts.SignatureDeclaration, call: ts.CallExpression, frame: Frame, bindings: Map<ts.Symbol, Binding>): boolean {
+    const parameters = fn.parameters.filter((parameter) => !isThisParameter(parameter));
+    let bound = 0;
+    let complete = true;
+    for (const parameter of parameters) {
+      const argument = call.arguments[bound];
+      if (parameter.dotDotDotToken !== undefined || (argument !== undefined && ts.isSpreadElement(argument))) break;
+      if (ts.isIdentifier(parameter.name)) {
+        const symbol = symbolAt(this.checker, parameter.name);
+        if (symbol !== undefined) bindings.set(symbol, { expression: argument, frame });
+      } else if (argument !== undefined && !this.bindPattern(parameter.name, argument, frame, bindings) && this.mayCarryRouter(argument, frame, 0)) {
+        complete = false;
+      }
+      bound += 1;
+    }
+    return complete && !call.arguments.slice(bound).some((argument) => this.mayCarryRouter(argument, frame, 0));
+  }
+
+  /**
+   * 구조 분해 매개변수(`{ app, options: { prefix } }`)의 원소를 인자 객체의 속성 값에 묶는다. 객체 패턴에서 이름을 정적으로 아는
+   * 원소만 묶는다.
+   *
+   * @param pattern 매개변수 패턴
+   * @param argument 인자 식
+   * @param frame 인자를 평가할 프레임
+   * @param bindings 채울 바인딩
+   * @returns 모든 원소를 묶었으면 true
+   */
+  private bindPattern(pattern: ts.BindingPattern, argument: ts.Expression, frame: Frame, bindings: Map<ts.Symbol, Binding>): boolean {
+    if (!ts.isObjectBindingPattern(pattern)) return false;
+    let complete = true;
+    for (const element of pattern.elements) {
+      const key = element.dotDotDotToken !== undefined ? undefined : bindingKey(element);
+      const lookup = key === undefined ? undefined : lookupProperty(this, argument, key, frame);
+      if (lookup?.kind !== 'found') {
+        complete = false;
+        continue;
+      }
+      if (ts.isIdentifier(element.name)) {
+        const symbol = symbolAt(this.checker, element.name);
+        if (symbol !== undefined) bindings.set(symbol, { expression: lookup.expression, frame: lookup.frame });
+      } else if (!this.bindPattern(element.name, lookup.expression, lookup.frame, bindings)) {
+        complete = false;
+      }
+    }
+    return complete;
   }
 
   /**
@@ -683,7 +1021,10 @@ class RouterInterpreter implements InterpreterContext {
     this.callFrames.set(key, callFrame);
     this.interpretedFunctions.add(fn);
     this.activeFunctions.add(fn);
+    // 본문을 걷는 동안의 조회(경로·옵션의 속성)는 지금 풀고 있는 대상과 무관하다. 표시가 새지 않게 되돌린다.
+    const unknownTarget = this.unknownTarget;
     this.walkFunctionBody(fn, callFrame);
+    this.unknownTarget = unknownTarget;
     this.activeFunctions.delete(fn);
     return callFrame;
   }
@@ -750,14 +1091,22 @@ class RouterInterpreter implements InterpreterContext {
   // --- 문장·식 걷기 ---
 
   /**
-   * 문장 목록을 순서대로 걷는다.
+   * 문장 목록을 순서대로 걷는다. 언제나 빠져나가는 문장을 만나면 멈추고, 빠져나갈 수 있는 문장 뒤는 조건부로 걷는다.
    *
    * @param statements 문장 목록
    * @param frame 프레임
    * @param conditional 조건부인지
+   * @returns 목록을 걸은 뒤의 제어 흐름
    */
-  private walkStatements(statements: readonly ts.Statement[], frame: Frame, conditional: boolean): void {
-    for (const statement of statements) this.walkStatement(statement, frame, conditional);
+  private walkStatements(statements: readonly ts.Statement[], frame: Frame, conditional: boolean): Completion {
+    let state: Completion = 'continues';
+    for (const statement of statements) {
+      const completion = this.walkStatement(statement, frame, conditional || state === 'may-exit');
+      // 조건 없는 return·throw·break·continue 뒤의 문장은 실행되지 않는다.
+      if (completion === 'exits') return 'exits';
+      if (completion === 'may-exit') state = 'may-exit';
+    }
+    return state;
   }
 
   /**
@@ -766,28 +1115,43 @@ class RouterInterpreter implements InterpreterContext {
    * @param statement 문장
    * @param frame 프레임
    * @param conditional 조건부인지
+   * @returns 문장을 걸은 뒤의 제어 흐름
    */
-  private walkStatement(statement: ts.Statement, frame: Frame, conditional: boolean): void {
-    if (ts.isFunctionDeclaration(statement) || ts.isClassDeclaration(statement) || ts.isInterfaceDeclaration(statement) || ts.isTypeAliasDeclaration(statement)) return;
+  private walkStatement(statement: ts.Statement, frame: Frame, conditional: boolean): Completion {
+    if (ts.isFunctionDeclaration(statement) || ts.isClassDeclaration(statement) || ts.isInterfaceDeclaration(statement) || ts.isTypeAliasDeclaration(statement)) return 'continues';
     if (ts.isBlock(statement)) return this.walkStatements(statement.statements, frame, conditional);
     if (ts.isIfStatement(statement)) {
       this.walkExpression(statement.expression, frame, conditional);
-      this.walkStatement(statement.thenStatement, frame, true);
-      if (statement.elseStatement !== undefined) this.walkStatement(statement.elseStatement, frame, true);
-      return;
+      const whenTrue = this.walkStatement(statement.thenStatement, frame, true);
+      const whenFalse = statement.elseStatement === undefined ? 'continues' : this.walkStatement(statement.elseStatement, frame, true);
+      return joinBranches(whenTrue, whenFalse);
     }
-    if (ts.isTryStatement(statement)) {
-      this.walkStatements(statement.tryBlock.statements, frame, conditional);
-      if (statement.catchClause !== undefined) this.walkStatements(statement.catchClause.block.statements, frame, true);
-      if (statement.finallyBlock !== undefined) this.walkStatements(statement.finallyBlock.statements, frame, conditional);
-      return;
-    }
+    if (ts.isTryStatement(statement)) return this.walkTry(statement, frame, conditional);
     if (ts.isIterationStatement(statement, false) || ts.isSwitchStatement(statement)) {
       ts.forEachChild(statement, (child) => this.walkNode(child, frame, true));
-      return;
+      // 본문은 실행되지 않을 수도 있다. break·continue는 이 문장 안에서 끝나고, return·throw·레이블 점프만 밖으로 나간다.
+      return leavesEnclosingStatement(statement) ? 'may-exit' : 'continues';
     }
-    if (ts.isLabeledStatement(statement)) return this.walkStatement(statement.statement, frame, conditional);
+    if (ts.isLabeledStatement(statement)) return this.walkStatement(statement.statement, frame, conditional) === 'continues' ? 'continues' : 'may-exit';
     ts.forEachChild(statement, (child) => this.walkNode(child, frame, conditional));
+    return ts.isReturnStatement(statement) || ts.isThrowStatement(statement) || ts.isBreakStatement(statement) || ts.isContinueStatement(statement) ? 'exits' : 'continues';
+  }
+
+  /**
+   * try 문을 걷는다. catch 블록은 조건부다. finally가 언제나 빠져나가면 문장 전체가 그렇다.
+   *
+   * @param statement try 문
+   * @param frame 프레임
+   * @param conditional 조건부인지
+   * @returns 문장을 걸은 뒤의 제어 흐름
+   */
+  private walkTry(statement: ts.TryStatement, frame: Frame, conditional: boolean): Completion {
+    const tried = this.walkStatements(statement.tryBlock.statements, frame, conditional);
+    const caught = statement.catchClause === undefined ? undefined : this.walkStatements(statement.catchClause.block.statements, frame, true);
+    const body = caught === undefined ? tried : joinBranches(tried, caught);
+    if (statement.finallyBlock === undefined) return body;
+    const final = this.walkStatements(statement.finallyBlock.statements, frame, conditional || body !== 'continues');
+    return final === 'continues' ? body : final === 'exits' ? 'exits' : body === 'exits' ? 'exits' : 'may-exit';
   }
 
   /**
@@ -799,7 +1163,10 @@ class RouterInterpreter implements InterpreterContext {
    */
   private walkNode(node: ts.Node, frame: Frame, conditional: boolean): void {
     if (ts.isFunctionLike(node) || ts.isClassLike(node)) return;
-    if (isStatementNode(node)) return this.walkStatement(node, frame, conditional);
+    if (isStatementNode(node)) {
+      this.walkStatement(node, frame, conditional);
+      return;
+    }
     if (ts.isExpression(node)) return this.walkExpression(node, frame, conditional);
     ts.forEachChild(node, (child) => this.walkNode(child, frame, conditional));
   }
@@ -844,11 +1211,23 @@ class RouterInterpreter implements InterpreterContext {
     const member = memberNameOf(call.expression);
     if (member !== undefined && this.memberNames.has(member)) {
       const receivers = this.resolveTargets(receiverOf(call.expression)!, frame);
+      // 수신자를 푸는 길에 값을 정하지 못한 속성이 있었으면(`const r = box.r`, `r = box.r`, `const { r } = box`), 아는 후보가
+      // 있어도 그 후보의 경로만으로는 실제 라우터를 덮지 못한다. 예전에는 표시가 변수 하나를 건너면 사라져, 선언도 한계도 없이
+      // 빠지거나 아는 후보(`/a/ping`)만 범위가 됐다(재검토 2차 H3).
+      const unknownTarget = this.takeUnknownTarget(receiverOf(call.expression)!, frame);
+      if (unknownTarget && (receivers.length > 0 || looksLikeRouteRegistration(call))) this.unfollowedWriteRouters.add(call);
+      else if (receivers.length === 0 && looksLikeRouteRegistration(call) && this.hasUnfollowedWrite(receiverOf(call.expression)!, frame)) this.unfollowedWriteRouters.add(call);
       if (receivers.length > 0) {
-        const site = this.site(call, frame, conditional);
-        for (const receiver of receivers) this.adapterOf(receiver).record(receiver, member, call, site, this);
+        for (const receiver of receivers) this.adapterOf(receiver).record(receiver, member, call, this.site(call, frame, conditional || receiver.conditional === true), this);
         return;
       }
+      if (looksLikeRouteRegistration(call) && this.isUnresolvedArgument(receiverOf(call.expression)!, frame)) this.unresolvedParameterRoutes.add(call);
+    }
+    // `setup.call(null, app)`·`setup.apply(null, [app])`·`setup.bind(null, app)`은 프로젝트 함수에 라우터를 넘기지만 따라 걷지 않는다.
+    const indirect = indirectCallee(call.expression);
+    if (indirect !== undefined && this.functionOf(unwrap(indirect), frame, 0) !== undefined) {
+      if (this.passesRouter(call, frame)) this.unfollowedRouterCalls.add(call);
+      return;
     }
     const fn = this.functionOf(unwrap(call.expression), frame, 0);
     if (fn !== undefined && this.hasRouterSyntax(fn.node)) {
@@ -862,6 +1241,52 @@ class RouterInterpreter implements InterpreterContext {
   }
 
   /**
+   * 방금 푼 식의 대상에 값을 정하지 못한 속성이 섞였는지 캐시에서 읽는다.
+   *
+   * @param expression 방금 `resolveTargets`로 푼 식
+   * @param frame 프레임
+   * @returns 섞였으면 true
+   */
+  private takeUnknownTarget(expression: ts.Expression, frame: Frame): boolean {
+    return this.unknownTargetCache.get(unwrap(expression))?.has(frame.id) === true;
+  }
+
+  /**
+   * 수신자의 값이 따라가지 못하는 쓰기로 정해질 수 있는지 본다: 구조 분해·반복문 대상·복합 대입으로 쓰는 변수
+   * (`let r; [r] = [b]`), 또는 바뀔 수 있는 객체 속성(`alias.r = b` 뒤의 `box.r`).
+   *
+   * @param receiver 수신자 식
+   * @param frame 프레임
+   * @returns 그렇다면 true
+   */
+  private hasUnfollowedWrite(receiver: ts.Expression, frame: Frame): boolean {
+    const node = unwrap(receiver);
+    if (ts.isIdentifier(node)) {
+      const symbol = valueSymbolAt(this.checker, node);
+      return symbol !== undefined && this.writes.writes(symbol)?.plain === false;
+    }
+    if (!ts.isPropertyAccessExpression(node) && !ts.isElementAccessExpression(node)) return false;
+    const name = memberNameOf(node);
+    if (name === undefined) return false;
+    const lookup = lookupProperty(this, node.expression, name, frame);
+    return lookup.kind === 'unknown' && lookup.settled === true;
+  }
+
+  /**
+   * 수신자가 지금 프레임에서 인자에 묶였지만 그 인자를 라우터로 풀지 못한 매개변수인지 본다(`helper(registry.get('a'))`의 `r`).
+   *
+   * @param receiver 수신자 식
+   * @param frame 프레임
+   * @returns 그렇다면 true
+   */
+  private isUnresolvedArgument(receiver: ts.Expression, frame: Frame): boolean {
+    const node = unwrap(receiver);
+    const symbol = ts.isIdentifier(node) ? valueSymbolAt(this.checker, node) : undefined;
+    const binding = symbol === undefined ? undefined : findBinding(frame, symbol);
+    return binding !== undefined && binding.expression !== undefined;
+  }
+
+  /**
    * 축약 속성(`{ app }`)의 값이 라우터로 풀리는지 본다. 축약 속성 이름의 심볼은 속성이라 값 심볼(같은 이름의 변수·매개변수)로 푼다.
    *
    * @param property 축약 속성
@@ -870,7 +1295,7 @@ class RouterInterpreter implements InterpreterContext {
    */
   private shorthandCarriesRouter(property: ts.ShorthandPropertyAssignment, frame: Frame): boolean {
     const value = this.checker.getShorthandAssignmentValueSymbol(property);
-    return value !== undefined && this.symbolTargets(value, frame).length > 0;
+    return value !== undefined && this.symbolTargets(value, frame, property.name).length > 0;
   }
 
   /**
@@ -906,7 +1331,8 @@ class RouterInterpreter implements InterpreterContext {
 
   /**
    * 식이 라우터 대상이거나 라우터를 담을 수 있는지 본다: 그 자체가 라우터로 풀리거나, `||`·`??`·`&&`·쉼표의 피연산자, `?:`의 갈래, 배열
-   * 원소, 객체 리터럴 속성 값(축약·전개 포함), 펼친 인자가 그렇다(깊이 4까지). 세기에만 쓰므로 넓게 본다.
+   * 원소, 객체 리터럴 속성 값(축약·전개 포함), 펼친 인자, 그런 리터럴을 담은 변수(`const config = { app }`)가 그렇다(깊이 4까지).
+   * 세기에만 쓰므로 넓게 본다.
    *
    * @param expression 식
    * @param frame 프레임
@@ -925,7 +1351,11 @@ class RouterInterpreter implements InterpreterContext {
       return node.properties.some((property) => (ts.isPropertyAssignment(property) ? inner(property.initializer)
         : ts.isShorthandPropertyAssignment(property) ? this.shorthandCarriesRouter(property, frame) : ts.isSpreadAssignment(property) && inner(property.expression)));
     }
-    return this.resolveTargets(node, frame).length > 0;
+    if (this.resolveTargets(node, frame).length > 0) return true;
+    if (!ts.isIdentifier(node)) return false;
+    const reference = referencedExpression(this, node, frame);
+    const value = reference === undefined ? undefined : unwrap(reference.expression);
+    return value !== undefined && (ts.isObjectLiteralExpression(value) || ts.isArrayLiteralExpression(value)) && this.mayCarryRouter(value, reference!.frame, depth + 1);
   }
 
   /**
@@ -940,6 +1370,129 @@ class RouterInterpreter implements InterpreterContext {
   private site(call: ts.CallExpression, frame: Frame, conditional: boolean): EventSite {
     return { frame, position: [...frame.timeline, call.getEnd()], conditional: conditional || frame.conditional, node: call };
   }
+}
+
+/**
+ * 호출이 경로와 핸들러를 등록하는 모양인지 본다: 첫 인자가 `/`로 시작하는 문자열·템플릿이고 인자가 둘 이상이다. 같은 이름의
+ * 다른 메서드(`map.get(key)`, `cache.delete(key)`)를 등록으로 세지 않기 위한 좁은 판정이다.
+ *
+ * @param call 호출 식
+ * @returns 등록 모양이면 true
+ */
+function looksLikeRouteRegistration(call: ts.CallExpression): boolean {
+  const first = call.arguments[0] === undefined ? undefined : unwrap(call.arguments[0]);
+  if (first === undefined || call.arguments.length < 2) return false;
+  const head = ts.isStringLiteralLike(first) ? first.text : ts.isTemplateExpression(first) ? first.head.text : undefined;
+  return head !== undefined && head.startsWith('/');
+}
+
+/**
+ * `f.call(…)`·`f.apply(…)`·`f.bind(…)`의 `f`다.
+ *
+ * @param callee 호출 대상 식
+ * @returns 간접 호출의 함수 식 또는 undefined
+ */
+function indirectCallee(callee: ts.Expression): ts.Expression | undefined {
+  const node = unwrap(callee);
+  return ts.isPropertyAccessExpression(node) && ['call', 'apply', 'bind'].includes(node.name.text) ? node.expression : undefined;
+}
+
+/**
+ * 후보 가운데 라우터로 푼 것과 풀지 못한 것이 섞였는지 본다. 라우터가 아님이 보이는 후보는 풀지 못한 것으로 세지 않는다.
+ *
+ * @param checker TypeChecker
+ * @param candidates 후보 식과 그 대상
+ * @returns 섞였으면 true
+ */
+function hasUnreadCandidate(checker: ts.TypeChecker, candidates: readonly { readonly expression: ts.Expression; readonly targets: readonly RouterTarget[] }[]): boolean {
+  if (candidates.every((candidate) => candidate.targets.length === 0)) return false;
+  return candidates.some((candidate) => candidate.targets.length === 0 && !isPlainlyNotRouter(checker, candidate.expression));
+}
+
+/**
+ * 식의 값이 라우터가 아님이 구문으로 보이는지 본다: `null`·`undefined`·`void 0`, 문자열·숫자·불리언 리터럴, 객체·배열 리터럴,
+ * 함수·클래스 식이다. 이런 값은 "풀지 못한 라우터 후보"가 아니다(`flag ? router : undefined`). `undefined`는 전역 값일 때만
+ * 그렇다: `const undefined = routers[0]`처럼 같은 이름으로 선언한 변수는 풀지 못한 후보다.
+ *
+ * @param checker TypeChecker
+ * @param expression 식
+ * @returns 라우터가 아니면 true
+ */
+function isPlainlyNotRouter(checker: ts.TypeChecker, expression: ts.Expression): boolean {
+  const node = unwrap(expression);
+  if (node.kind === ts.SyntaxKind.NullKeyword || node.kind === ts.SyntaxKind.TrueKeyword || node.kind === ts.SyntaxKind.FalseKeyword) return true;
+  if (ts.isIdentifier(node)) return node.text === 'undefined' && (symbolAt(checker, node)?.declarations ?? []).length === 0;
+  return ts.isVoidExpression(node) || ts.isStringLiteralLike(node) || ts.isTemplateExpression(node) || ts.isNumericLiteral(node)
+    || ts.isObjectLiteralExpression(node) || ts.isArrayLiteralExpression(node) || ts.isFunctionExpression(node) || ts.isArrowFunction(node) || ts.isClassExpression(node);
+}
+
+/**
+ * 대상 목록을 조건부 후보로 표시한다.
+ *
+ * @param targets 대상 목록
+ * @returns 조건부로 표시한 대상 목록
+ */
+function conditionalTargets(targets: readonly RouterTarget[]): readonly RouterTarget[] {
+  return targets.map((target) => (target.conditional === true ? target : { ...target, conditional: true as const }));
+}
+
+/**
+ * 두 갈래(if의 then·else, try와 catch)를 걸은 결과를 합친다: 둘 다 언제나 빠져나가야 문장도 그렇다.
+ *
+ * @param left 한 갈래
+ * @param right 다른 갈래
+ * @returns 합친 제어 흐름
+ */
+function joinBranches(left: Completion, right: Completion): Completion {
+  if (left === 'exits' && right === 'exits') return 'exits';
+  return left === 'continues' && right === 'continues' ? 'continues' : 'may-exit';
+}
+
+/**
+ * 반복문·switch 안에 그 문장 밖으로 나가는 점프(return·throw·레이블 달린 break/continue)가 있는지 본다. 중첩 함수는 보지 않는다.
+ *
+ * @param statement 반복문·switch
+ * @returns 있으면 true
+ */
+function leavesEnclosingStatement(statement: ts.Node): boolean {
+  let found = false;
+  const visit = (node: ts.Node): void => {
+    if (found || ts.isFunctionLike(node) || ts.isClassLike(node)) return;
+    if (ts.isReturnStatement(node) || ts.isThrowStatement(node) || ((ts.isBreakStatement(node) || ts.isContinueStatement(node)) && node.label !== undefined)) {
+      found = true;
+      return;
+    }
+    ts.forEachChild(node, visit);
+  };
+  ts.forEachChild(statement, visit);
+  return found;
+}
+
+/**
+ * 함수가 조건 아래(if·switch·반복문·catch·`?:`·단락 평가의 오른쪽)에서 정의됐는지 본다. 감싼 함수 경계까지만 본다.
+ *
+ * @param fn 함수
+ * @returns 조건 아래면 true
+ */
+function isDefinedUnderCondition(fn: ts.Node): boolean {
+  for (let child: ts.Node = fn, parent = fn.parent; parent !== undefined && !ts.isSourceFile(parent) && !ts.isFunctionLike(parent); child = parent, parent = parent.parent) {
+    if (ts.isIfStatement(parent) && parent.expression !== child) return true;
+    if (ts.isConditionalExpression(parent) && parent.condition !== child) return true;
+    if (ts.isBinaryExpression(parent) && isShortCircuit(parent.operatorToken.kind) && parent.right === child) return true;
+    if (ts.isIterationStatement(parent, false) || ts.isCaseClause(parent) || ts.isDefaultClause(parent) || ts.isCatchClause(parent)) return true;
+  }
+  return false;
+}
+
+/**
+ * 객체 구조 분해 원소가 읽는 속성 이름이다(`{ app }` → `app`, `{ server: app }` → `server`). 계산된 이름은 undefined다.
+ *
+ * @param element 구조 분해 원소
+ * @returns 속성 이름 또는 undefined
+ */
+function bindingKey(element: ts.BindingElement): string | undefined {
+  const name = element.propertyName ?? element.name;
+  return ts.isIdentifier(name) || ts.isStringLiteralLike(name) ? name.text : undefined;
 }
 
 /**
@@ -1051,4 +1604,23 @@ function isWalkableFunction(node: ts.Node): node is ts.SignatureDeclaration {
  */
 export function isModuleLevel(node: ts.Node): boolean {
   return enclosingFunction(node) === undefined;
+}
+
+/**
+ * 갈래로 고른 식(`c ? x : y`, `x ?? y`, `x || y`)을 값이 될 수 있는 갈래들로 푼다. 괄호·타입 단언은 벗긴다. 갈래가 아니면 식
+ * 하나를 그대로 돌려준다.
+ *
+ * @param expression 식
+ * @param depth 따라간 깊이(순환·폭주 방지)
+ * @returns 값이 될 수 있는 식 목록
+ */
+function choiceBranches(expression: ts.Expression, depth: number): ts.Expression[] {
+  let inner = expression;
+  while (ts.isParenthesizedExpression(inner) || ts.isAsExpression(inner) || ts.isSatisfiesExpression(inner) || ts.isNonNullExpression(inner)) inner = inner.expression;
+  if (depth >= 8) return [expression];
+  if (ts.isConditionalExpression(inner)) return [...choiceBranches(inner.whenTrue, depth + 1), ...choiceBranches(inner.whenFalse, depth + 1)];
+  if (!ts.isBinaryExpression(inner)) return [expression];
+  const operator = inner.operatorToken.kind;
+  if (operator !== ts.SyntaxKind.QuestionQuestionToken && operator !== ts.SyntaxKind.BarBarToken) return [expression];
+  return [...choiceBranches(inner.left, depth + 1), ...choiceBranches(inner.right, depth + 1)];
 }

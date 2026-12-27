@@ -33,9 +33,10 @@ test('패키지 플러그인을 분류하고 접두사 스코프를 단다', asy
   });
   assert.deepEqual(factLines(document), ['GET root /Mixed optional ci']);
   const provided = limitationsWith(document, 'framework-provided-routes:').map((entry) => entry.scope);
-  assert.deepEqual(provided, [{ templatePrefixes: ['/metrics'] }, { templatePrefixes: ['/'], methods: ['OPTIONS'] }, { templatePrefixes: ['/public'], methods: ['GET', 'HEAD'] }]);
+  // 모르는 패키지(`fastify-metrics`)와 풀지 못한 `import()` 플러그인은 `fastify-plugin`으로 감싸 캡슐화를 끌 수 있어 `{ prefix }` 아래로 좁히지 않는다.
+  assert.deepEqual(provided, [{ templatePrefixes: ['/'] }, { templatePrefixes: ['/'], methods: ['OPTIONS'] }, { templatePrefixes: ['/public'], methods: ['GET', 'HEAD'] }]);
   const coverage = limitationsWith(document, 'route-coverage: 1 registration(s) of').map((entry) => entry.scope);
-  assert.deepEqual(coverage, [{ templatePrefixes: ['/lazy'] }, { templatePrefixes: ['/'] }]);
+  assert.deepEqual(coverage, [{ templatePrefixes: ['/'] }, { templatePrefixes: ['/'] }]);
 });
 
 test('route() 옵션·prefixTrailingSlash·동적 method·접두사 규칙을 다룬다', async () => {
@@ -842,14 +843,16 @@ test('fastify-plugin 4.3.0 이상의 encapsulate: true는 접두사를 붙이고
     'GET root /version strict',
     ...Array.from({ length: 5 }, () => unproven),
   ]);
-  // fastify-plugin 4.2.1은 encapsulate를 읽지 않고 늘 참을 쓴다(실제 fastify 4.29.1: `/inline`·`/written`, 접두사 없음).
+  // fastify-plugin 4.2.1은 encapsulate를 읽지 않고 늘 참을 쓴다(실제 fastify 4.29.1: `/bound`·`/both`·`/inline`·`/written`, 접두사 없음).
   assert.deepEqual(factLines(await scanNodeProject(encapsulateApp('4.2.1'))), [
+    'GET root /both strict',
+    'GET root /bound strict',
     'GET root /false strict',
     'GET root /inline strict',
     'GET root /one strict',
     'GET root /version strict',
     'GET root /written strict',
-    ...Array.from({ length: 5 }, () => unproven),
+    ...Array.from({ length: 3 }, () => unproven),
   ]);
   // 배포본을 정하지 못하면(선언 없음, `^4.0.0`) encapsulate: true가 무엇을 쓰는지 모른다.
   for (const range of [undefined, '^4.0.0']) {
@@ -906,4 +909,224 @@ test('workspace 패키지가 루트와 다른 fastify-plugin을 고정하면 enc
   for (const extra of [{ 'package-lock.json': npm }, { 'pnpm-lock.yaml': pnpm }, {}]) {
     assert.deepEqual(factLines(await scanNodeProject(project(extra))), ['GET root {dynamic} - dynamic{"templatePrefixes":["/"]}']);
   }
+});
+
+/**
+ * `fastify-plugin`을 쓰는 CommonJS 앱 한 파일을 만든다(감사에서 재현한 모양을 줄인 것).
+ *
+ * @param body `app`을 만든 뒤에 오는 줄
+ * @returns 파일
+ */
+function pluginApp(body: readonly string[]): Record<string, string> {
+  return {
+    'package.json': packageJson({ fastify: '5.2.0', 'fastify-plugin': '5.0.0' }),
+    'src/app.js': ["const Fastify = require('fastify');", "const fp = require('fastify-plugin');", 'const app = Fastify();', ...body, 'module.exports = app;'].join('\n'),
+  };
+}
+
+test('감싼 뒤에 같은 함수에 거짓을 쓰는 fastify-plugin 호출·직접 대입이 있으면 접두사 없는 경로로 확정하지 않는다', async () => {
+  const unproven = 'GET root {dynamic} - dynamic{"templatePrefixes":["/"]}';
+  // 실제 fastify 5: 마지막 쓰기가 거짓이라 `/v1/x`다. 예전에는 감싼 자리만 보고 `/x`를 정적 사실로 냈다.
+  const rewrapped = pluginApp(["async function routes(a) { a.get('/x', async () => 'x'); }", 'const wrapped = fp(routes);', 'fp(routes, { encapsulate: true });', "app.register(wrapped, { prefix: '/v1' });"]);
+  assert.deepEqual(factLines(await scanNodeProject(rewrapped)), [unproven]);
+  const overwritten = pluginApp(["const plugin = fp(async function routes(a) { a.get('/x', async () => 'x'); });", "plugin[Symbol.for('skip-override')] = false;", "app.register(plugin, { prefix: '/v1' });"]);
+  assert.deepEqual(factLines(await scanNodeProject(overwritten)), [unproven]);
+  // 등록이 먼저 실행되고 그 뒤에 감싸는 순서도 쓰기 순서를 따지지 않고 모르는 값으로 둔다(등록 시점에는 캡슐화되어 `/v1/x`).
+  const late = pluginApp(["async function routes(a) { a.get('/x', async () => 'x'); }", "app.register(routes, { prefix: '/v1' });", 'if (process.env.SHARED) fp(routes);']);
+  assert.deepEqual(factLines(await scanNodeProject(late)), [unproven]);
+  // 쓰기가 하나뿐이면 그대로 확정한다.
+  const plain = pluginApp(["async function routes(a) { a.get('/x', async () => 'x'); }", "app.register(fp(routes), { prefix: '/v1' });"]);
+  assert.deepEqual(factLines(await scanNodeProject(plain)), ['GET root /x strict']);
+});
+
+/**
+ * 최상위 `await`를 쓰는 ESM Fastify 앱을 만든다(재검토 H4에서 재현한 모양).
+ *
+ * @param body `app`과 `routes`를 만든 뒤에 오는 줄
+ * @param extra 더 넣을 파일
+ * @returns 파일
+ */
+function moduleApp(body: readonly string[], extra: Record<string, string> = {}): Record<string, string> {
+  const head = ["import fastify from 'fastify';", "import fp from 'fastify-plugin';", 'export const app = fastify();', "export async function routes(a) { a.get('/x', async () => 'x'); }"];
+  return { 'package.json': JSON.stringify({ type: 'module', dependencies: { fastify: '5.2.0', 'fastify-plugin': '5.0.0' } }), 'src/app.js': [...head, ...body].join('\n'), ...extra };
+}
+
+test('최상위 await 뒤에 쓴 skip-override는 그보다 앞선 등록의 접두사를 없는 것으로 확정하지 않는다', async () => {
+  const unproven = 'GET root {dynamic} - dynamic{"templatePrefixes":["/"]}';
+  const register = "app.register(routes, { prefix: '/v1' });";
+  // 실제 fastify 5: `ready()`에서 플러그인이 캡슐화된 채 실행돼 `/v1/x`다. 예전에는 뒤늦은 쓰기를 등록 시점의 값으로 읽어 `/x`를 냈다.
+  assert.deepEqual(factLines(await scanNodeProject(moduleApp([register, 'await app.ready();', 'fp(routes);']))), [unproven]);
+  assert.deepEqual(factLines(await scanNodeProject(moduleApp([register, 'await app.ready();', "routes[Symbol.for('skip-override')] = true;"]))), [unproven]);
+  assert.deepEqual(factLines(await scanNodeProject(moduleApp([register, 'for await (const _ of [app.ready()]) {}', 'fp(routes);']))), [unproven]);
+  // `await`가 없으면 등록 뒤의 쓰기도 플러그인이 실행되기 전이라 접두사가 붙지 않는다.
+  assert.deepEqual(factLines(await scanNodeProject(moduleApp([register, 'fp(routes);']))), ['GET root /x strict']);
+  // `await`가 쓰기와 등록보다 모두 앞이면 순서가 정해져 있고, 앞선 참 쓰기가 있으면 뒤늦은 쓰기는 보탤 것이 없다.
+  assert.deepEqual(factLines(await scanNodeProject(moduleApp(['await app.ready();', 'fp(routes);', register]))), ['GET root /x strict']);
+  assert.deepEqual(factLines(await scanNodeProject(moduleApp(['fp(routes);', register, 'await app.ready();', 'fp(routes);']))), ['GET root /x strict']);
+  // 함수 안의 `await`는 모듈 최상위의 순서를 바꾸지 않는다.
+  assert.deepEqual(factLines(await scanNodeProject(moduleApp(['async function warm() { await app.ready(); }', register, 'fp(routes);']))), ['GET root /x strict']);
+  // 뒤늦은 쓰기가 등록 뒤에 실행되는 함수 안의 등록보다 앞에 있어도, 그 함수가 언제 불리는지 몰라 확정하지 않는다.
+  assert.deepEqual(factLines(await scanNodeProject(moduleApp(['export function mount() { ' + register + ' }', 'await app.ready();', 'fp(routes);', 'mount();']))), [unproven]);
+});
+
+test('다른 파일의 뒤늦은 skip-override 쓰기는 플러그인을 선언한 파일의 것만 등록보다 먼저 끝난 것으로 본다', async () => {
+  const plugin = ["import fp from 'fastify-plugin';", "export async function routes(a) { a.get('/x', async () => 'x'); }", 'await Promise.resolve();', 'fp(routes);'].join('\n');
+  const main = ["import fastify from 'fastify';", "import { routes } from './plugin.js';", 'export const app = fastify();', "app.register(routes, { prefix: '/v1' });"].join('\n');
+  const manifest = JSON.stringify({ type: 'module', dependencies: { fastify: '5.2.0', 'fastify-plugin': '5.0.0' } });
+  // 등록하는 모듈은 플러그인 모듈의 평가(최상위 `await` 포함)가 끝난 뒤에 실행된다.
+  assert.deepEqual(factLines(await scanNodeProject({ 'package.json': manifest, 'src/plugin.js': plugin, 'src/main.js': main })), ['GET root /x strict']);
+  // 진입 파일이 앱을 불러와 `ready()`를 기다린 뒤에 쓰면 플러그인은 이미 `/v1` 아래에서 실행됐다.
+  const entry = ["import fp from 'fastify-plugin';", "import { app } from './main.js';", "import { routes } from './plugin.js';", 'await app.ready();', 'fp(routes);'].join('\n');
+  const bare = ["export async function routes(a) { a.get('/x', async () => 'x'); }"].join('\n');
+  assert.deepEqual(factLines(await scanNodeProject({ 'package.json': manifest, 'src/plugin.js': bare, 'src/main.js': main, 'src/entry.js': entry })), ['GET root {dynamic} - dynamic{"templatePrefixes":["/"]}']);
+});
+
+test('쓰는 식 안의 await와, 쓰기보다 앞에서 바인딩을 넘겨받은 도우미의 등록은 순서를 몰라 접두사를 확정하지 않는다', async () => {
+  const unproven = 'GET root {dynamic} - dynamic{"templatePrefixes":["/"]}';
+  const register = "app.register(routes, { prefix: '/v1' });";
+  // 실제 fastify 5: `fp()`는 인자를 다 평가한 뒤에 쓰므로 인자 안의 `ready()`가 먼저 플러그인을 `/v1` 아래에서 실행한다.
+  assert.deepEqual(factLines(await scanNodeProject(moduleApp([register, "fp(routes, { name: (await app.ready(), 'late') });"]))), [unproven]);
+  assert.deepEqual(factLines(await scanNodeProject(moduleApp([register, "routes[Symbol.for('skip-override')] = (await app.ready(), true);"]))), [unproven]);
+  // `await fp(routes)`는 `fp()`가 끝난 뒤에 기다리므로 쓰기가 먼저다.
+  assert.deepEqual(factLines(await scanNodeProject(moduleApp([register, 'await fp(routes);']))), ['GET root /x strict']);
+  // 다른 모듈의 도우미가 `await`보다 앞에서 등록하면 등록 호출이 다른 파일에 있어도 플러그인은 `/v1` 아래에서 실행된다.
+  const mount = { 'src/mount.js': "export function mount(a, p) { a.register(p, { prefix: '/v1' }); }\n" };
+  const helper = "import { mount } from './mount.js';";
+  assert.deepEqual(factLines(await scanNodeProject(moduleApp([helper, 'mount(app, routes);', 'await app.ready();', 'fp(routes);'], mount))), [unproven]);
+  // `await`가 없거나 도우미 호출이 쓰기보다 뒤면 순서가 정해져 있다.
+  assert.deepEqual(factLines(await scanNodeProject(moduleApp([helper, 'mount(app, routes);', 'fp(routes);'], mount))), ['GET root /x strict']);
+  assert.deepEqual(factLines(await scanNodeProject(moduleApp([helper, 'await app.ready();', 'fp(routes);', 'mount(app, routes);'], mount))), ['GET root /x strict']);
+});
+
+test('쓰는 식의 인자 안에서 등록하거나 바인딩을 넘기면 쓰기보다 앞이라 접두사를 확정하지 않는다', async () => {
+  // PR #64 재검토 3차 H4. 실제 fastify 5: `fp()`는 인자를 다 평가한 뒤에 쓰므로, 인자 안의 `await mount(app, routes)`가 먼저
+  // 등록하고 `ready()`까지 기다려 플러그인이 `/v1` 아래에서 실행된다(`/v1/x`). 예전에는 쓰는 식의 시작 위치와 비교해 `/x`를 냈다.
+  const unproven = 'GET root {dynamic} - dynamic{"templatePrefixes":["/"]}';
+  const register = "app.register(routes, { prefix: '/v1' });";
+  const mount = { 'src/mount.js': "export async function mount(a, p) { a.register(p, { prefix: '/v1' }); await a.ready(); }\n" };
+  const helper = "import { mount } from './mount.js';";
+  for (const write of [
+    "fp(routes, { name: (await mount(app, routes), 'late') });",
+    "routes[Symbol.for('skip-override')] = (await mount(app, routes), true);",
+    "fp(routes, { name: (mount(app, routes), await app.ready(), 'late') });",
+    "fp((await mount(app, routes), routes));",
+  ]) assert.deepEqual(factLines(await scanNodeProject(moduleApp([helper, write], mount))), [unproven], write);
+  // 같은 파일의 등록이 쓰는 식의 인자 안에 있어도 쓰기보다 앞이다.
+  assert.deepEqual(factLines(await scanNodeProject(moduleApp(["fp(routes, { name: (" + register.slice(0, -1) + ", await app.ready(), 'late') });"]))), [unproven]);
+  // 쓰는 식이 직접 받는 대상은 넘긴 것이 아니다: 플러그인 파일이 `await` 뒤에 쓰고 다른 파일이 등록하면 쓰기가 먼저다.
+  const plugin = ["import fp from 'fastify-plugin';", "export async function routes(a) { a.get('/x', async () => 'x'); }", "fp(routes, { name: (await Promise.resolve(), 'late') });"].join('\n');
+  const main = ["import fastify from 'fastify';", "import { routes } from './plugin.js';", 'export const app = fastify();', register].join('\n');
+  const manifest = JSON.stringify({ type: 'module', dependencies: { fastify: '5.2.0', 'fastify-plugin': '5.0.0' } });
+  assert.deepEqual(factLines(await scanNodeProject({ 'package.json': manifest, 'src/plugin.js': plugin, 'src/main.js': main })), ['GET root /x strict']);
+  const keyed = plugin.replace("fp(routes, { name: (await Promise.resolve(), 'late') });", "await Promise.resolve();\nroutes[Symbol.for('skip-override')] = true;");
+  assert.deepEqual(factLines(await scanNodeProject({ 'package.json': manifest, 'src/plugin.js': keyed, 'src/main.js': main })), ['GET root /x strict']);
+});
+
+test('쓰기가 있는 파일이 등록하는 파일을 불러오는 순환 import면 늦은 쓰기와 등록의 순서를 확정하지 않는다', async () => {
+  // PR #64 재검토 4차 H4. 실제 fastify 5: `mount`는 진입 파일이 내보낸 `routes`를 순환 import로 받아 `fp()`가 쓰기 전에 등록하고
+  // `ready()`까지 기다린다(`/v1/x`). 바인딩을 인자로 넘기지 않으니 "쓰기가 먼저"라고 보고 없는 `/x`를 냈다.
+  const unproven = 'GET root {dynamic} - dynamic{"templatePrefixes":["/"]}';
+  const helper = "import { mount } from './mount.js';";
+  const mount = { 'src/mount.js': "import { routes } from './app.js';\nexport async function mount(a) { a.register(routes, { prefix: '/v1' }); await a.ready(); }\n" };
+  for (const write of [
+    "fp(routes, { name: (await mount(app), 'late') });",
+    "routes[Symbol.for('skip-override')] = (await mount(app), true);",
+    "await mount(app);\nfp(routes);",
+  ]) assert.deepEqual(factLines(await scanNodeProject(moduleApp([helper, write], mount))), [unproven], write);
+  // 다른 파일을 한 번 더 거친 순환과 `import()`로 불러오는 순환도 같다.
+  const relayed = {
+    'src/mount.js': "import { routes } from './shared.js';\nexport async function mount(a) { a.register(routes, { prefix: '/v1' }); await a.ready(); }\n",
+    'src/shared.js': "export { routes } from './app.js';\n",
+  };
+  assert.deepEqual(factLines(await scanNodeProject(moduleApp([helper, "fp(routes, { name: (await mount(app), 'late') });"], relayed))), [unproven]);
+  const lazy = { 'src/mount.js': mount['src/mount.js'] };
+  assert.deepEqual(factLines(await scanNodeProject(moduleApp(["const lazily = await import('./mount.js');", "fp(routes, { name: (await lazily.mount(app), 'late') });"], lazy))), [unproven]);
+  // 순환이 없으면(플러그인 파일이 등록하는 파일을 불러오지 않는다) 등록하는 쪽이 그 모듈을 끝까지 평가한 뒤라 쓰기가 먼저다.
+  const plugin = ["import fp from 'fastify-plugin';", "import { wait } from './wait.js';", "export async function routes(a) { a.get('/x', async () => 'x'); }", "fp(routes, { name: (await wait(), 'late') });"].join('\n');
+  const main = ["import fastify from 'fastify';", "import { routes } from './plugin.js';", 'export const app = fastify();', "app.register(routes, { prefix: '/v1' });"].join('\n');
+  const manifest = JSON.stringify({ type: 'module', dependencies: { fastify: '5.2.0', 'fastify-plugin': '5.0.0' } });
+  assert.deepEqual(factLines(await scanNodeProject({ 'package.json': manifest, 'src/plugin.js': plugin, 'src/wait.js': 'export async function wait() {}\n', 'src/main.js': main })), ['GET root /x strict']);
+});
+
+test('풀지 못한 플러그인의 route-coverage 범위를 등록 접두사 아래로 좁히지 않는다', async () => {
+  // `fp(routes)` 쪽이면 캡슐화가 꺼져 `/x`가 루트에 등록된다. 접두사 `/tenant` 아래만 가리키면 `/x`를 "없는 경로"로 읽게 된다.
+  const document = await scanNodeProject(pluginApp(["async function routes(a) { a.get('/x', async () => 'x'); }", 'const plugin = process.env.SHARED ? fp(routes) : routes;', "app.register(plugin, { prefix: '/tenant' });"]));
+  assert.deepEqual(factLines(document).filter((line) => line.includes(' /x ')), []);
+  const coverage = limitationsWith(document, 'route-coverage: 1 registration(s) of').map((entry) => entry.scope);
+  assert.deepEqual(coverage, [{ templatePrefixes: ['/'] }]);
+});
+
+test('전개로 가려진 prefixTrailingSlash는 기본값으로 읽지 않고 경로를 모르는 값으로 낸다', async () => {
+  // 실제 fastify: `{ ...o }`는 `/p/`만 등록한다. 예전에는 옵션이 없다고 보아 `/p`와 `/p/`를 모두 정적 사실로 냈다.
+  const document = await scanNodeProject({
+    'package.json': packageJson({ fastify: '5.2.0' }),
+    'src/app.js': [
+      "const Fastify = require('fastify');",
+      'const app = Fastify();',
+      "const o = { prefixTrailingSlash: 'slash' };",
+      "app.register(async (i) => { i.get('/', { ...o }, async () => 'p'); }, { prefix: '/p' });",
+      "app.register(async (i) => { i.get('/', { prefixTrailingSlash: 'slash' }, async () => 'q'); }, { prefix: '/q' });",
+      'module.exports = app;',
+    ].join('\n'),
+  });
+  assert.deepEqual(factLines(document), ['GET root /p{dynamic} - dynamic{"templatePrefixes":["/"]} narrowed', 'GET root /q/ strict']);
+});
+
+test('등록하는 파일이 최상위 await로 플러그인을 먼저 돌리는 순환 import면 뒤늦은 fp() 쓰기를 등록보다 앞이라고 확정하지 않는다', async () => {
+  // PR #64 재검토 5차 H4. 실제 fastify 5: 진입 파일이 `import './mount.js'`로 등록하는 파일을 먼저 평가하고, 그 파일은 진입 파일의
+  // `routes`(끌어올려진 함수 선언)를 순환 import로 받아 등록한 뒤 최상위 `await app.ready()`로 플러그인을 끝까지 돌린다. 진입
+  // 파일의 `fp(routes)`는 그 뒤에 실행되므로 캡슐화가 켜진 채 `/v1/x`가 등록된다. 예전에는 쓰기가 최상위 문장이라는 것만 보고
+  // 캡슐화가 꺼졌다고 확정해 없는 `/x`를 냈다.
+  const manifest = JSON.stringify({ type: 'module', dependencies: { fastify: '5.2.0', 'fastify-plugin': '5.0.0' } });
+  const entry = (imports: readonly string[]): string => ["import fp from 'fastify-plugin';", ...imports, "export async function routes(a) { a.get('/x', async () => 'x'); }", 'fp(routes);', ''].join('\n');
+  const mount = (tail: string): string => ["import fastify from 'fastify';", "import { routes } from './app.js';", 'export const app = fastify();', "app.register(routes, { prefix: '/v1' });", tail, ''].join('\n');
+  const unproven = 'GET root {dynamic} - dynamic{"templatePrefixes":["/"]}';
+  const awaited = await scanNodeProject({ 'package.json': manifest, 'src/app.js': entry(["import './mount.js';"]), 'src/mount.js': mount('await app.ready();') });
+  assert.deepEqual(factLines(awaited), [unproven]);
+  // 등록하는 파일이 아닌, 함께 불러온 다른 파일의 최상위 await여도 같다(`boot.js`가 `ready()`를 기다린다).
+  const elsewhere = await scanNodeProject({
+    'package.json': manifest,
+    'src/app.js': entry(["import './mount.js';", "import './boot.js';"]),
+    'src/mount.js': mount(''),
+    'src/boot.js': "import { app } from './mount.js';\nawait app.ready();\n",
+  });
+  assert.deepEqual(factLines(elsewhere), [unproven]);
+  // 최상위 await가 없으면 등록한 플러그인은 진입 파일이 끝까지 평가된 뒤에 돈다: `fp()`가 먼저다(과잉 보수 방지).
+  const plain = await scanNodeProject({ 'package.json': manifest, 'src/app.js': entry(["import './mount.js';"]), 'src/mount.js': mount('') });
+  assert.deepEqual(factLines(plain), ['GET root /x strict']);
+  // 순환이 없으면 등록하는 파일이 플러그인 파일을 끝까지 평가한 뒤라 최상위 await가 있어도 `fp()`가 먼저다.
+  const acyclic = await scanNodeProject({
+    'package.json': manifest,
+    'src/plugin.js': entry([]),
+    'src/main.js': ["import fastify from 'fastify';", "import { routes } from './plugin.js';", 'export const app = fastify();', "app.register(routes, { prefix: '/v1' });", 'await app.ready();', ''].join('\n'),
+  });
+  assert.deepEqual(factLines(acyclic), ['GET root /x strict']);
+});
+
+test('다른 모듈에서 가져온 함수를 fp()로 감싼 파일을 등록하는 파일이 불러오지 않으면 쓰기가 등록보다 앞이라고 확정하지 않는다', async () => {
+  // PR #64 재검토 6차 H4. 실제 fastify 5.12.5: `routes.js`가 함수를 내보내고, 진입 파일은 `import './mount.js'` 뒤에 그 함수를
+  // 가져와 `fp(routes)`로 감싼다. `mount.js`는 `routes.js`에서 바로 가져와 등록하고 최상위 `await app.ready()`로 플러그인을 돌린다.
+  // 순환 import가 없어도 `fp(routes)`는 플러그인이 캡슐화된 채 실행된 뒤라 실제 경로는 `/v1/x`다. 예전에는 순환일 때만 의심해
+  // 없는 `/x`를 냈다.
+  const manifest = JSON.stringify({ type: 'module', dependencies: { fastify: '5.2.0', 'fastify-plugin': '5.0.0' } });
+  const routes = "export async function routes(a) { a.get('/x', async () => 'x'); }\n";
+  const mount = (imports: readonly string[], tail: string): string => ["import fastify from 'fastify';", ...imports, "import { routes } from './routes.js';", 'export const app = fastify();', "app.register(routes, { prefix: '/v1' });", tail, ''].join('\n');
+  const wrap = (imports: readonly string[]): string => ["import fp from 'fastify-plugin';", ...imports, "import { routes } from './routes.js';", 'fp(routes);', ''].join('\n');
+  const unproven = 'GET root {dynamic} - dynamic{"templatePrefixes":["/"]}';
+  const sibling = await scanNodeProject({ 'package.json': manifest, 'src/routes.js': routes, 'src/app.js': wrap(["import './mount.js';"]), 'src/mount.js': mount([], 'await app.ready();') });
+  assert.deepEqual(factLines(sibling), [unproven]);
+  // 감싸는 파일을 누가 언제 불러오는지 모르면(등록하는 파일과 서로 닿지 않는다) 최상위 await가 없어도 같다.
+  const apart = await scanNodeProject({ 'package.json': manifest, 'src/routes.js': routes, 'src/wrap.js': wrap([]), 'src/mount.js': mount([], '') });
+  assert.deepEqual(factLines(apart), [unproven]);
+  // 등록하는 파일이 감싸는 파일을 불러오면 그 본문이 등록보다 먼저 끝난다: `fp()`가 먼저다(과잉 보수 방지).
+  const loaded = await scanNodeProject({ 'package.json': manifest, 'src/routes.js': routes, 'src/wrap.js': wrap([]), 'src/mount.js': mount(["import './wrap.js';"], 'await app.ready();') });
+  assert.deepEqual(factLines(loaded), ['GET root /x strict']);
+  // 감싼 결과를 내보내고 그것을 등록하는 흔한 모양도 그대로다.
+  const exported = await scanNodeProject({
+    'package.json': manifest,
+    'src/routes.js': routes,
+    'src/plugin.js': "import fp from 'fastify-plugin';\nimport { routes } from './routes.js';\nexport default fp(routes);\n",
+    'src/main.js': ["import fastify from 'fastify';", "import plugin from './plugin.js';", 'export const app = fastify();', "app.register(plugin, { prefix: '/v1' });", 'await app.ready();', ''].join('\n'),
+  });
+  assert.deepEqual(factLines(exported), ['GET root /x strict']);
 });

@@ -377,23 +377,26 @@ function tallyLimitations(tally: Tally, registrationOrder: boolean): LimitationE
 }
 
 /**
- * 제공 경로 한계를 만든다. 같은 (접두사, 설명, 스코프)는 한 문장으로 센다.
+ * 제공 경로 한계를 만든다. 같은 (종류, 설명)은 한 문장으로 세고 스코프는 합집합으로 묶는다.
+ *
+ * 예전에는 스코프가 다르면 따로 세어, `/a`와 `/b`에 한 번씩 등록한 같은 원인이 "1 registration(s) …"이라는 같은 문장 둘이
+ * 됐다. 문서 조립이 같은 문장을 하나로 줄이면서 스코프를 버려, `/a`·`/b`로 좁혀야 할 한계가 문서 전체에 걸렸고 무관한
+ * `/z` 호출의 오류까지 경고로 낮췄다(재검토 2차 H12). 이제 스코프가 있는 등록끼리는 접두사·method를 합치고 건수를 더한다.
+ * 스코프를 증명하지 못한 등록이 하나라도 섞였을 때만 문서 전체 한계다.
  *
  * @param provided 제공 경로 목록
  * @returns 한계 목록
  */
 function providedLimitations(provided: readonly FlatProvided[]): LimitationEntry[] {
-  const grouped = new Map<string, { entry: FlatProvided; count: number }>();
+  const grouped = new Map<string, { readonly entry: FlatProvided; readonly scope: ScopeAccumulator }>();
   for (const entry of provided) {
-    const key = JSON.stringify([entry.prefixKind, entry.description, entry.scope ?? null]);
-    const existing = grouped.get(key);
-    if (existing === undefined) grouped.set(key, { entry, count: 1 });
-    else existing.count += 1;
+    const key = JSON.stringify([entry.prefixKind, entry.description]);
+    const group = grouped.get(key) ?? { entry, scope: new ScopeAccumulator() };
+    grouped.set(key, group);
+    group.scope.add(entry.scope === undefined ? undefined : { templatePrefixes: entry.scope.templatePrefixes }, entry.scope?.methods);
   }
-  return [...grouped.values()].map(({ entry, count }) => {
-    const text = `${entry.prefixKind}: ${count} registration(s) of ${entry.description} can answer requests that have no route declaration in the project`;
-    return entry.scope === undefined ? { text } : { text, range: { templatePrefixes: entry.scope.templatePrefixes, ...(entry.scope.methods === undefined ? {} : { methods: entry.scope.methods }) } };
-  });
+  return [...grouped.values()].map(({ entry, scope }) =>
+    scope.entry(`${entry.prefixKind}: ${scope.count} registration(s) of ${entry.description} can answer requests that have no route declaration in the project`));
 }
 
 /**
@@ -462,6 +465,12 @@ class ScopeAccumulator {
 export const MAX_FLATTENED_ROUTES_PER_FACT = 2;
 
 /**
+ * 펼치며 지나가는 사건(라우트·mount·미들웨어·제공 경로) 수의 상한을 펼친 라우트 상한의 몇 배로 둘지다. 라우트마다 그 위의 mount를
+ * 함께 지나가므로 여유를 두되, 라우트 없이 mount·미들웨어만 곱으로 느는 트리는 여기서 멈춘다.
+ */
+export const MAX_VISITS_PER_FLATTENED_ROUTE = 4;
+
+/**
  * 펼치는 동안 문서가 낼 사실 수의 하한을 센다. 공유 하위 라우터를 여러 경로에 붙이면 펼친 라우트가 mount 단계마다 곱으로
  * 늘어(라우터 22개로 400만 개), 사실을 모두 만든 뒤의 상한 검사(route-document)에 닿기 전에 메모리를 다 쓴다. 그래서
  * 어댑터가 라우트를 펼칠 때마다 세고, 하한이 상한을 넘으면 펼치기를 멈춘다(문서는 사실 상한 실패로 끝난다).
@@ -483,6 +492,10 @@ export class NodeFactBudget {
   private readonly routeLimit: number;
   /** 지금까지 펼친 라우트 수다(조건부·method 없는 등록 포함) */
   private flattened = 0;
+  /** 펼치며 지나간 사건 수의 상한이다. 펼친 라우트 상한의 [MAX_VISITS_PER_FLATTENED_ROUTE]배다 */
+  private readonly visitLimit: number;
+  /** 지금까지 지나간 사건 수다(라우트·mount·미들웨어·제공 경로) */
+  private visited = 0;
   /** 세기 전에 모아 둔 라우트다. 처음 센 뒤에는 undefined다 */
   private pending: FlatRoute[] | undefined = [];
   /** 모아 둔 라우트의 (라우트, method) 쌍 수 */
@@ -494,6 +507,19 @@ export class NodeFactBudget {
   constructor(limit: number) {
     this.limit = limit;
     this.routeLimit = limit * MAX_FLATTENED_ROUTES_PER_FACT;
+    this.visitLimit = this.routeLimit * MAX_VISITS_PER_FLATTENED_ROUTE;
+  }
+
+  /**
+   * 사건 하나를 지나간다고 센다. 라우트가 하나도 없는 mount 트리(미들웨어만 둔 라우터를 단계마다 두 경로에 붙인 DAG)는 펼친 라우트
+   * 수가 늘지 않아, 이 수를 세지 않으면 방문이 단계마다 곱으로 늘어도 멈추지 않는다.
+   *
+   * @returns 계속 펼쳐도 되면 true, 상한을 넘었으면 false
+   */
+  visit(): boolean {
+    if (this.isExceeded) return false;
+    this.visited += 1;
+    return !this.isExceeded;
   }
 
   /** 하한이나 펼친 라우트 수가 상한을 넘었는지다. 넘었으면 어댑터는 남은 사건을 펼치지 않는다. */
@@ -507,7 +533,8 @@ export class NodeFactBudget {
    */
   get exceededCause(): RouteFactLimitCause | undefined {
     if (this.keys.size > this.limit) return 'facts';
-    return this.flattened > this.routeLimit ? 'flattened-routes' : undefined;
+    if (this.flattened > this.routeLimit) return 'flattened-routes';
+    return this.visited > this.visitLimit ? 'mounted-layers' : undefined;
   }
 
   /**

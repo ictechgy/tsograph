@@ -13,6 +13,7 @@ tsograph change-impact --project . --base HEAD~1 --respect-gitignore
 루트와 방문하는 하위 디렉터리의 `.gitignore`를 각각 그 디렉터리에 상대적으로 해석한다.
 가까운 규칙이 먼저 규칙을 덮어쓰며 `!` 재포함·`**`·anchor·escaped `#`/`!`/공백을 지원한다.
 제외된 부모 디렉터리는 내려가지 않으므로 그 안의 negation만으로 부모를 다시 포함할 수 없다.
+하위 `.gitignore`가 디렉터리 자체를 되살리면(`pkg/.gitignore`의 `!generated/`) 그 안의 파일도 Git처럼 다시 포함한다.
 기존 점 디렉터리·생성물·의존성 디렉터리 제외 및 symlink 비추적 정책도 유지한다.
 
 Git 저장소와 실행 파일이 없어도 동작한다. Git 설정·hooks·filters·소스 코드를 실행하지 않으며,

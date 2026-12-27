@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 
 import { createNodeFileSystem } from './file-system.ts';
+import { linkToDevZero, makeFifo } from './testing.test.ts';
 
 test('Node 구현은 realpath·종류·크기·바이트를 돌려준다', async () => {
   const directory = realpathSync(mkdtempSync(join(tmpdir(), 'tsograph-fs-')));
@@ -107,4 +108,17 @@ test('chunk reader는 invalid cap·symlink·directory·device를 안전하게 �
     symlinkSync(join(directory, 'a.txt'), join(directory, 'link'));
     for (const path of [directory, join(directory, 'link'), '/dev/null']) await assert.rejects(consume(path, 100));
   } finally { rmSync(directory, { recursive: true, force: true }); }
+});
+
+test('상한 읽기는 FIFO·장치를 기다리거나 끝없이 읽지 않고 거부한다 (Fable L2)', { skip: process.platform === 'win32' }, async () => {
+  const directory = realpathSync(mkdtempSync(join(tmpdir(), 'tsograph-fs-special-')));
+  try {
+    makeFifo(join(directory, 'fifo'));
+    linkToDevZero(join(directory, 'zero'));
+    const fileSystem = createNodeFileSystem();
+    await assert.rejects(fileSystem.readBytes(join(directory, 'fifo'), 16), /not a regular file/u);
+    await assert.rejects(fileSystem.readBytes(join(directory, 'zero'), 16), /not a regular file/u);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
 });

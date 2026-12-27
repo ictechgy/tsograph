@@ -15,16 +15,28 @@ import { CAPTURE_LIMITS, capture, CaptureError, materialize, type Capture } from
 /** 변경 분석의 명시적 입력이다. head 생략은 작업 트리다. */
 export interface ChangeOptions { readonly project: string; readonly base: string; readonly head?: string; readonly maxDepth: number; readonly maxReached: number; readonly dispatch: DispatchMode; readonly toolVersion: string; readonly generatedAt: Date }
 
-/** 전체 파일 내용으로 변경을 찾는다. 이름 변경은 양쪽 경로를 남기며 동일 바이트만 rename으로 연결한다. */
-export function changedFiles(before: Capture, after: Capture): { path: string; status: 'added' | 'deleted' | 'modified'; renamedFrom?: string }[] {
-  const rows: { path: string; status: 'added' | 'deleted' | 'modified'; renamedFrom?: string }[] = [];
-  for (const path of [...new Set([...before.files.keys(), ...after.files.keys()])].sort()) {
+/** 변경 파일 한 행이다. `content: "omitted"`는 바이트를 싣지 않고 Git blob id로만 비교한 큰 비소스 파일이다. */
+export interface ChangedFile { path: string; status: 'added' | 'deleted' | 'modified'; renamedFrom?: string; content?: 'omitted' }
+
+/**
+ * 전체 파일 내용으로 변경을 찾는다. 이름 변경은 양쪽 경로를 남기며 동일 바이트만 rename으로 연결한다.
+ *
+ * 파일당 예산을 넘어 바이트를 싣지 않은 파일(`unread`)은 blob id로 비교한다. 한쪽만 바이트가 있으면(크기가 예산을
+ * 넘나든 경우) 내용이 달라진 것이다. 이런 행은 그래프 선언이 없으므로 분석에서는 `unmappedFiles`로 남는다.
+ */
+export function changedFiles(before: Capture, after: Capture): ChangedFile[] {
+  const rows: ChangedFile[] = [];
+  const paths = new Set([...before.files.keys(), ...after.files.keys(), ...before.unread.keys(), ...after.unread.keys()]);
+  for (const path of [...paths].sort()) {
     const old = before.files.get(path), current = after.files.get(path);
-    if (old?.equals(current ?? Buffer.alloc(0)) && current !== undefined) continue;
-    rows.push({ path, status: old === undefined ? 'added' : current === undefined ? 'deleted' : 'modified' });
+    const oldBlob = before.unread.get(path), currentBlob = after.unread.get(path);
+    if (old !== undefined && current !== undefined && old.equals(current)) continue;
+    if (oldBlob !== undefined && oldBlob === currentBlob) continue;
+    const existed = old !== undefined || oldBlob !== undefined, exists = current !== undefined || currentBlob !== undefined;
+    rows.push({ path, status: !existed ? 'added' : !exists ? 'deleted' : 'modified', ...(oldBlob !== undefined || currentBlob !== undefined ? { content: 'omitted' as const } : {}) });
   }
-  for (const row of rows.filter((entry) => entry.status === 'added')) {
-    const old = rows.find((entry) => entry.status === 'deleted' && before.files.get(entry.path)!.equals(after.files.get(row.path)!));
+  for (const row of rows.filter((entry) => entry.status === 'added' && entry.content === undefined)) {
+    const old = rows.find((entry) => entry.status === 'deleted' && entry.content === undefined && before.files.get(entry.path)!.equals(after.files.get(row.path)!));
     if (old !== undefined) row.renamedFrom = old.path;
   }
   return rows;
@@ -64,9 +76,11 @@ async function analyze(input: Capture, directory: string, paths: readonly string
 export async function analyzeChange(options: ChangeOptions) {
   const start = performance.now();
   const root = realpathSync(options.project);
-  const before = capture(root, options.base);
-  const after = capture(root, options.head);
-  if (options.head === undefined && capture(root).digest !== after.digest) throw new CaptureError('working tree changed during capture; retry on stable input');
+  // before·after는 대부분의 blob을 공유한다. 같은 blob id는 한 번만 읽는다.
+  const blobs = new Map<string, Buffer>();
+  const before = capture(root, options.base, { blobs });
+  const after = capture(root, options.head, { blobs });
+  if (options.head === undefined && capture(root, undefined, { blobs }).digest !== after.digest) throw new CaptureError('working tree changed during capture; retry on stable input');
   const changes = changedFiles(before, after);
   const configuration = changes.some(({ path }) => /(?:^|\/)(?:[tj]sconfig[^/]*\.json|package(?:-lock)?\.json)$/u.test(path));
   const preparationMilliseconds = performance.now() - start;
@@ -84,7 +98,8 @@ export async function analyzeChange(options: ChangeOptions) {
       limitations: [
         'file-seeds: all declarations in changed files are candidates; unchanged declarations may be over-selected; configuration changes may select the entire graph',
         'static-candidates: paths and connected test/endpoint entries are review evidence, not predicted failures or permission to skip tests; empty results do not establish safety',
-        'capture-scope: ignored files, symlinks and submodules are not followed; external dependencies are not installed into historical captures; both traversal limitation lists apply',
+        'capture-scope: ignored files, symlinks and submodules are not followed; skip-worktree entries of a sparse checkout are read from the index, not reported as deleted; external dependencies are not installed into historical captures; both traversal limitation lists apply',
+        'oversized-files: non-source files over the per-file byte budget are counted in omittedFiles and compared by Git blob id only; they appear in changes with content "omitted" and their bytes are not analyzed',
         'unmapped-files: files without graph declarations may affect runtime configuration, contracts or generated code; these effects are not assessed',
         'snapshot-isolation: every witness belongs to one capture; no propagation path combines before and after edges',
         'seed-budget: at most 10000 seeds per capture are traversed; seedsTruncated marks omitted declarations and their unknown propagation',

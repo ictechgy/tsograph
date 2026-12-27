@@ -55,7 +55,8 @@ function clientOf(expression: ts.Expression, values: ClientValues, depth = 0): C
     || (values.project.configStatus.compilerContexts ?? 1) > 1 || values.mutationAnalysisIncomplete || root !== undefined && values.mutated.has(root);
   const binding = packageBindingOf(values.project.checker, node);
   if (binding !== undefined && ['default', '*'].includes(binding.name) && (binding.module === 'axios' || binding.module === 'ky')) {
-    return { library: binding.module, configs: [], unsafe };
+    // 패키지 전역 객체의 변경(`axios.defaults.baseURL = …`, interceptor 등록)은 어느 파일에서 했든, 패키지를 설치했든 안 했든 같다.
+    return { library: binding.module, configs: [], unsafe: unsafe || values.packageIsMutated(binding.module) };
   }
   if (ts.isIdentifier(node)) {
     const declaration = declarationOf(values.project.checker, node);
@@ -85,6 +86,28 @@ function isGlobal(expression: ts.Expression, name: string, values: ClientValues)
   return symbol === undefined || !(symbol.declarations ?? []).some((d) => values.project.pathOf(d.getSourceFile()) !== undefined);
 }
 
+/**
+ * 식이 문자열 URL임을 증명한다: 문자열 리터럴·템플릿, 상수로 풀리는 문자열, 또는 타입이 문자열 계열인 식이다. 타입을 모르는
+ * 값(`any`, JavaScript의 매개변수)과 객체 타입은 axios 설정 객체일 수 있다.
+ *
+ * @param expression 첫 인자 식
+ * @param values 값 해석기
+ * @returns 문자열 URL이면 true
+ */
+function isProvenUrl(expression: ts.Expression, values: ClientValues): boolean {
+  const node = unwrap(expression);
+  if (ts.isStringLiteralLike(node) || ts.isTemplateExpression(node) || values.string(node) !== undefined) return true;
+  let type: ts.Type;
+  try {
+    type = values.project.checker.getTypeAtLocation(node);
+  } catch {
+    // 구문 오류가 있는 파일에서 checker가 던지면 증명하지 못한 것으로 본다.
+    return false;
+  }
+  const parts = type.isUnion() ? type.types : [type];
+  return parts.every((part) => (part.flags & ts.TypeFlags.StringLike) !== 0);
+}
+
 /** 라우트 요청만 선택한다. create·extend·일반 객체의 get은 요청이 아니다. */
 function sinkOf(call: ts.CallExpression, values: ClientValues, wrappers: ClientWrappers | undefined, models: TypedClientModels | undefined, depth = 0,
   substitutions: ReadonlyMap<ts.Symbol, ts.Expression> = new Map()): Sink | undefined {
@@ -102,8 +125,14 @@ function sinkOf(call: ts.CallExpression, values: ClientValues, wrappers: ClientW
     const aliases = client.library === 'axios' ? ['get', 'head', 'post', 'put', 'patch', 'delete', 'options'] : ['get', 'head', 'post', 'put', 'patch', 'delete'];
     if (direct === undefined && !(client.library === 'axios' && member === 'request') && !aliases.includes(member ?? '')) return undefined;
     const fixed = direct === undefined && member !== 'request' ? member!.toUpperCase() : undefined;
-    const first = call.arguments[0] === undefined ? undefined : values.resolve(substitute(call.arguments[0]));
-    const objectCall = client.library === 'axios' && fixed === undefined && (first === undefined || ts.isObjectLiteralExpression(first));
+    const firstArgument = call.arguments[0] === undefined ? undefined : substitute(call.arguments[0]);
+    const first = firstArgument === undefined ? undefined : values.resolve(firstArgument);
+    const objectCall = client.library === 'axios' && fixed === undefined && (firstArgument === undefined || first !== undefined && ts.isObjectLiteralExpression(first));
+    // `axios(arg)`·`axios.request(arg)`의 인자가 설정 객체일 수 있으면(문자열 URL임을 증명하지 못함) method·url을 모른다.
+    // 예전에는 호출 결과 같은 인자에서 둘째 인자가 없다는 것을 "설정에 method 없음"으로 읽어 GET을 확정했다.
+    if (client.library === 'axios' && fixed === undefined && !objectCall && firstArgument !== undefined && !isProvenUrl(firstArgument, values)) {
+      return { library: 'axios', configs: [...client.configs, null], unsafe: client.unsafe };
+    }
     const configArgument = objectCall ? call.arguments[0] : call.arguments[fixed !== undefined && ['POST', 'PUT', 'PATCH'].includes(fixed) && client.library === 'axios' ? 2 : 1];
     const configs = [...client.configs, values.config(configArgument === undefined ? undefined : substitute(configArgument))];
     const url = objectCall ? configValue(configs, 'url') : call.arguments[0] === undefined ? undefined : substitute(call.arguments[0]);
@@ -309,6 +338,15 @@ function extractClientContext(project: NodeProject, service: string | undefined,
           if (url.dynamic) limitations.add('dynamic-route-calls: request path or configuration cannot be proven without execution');
           if (url.pathAnchor === 'base') limitations.add('unresolved-route-prefix: request base or relative URL prefix is not statically known');
           if (method === undefined || !methods.has(method)) limitations.add('route-call-coverage: some request methods cannot be proven');
+          // 요청 interceptor는 config를 바꿔 돌려줄 수 있어, 변경·유출된 axios 클라이언트의 호출은 method도 선언대로가 아닐 수 있다.
+          const intercepted = sink.library === 'axios' && (sink.unsafe || options.unsafe) && values.requestInterceptorsSeen;
+          if (intercepted) limitations.add('route-call-coverage: axios request interceptors can replace the request method; calls through a client that is mutated or escapes use methodDynamic');
+          // 기본 method(`defaults.method = 'post'`)는 method를 쓰지 않은 호출(`axios('/users')`·`axios({ url })`)에 적용된다.
+          // `create({ method: 'put' })`의 method도 인스턴스의 기본값이라 `api.defaults.method = 'post'`로 바뀐다. 예전에는 create 설정에
+          // method가 있으면 호출이 직접 쓴 것으로 보고 PUT으로 확정했다(재검토 3차 H7).
+          const ownMethod = sink.library === 'axios' ? configValue(sink.configs.slice(-1), 'method') : methodExpression;
+          const defaulted = sink.library === 'axios' && sink.forcedMethod === undefined && ownMethod === undefined && (sink.unsafe || options.unsafe) && values.defaultMethodSeen;
+          if (defaulted) limitations.add('route-call-coverage: axios defaults can set the request method; calls without a method through a client that is mutated or escapes use methodDynamic');
           if (sink.unsafe) {
             uncertainReceiverCount++;
             if (uncertainReceivers.length < 8) {
@@ -319,7 +357,7 @@ function extractClientContext(project: NodeProject, service: string | undefined,
           const factService = sink.typedService ?? service;
           const id = scopeIdOf(node, path);
           facts.push({ kind: 'route-call', ...url,
-            ...(method !== undefined && methods.has(method) ? { method: method as HttpMethod } : { methodDynamic: true }),
+            ...(method !== undefined && methods.has(method) && !intercepted && !defaulted ? { method: method as HttpMethod } : { methodDynamic: true }),
             ...(factService === undefined ? {} : { service: factService }), ...(test ? { testSource: true } : {}),
             location: project.locationOf(node), symbol: { qualifiedName: id, usr: id } });
         }

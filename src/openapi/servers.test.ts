@@ -38,6 +38,11 @@ test('문서 기준 상대 URL은 앞부분을 알 수 없어 base 꼬리다', (
   assert.deepEqual(resolvePlain('v1'), { roots: [], baseTails: ['/v1'] });
   assert.deepEqual(resolvePlain('./v1/'), { roots: [], baseTails: ['/v1'] });
   assert.deepEqual(resolvePlain('../x/v2'), { roots: [], baseTails: ['/x/v2'] });
+  // 퍼센트 인코딩한 점 세그먼트도 URL 해석에서는 `.`·`..`다(`https://h/docs/spec.json` 기준 `v1/%2e%2e/v2` → `/docs/v2`).
+  // 예전에는 `/v1/../v2`를 확정한 꼬리로 남겨 올바른 요청과 맞지 않았다.
+  for (const url of ['v1/%2e%2e/v2', 'v1/%2E%2E/v2', 'v1/.%2e/v2', 'v1/%2e./v2', 'v1/../v2']) assert.deepEqual(resolvePlain(url), { roots: [], baseTails: ['/v2'] }, url);
+  for (const url of ['%2e/v2', './v2', 'x/%2E/../v2']) assert.deepEqual(resolvePlain(url), { roots: [], baseTails: ['/v2'] }, url);
+  assert.deepEqual(resolvePlain('v1/%2e%2e'), { roots: [], baseTails: [''] });
   assert.deepEqual(resolvePlain(''), { roots: [], baseTails: [''] });
   assert.deepEqual(resolvePlain('.'), { roots: [], baseTails: [''] });
 });

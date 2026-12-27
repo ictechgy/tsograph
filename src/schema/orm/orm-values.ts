@@ -9,6 +9,7 @@
 
 import ts from 'typescript';
 
+import type { SymbolWrites } from '../../scan/write-index.ts';
 import { type BindingOrigin, type OrmBinder } from './orm-binder.ts';
 import type { DrizzleTable, SequelizeModel, TypeormEntity } from './orm-model.ts';
 
@@ -25,8 +26,8 @@ export type OrmValue =
   | { readonly kind: 'drizzle-creator'; readonly rename: ((name: string) => string) | undefined }
   | { readonly kind: 'drizzle-table'; readonly table: DrizzleTable }
   /** `schema`는 관계형 쿼리 스키마를 주는 식(`drizzle(c, { schema })`) 또는 타입 인자(`typeof schema`)다. */
-  | { readonly kind: 'drizzle-db'; readonly schema: ts.Expression | ts.TypeNode | undefined }
-  | { readonly kind: 'drizzle-query'; readonly schema: ts.Expression | ts.TypeNode | undefined }
+  | { readonly kind: 'drizzle-db'; readonly schema: DrizzleSchemaSource }
+  | { readonly kind: 'drizzle-query'; readonly schema: DrizzleSchemaSource }
   | { readonly kind: 'typeorm-entity'; readonly entity: TypeormEntity }
   | { readonly kind: 'typeorm-repository'; readonly entity: TypeormEntity }
   | { readonly kind: 'typeorm-manager' }
@@ -120,6 +121,10 @@ export class OrmEvaluator {
   private readonly rules: OrmValueRules[] = [];
   /** 식 노드 → 값 메모다. */
   private readonly memo = new Map<ts.Node, OrmValue>();
+  /** 대체식의 왼쪽을 "값이 있을 때의 값"으로 읽는 동안 쓰는 메모다(같은 식이라도 보통 값과 다를 수 있다). */
+  private readonly presentMemo = new Map<ts.Node, OrmValue>();
+  /** 대체식의 왼쪽을 읽는 중인 깊이다(0이면 보통 평가). */
+  private presenting = 0;
   /**
    * 타입 노드 → 값 메모다. 깊이 상한·순환 감지에 한 번도 걸리지 않고 계산한 값만 둔다. 같은 별칭을 여러 번
    * 참조하는 합 타입 사슬을 참조마다 다시 펼치면 비용이 분기^깊이로 커진다. 깊이 폭을 함께 둬, 더 깊은 위치에서
@@ -188,6 +193,7 @@ export class OrmEvaluator {
   /** 메모를 비운다. 선언 수집이 끝나 규칙의 답이 바뀔 수 있을 때 부른다. */
   resetCache(): void {
     this.memo.clear();
+    this.presentMemo.clear();
     this.typeMemo.clear();
     this.cutTypeMemo.clear();
   }
@@ -199,14 +205,16 @@ export class OrmEvaluator {
    * @returns 값
    */
   valueOf(expression: ts.Expression): OrmValue {
-    const cached = this.memo.get(expression);
+    // 대체식의 왼쪽을 읽는 동안에는 조건식의 nullish 갈래를 빼고 읽으므로({@link presentValue}) 메모를 따로 둔다.
+    const memo = this.presenting > 0 ? this.presentMemo : this.memo;
+    const cached = memo.get(expression);
     if (cached !== undefined) return cached;
     if (this.computing.has(expression)) return this.cycleCut(expression);
     if (this.depth >= MAX_DEPTH) return this.depthCut(expression);
     this.enter(expression);
     try {
       const value = this.compute(expression);
-      this.memo.set(expression, value);
+      memo.set(expression, value);
       return value;
     } finally {
       this.leave(expression);
@@ -458,10 +466,24 @@ export class OrmEvaluator {
     switch (origin.kind) {
       case 'external': return { kind: 'external', module: origin.module, name: origin.name };
       case 'module': return { kind: 'module', sourceFile: origin.sourceFile };
-      case 'declaration': return this.declarationValue(origin.declaration);
+      case 'declaration': return this.unreachedInitializer(origin.declaration, node) ?? this.declarationValue(origin.declaration);
       case 'global': return ts.isIdentifier(node) ? this.firstRule((rules) => rules.global?.(origin.name, node)) : UNKNOWN;
       default: return UNKNOWN;
     }
+  }
+
+  /**
+   * 읽는 자리에서 아직 실행됐다고 볼 수 없는 `var` 초기값이면 그 값 대신 쓸 값이다. 조건 아래 블록의 초기값
+   * (`if (flag) { var name = 'old'; }`)과 읽기보다 뒤에 있는 초기값은 읽는 값이 아닐 수 있으므로 타입 표기만 본다
+   * (재검토 3차 H2).
+   *
+   * @param declaration 선언
+   * @param read 읽는 자리
+   * @returns 대신 쓸 값, 초기값을 믿어도 되면 undefined
+   */
+  private unreachedInitializer(declaration: ts.Declaration, read: ts.Node): OrmValue | undefined {
+    if (!ts.isVariableDeclaration(declaration) || declaration.initializer === undefined || this.binder.writes.initializerReaches(declaration, read)) return undefined;
+    return declaration.type === undefined ? UNKNOWN : this.typeValue(declaration.type);
   }
 
   /**
@@ -506,14 +528,16 @@ export class OrmEvaluator {
   }
 
   /**
-   * 객체 리터럴의 속성 값 식을 스프레드까지 따라 찾는다(뒤의 속성이 앞을 덮는다).
+   * 객체 리터럴의 속성 값 식을 스프레드까지 따라 찾는다(뒤의 속성이 앞을 덮는다). 그 객체를 담은 변수의 속성이 선언
+   * 뒤에 바뀌면(`T.u = 'b'`, `Object.assign(T, …)`) 리터럴의 값을 믿지 않는다.
    *
    * @param object 객체 리터럴
    * @param name 속성 이름
    * @param depth 스프레드 깊이
-   * @returns 값 식, 없으면 undefined, 풀지 못한 스프레드가 가릴 수 있으면 null
+   * @returns 값 식, 없으면 undefined, 풀지 못한 스프레드가 가리거나 선언 뒤의 쓰기가 바꿀 수 있으면 null
    */
   propertyOf(object: ts.ObjectLiteralExpression, name: string, depth = 0): ts.Expression | undefined | null {
+    if (this.memberMutated(object, name)) return null;
     for (let index = object.properties.length - 1; index >= 0; index--) {
       const property = object.properties[index]!;
       if (ts.isPropertyAssignment(property) && propertyNameText(property.name) === name) return property.initializer;
@@ -577,13 +601,142 @@ export class OrmEvaluator {
     if (ts.isObjectLiteralExpression(expression)) return { kind: 'object', node: expression };
     if (ts.isArrowFunction(expression) || ts.isFunctionExpression(expression)) return { kind: 'function', node: expression };
     if (ts.isConditionalExpression(expression)) {
-      return sameValue([expression.whenTrue, expression.whenFalse].filter((branch) => !isNullish(branch)).map((branch) => this.valueOf(branch)));
+      const value = sameValue([expression.whenTrue, expression.whenFalse].filter((branch) => !isNullish(branch)).map((branch) => this.valueOf(branch)));
+      // nullish 갈래가 있으면 이 식은 값이 없을 수도 있다. 이름을 정하는 값(문자열·객체·테이블 등)은 "없으면 기본 이름"으로 읽히므로
+      // 다른 갈래로 확정하지 않는다: `text(flag ? 'old' : void 0)`·`@Entity(flag ? 'old' : undefined)`의 실제 이름은 기본 이름일 수
+      // 있다(재검토 5차 H8). 클라이언트·저장소 같은 수신자 종류는 값이 없으면 호출 자체가 없으므로 그대로 읽는다. 대체식의 왼쪽을
+      // 읽는 중이면 nullish 갈래는 대체식이 오른쪽 값과 견주어 따지므로 값이 있는 갈래를 그대로 돌려준다.
+      const optional = this.presenting === 0 && (isNullish(expression.whenTrue) || isNullish(expression.whenFalse));
+      return optional && NAMING_KINDS.has(value.kind) ? UNKNOWN : value;
     }
-    if (ts.isBinaryExpression(expression) && isFallbackOperator(expression.operatorToken.kind)) {
-      const left = this.valueOf(expression.left);
-      return left.kind === 'unknown' ? this.valueOf(expression.right) : left;
-    }
+    if (ts.isBinaryExpression(expression) && isFallbackOperator(expression.operatorToken.kind)) return this.fallbackValue(expression);
     return UNKNOWN;
+  }
+
+  /**
+   * 식이 값을 가질 때의 값이다: 변수·속성·호출을 따라가며 만나는 조건식의 nullish 갈래를 빼고 읽는다. 대체식(`??`·`||`)의 왼쪽만
+   * 이렇게 읽는다 — 값이 없는 경우는 대체식이 {@link mayBeNullish}로 따로 따진다.
+   *
+   * @param expression 식
+   * @returns 값이 있을 때의 값
+   */
+  private presentValue(expression: ts.Expression): OrmValue {
+    this.presenting++;
+    try {
+      return this.valueOf(expression);
+    } finally {
+      this.presenting--;
+    }
+  }
+
+  /**
+   * `left ?? right`·`left || right`의 값이다. 왼쪽이 `null`·`undefined` 리터럴이면 오른쪽이고, 왼쪽을 알면 왼쪽이다
+   * (`||`에서 빈 문자열은 오른쪽). 왼쪽을 모르면 오른쪽이 클라이언트·저장소 같은 수신자 종류일 때만 오른쪽으로 읽는다
+   * (`globalThis.pool ?? new Pool()`): 이름을 정하는 값(문자열·객체·함수·테이블·엔터티)은 왼쪽이 실행 중에 다른 값을
+   * 줄 수 있으므로 모른다(`process.env.TABLE ?? 'defaults'`).
+   *
+   * @param expression `??`·`||` 식
+   * @returns 값
+   */
+  private fallbackValue(expression: ts.BinaryExpression): OrmValue {
+    if (isNullish(skipExpressionWrappers(expression.left))) return this.valueOf(expression.right);
+    // 왼쪽은 값이 있을 때의 값으로 읽는다: nullish 갈래는 아래에서 오른쪽 값과 견주어 따진다.
+    const left = this.presentValue(expression.left);
+    const isLogicalOr = expression.operatorToken.kind === ts.SyntaxKind.BarBarToken;
+    if (left.kind === 'string' && left.value === '' && isLogicalOr) return this.valueOf(expression.right);
+    // 왼쪽이 `cond ? 'old' : null`처럼 nullish일 수 있으면 오른쪽도 결과일 수 있다: 두 값이 같을 때만 그 값이다.
+    if (left.kind !== 'unknown') return this.mayBeNullish(expression.left, 0) ? sameValue([left, this.valueOf(expression.right)]) : left;
+    const right = this.valueOf(expression.right);
+    return NAMING_KINDS.has(right.kind) ? UNKNOWN : right;
+  }
+
+  /**
+   * 식이 `null`·`undefined`가 될 수 있는지 구문으로 본다: nullish 리터럴, nullish 갈래가 있는 조건식, 오른쪽이 nullish일 수 있는
+   * `??`·`||`, 그런 식을 초기값·대입값으로 가진 변수, 그런 식을 값으로 가진 객체 속성(`names.table`), 그런 식을 돌려주는 프로젝트
+   * 함수의 호출(`getName()`)이다. 조건식의 값({@link literalValue})은 nullish 갈래를 빼고 읽으므로, 대체식(`??`·`||`)은 이것으로
+   * 빠진 갈래를 되살린다. 속성·호출을 거치면 갈래가 사라져 `names.table ?? 'live'`가 `'old'`로 굳던 것을 막는다(재검토 2차 H8).
+   * 출처를 따라가지 못한 속성·구조 분해·매개변수는 nullish일 수 있다고 본다.
+   *
+   * @param expression 식
+   * @param depth 변수·갈래를 따라간 깊이
+   * @returns nullish일 수 있으면 true(깊이 상한을 넘으면 그럴 수 있다고 본다)
+   */
+  mayBeNullish(expression: ts.Expression, depth = 0): boolean {
+    let node = skipExpressionWrappers(expression);
+    // `await`는 값을 꺼낼 뿐이라 기다린 식이 nullish일 수 있으면 결과도 그렇다.
+    while (ts.isAwaitExpression(node)) node = skipExpressionWrappers(node.expression);
+    if (depth > 8 || isNullish(node)) return true;
+    if (ts.isConditionalExpression(node)) return this.mayBeNullish(node.whenTrue, depth + 1) || this.mayBeNullish(node.whenFalse, depth + 1);
+    if (ts.isBinaryExpression(node) && isFallbackOperator(node.operatorToken.kind)) return this.mayBeNullish(node.right, depth + 1);
+    if (ts.isPropertyAccessExpression(node)) return this.memberMayBeNullish(node, node.name.text, depth);
+    if (ts.isElementAccessExpression(node)) return !ts.isStringLiteralLike(node.argumentExpression) || this.memberMayBeNullish(node, node.argumentExpression.text, depth);
+    if (ts.isCallExpression(node)) return this.callMayBeNullish(node, depth);
+    if (!ts.isIdentifier(node)) return false;
+    const origin = this.binder.originOf(node);
+    return origin.kind === 'declaration' && this.declarationMayBeNullish(origin.declaration, depth);
+  }
+
+  /**
+   * 선언이 담은 값이 nullish일 수 있는지 본다: 변수의 초기값과 대입값, `export default 식`의 식이다. 구조 분해 원소와 매개변수는
+   * 출처를 따라가지 않으므로 그럴 수 있다고 본다. 함수·클래스 선언은 값이 있다.
+   *
+   * @param declaration 선언
+   * @param depth 깊이
+   * @returns nullish일 수 있으면 true
+   */
+  private declarationMayBeNullish(declaration: ts.Declaration, depth: number): boolean {
+    if (ts.isBindingElement(declaration) || ts.isParameter(declaration)) return true;
+    if (ts.isExportAssignment(declaration)) return this.mayBeNullish(declaration.expression, depth + 1);
+    if (!ts.isVariableDeclaration(declaration) || declaration.initializer === undefined) return false;
+    const symbol = this.binder.declaredSymbol(declaration);
+    const assigned = symbol === undefined ? [] : this.binder.writes.writes(symbol)?.assignments ?? [];
+    return [declaration.initializer, ...assigned.map((assignment) => assignment.right)].some((value) => this.mayBeNullish(value, depth + 1));
+  }
+
+  /**
+   * `owner.name`·`owner['name']`이 nullish일 수 있는지 본다. 수신자가 객체 리터럴로 풀리고 그 속성의 값 식이 nullish가 아닐 때만
+   * 아니다(없는 속성은 `undefined`다).
+   *
+   * @param access 접근 식
+   * @param name 속성 이름
+   * @param depth 깊이
+   * @returns nullish일 수 있으면 true
+   */
+  private memberMayBeNullish(access: ts.PropertyAccessExpression | ts.ElementAccessExpression, name: string, depth: number): boolean {
+    // 선택적 체인은 앞의 어느 `?.`에서든 끊기면 식 전체가 `undefined`다: `cfg?.names.table`의 `.table`에는 `?.`가 없어도 그렇다.
+    // 예전에는 그 접근 자신의 `?.`만 봐서 `cfg?.names.table ?? 'live'`의 왼쪽을 `'old'`로 확정했다(재검토 5차 H8).
+    if ((access.flags & ts.NodeFlags.OptionalChain) !== 0) return true;
+    const owner = this.valueOf(access.expression);
+    // 이름공간 import(`import * as names from './names'`)의 멤버는 그 모듈이 내보낸 선언이다. 예전에는 객체 리터럴만 따라가
+    // `names.table ?? 'live'`의 nullish 갈래를 잊고 `'old'`로 확정했다(재검토 3차 H8).
+    if (owner.kind === 'module') {
+      const origin = this.binder.exportsOf(owner.sourceFile).get(name);
+      if (origin === undefined) return true;
+      return origin.kind === 'declaration' ? this.declarationMayBeNullish(origin.declaration, depth) : origin.kind === 'unknown';
+    }
+    if (owner.kind !== 'object') return owner.kind === 'unknown';
+    const found = this.propertyOf(owner.node, name, 0);
+    return found === undefined || found === null || this.mayBeNullish(found, depth + 1);
+  }
+
+  /**
+   * 호출 결과가 nullish일 수 있는지 본다. 프로젝트 함수면 반환 타입 표기나 return 식을 보고, 규칙이 값을 정한 호출(`pgTable()`,
+   * `drizzle()`)은 객체를 돌려주므로 아니다.
+   *
+   * @param call 호출 식
+   * @param depth 깊이
+   * @returns nullish일 수 있으면 true
+   */
+  private callMayBeNullish(call: ts.CallExpression, depth: number): boolean {
+    if ((call.flags & ts.NodeFlags.OptionalChain) !== 0) return true;
+    const callee = this.callableValue(this.valueOf(call.expression));
+    if (callee.kind !== 'function') return false;
+    const fn = callee.node;
+    if (fn.type !== undefined) return mentionsNullishType(fn.type);
+    const body = (fn as ts.FunctionLikeDeclaration).body;
+    if (body === undefined) return true;
+    if (!ts.isBlock(body)) return this.mayBeNullish(body, depth + 1);
+    return mayReturnNothing(body) || returnExpressions(body).some((value) => this.mayBeNullish(value, depth + 1));
   }
 
   /**
@@ -868,9 +1021,55 @@ export class OrmEvaluator {
   private variableValue(declaration: ts.VariableDeclaration): OrmValue {
     const fromInitializer = declaration.initializer === undefined || !ts.isIdentifier(declaration.name)
       ? UNKNOWN
-      : this.valueOf(declaration.initializer);
+      : this.assignedValue(declaration, declaration.initializer);
     if (fromInitializer.kind !== 'unknown' || declaration.type === undefined) return fromInitializer;
     return this.typeValue(declaration.type);
+  }
+
+  /**
+   * 초기값 있는 변수가 읽는 자리에서 가질 값이다. 다시 대입되는 `let`·`var`는 초기값과 모든 대입의 우변이 같은 값일
+   * 때만 그 값이다(`let t = 'one'; t = 'two'`는 모른다, 복합 대입·증감·구조 분해 대입이 있으면 모른다). 속성이 바뀌는
+   * 변수가 자기 초기값이 아닌 객체(함수가 돌려준 객체 등)를 가리키면 그 객체의 속성을 믿지 않는다.
+   *
+   * @param declaration 변수 선언
+   * @param initializer 초기값
+   * @returns 값
+   */
+  private assignedValue(declaration: ts.VariableDeclaration, initializer: ts.Expression): OrmValue {
+    const initial = this.valueOf(initializer);
+    const symbol = this.binder.declaredSymbol(declaration);
+    if (symbol === undefined) return initial;
+    const index = this.binder.writes;
+    const value = index.isReassigned(symbol) ? this.reassignedValue(initial, index.writes(symbol)) : initial;
+    if (value.kind !== 'object' || objectAnchor(value.node) !== undefined) return value;
+    return index.isMutated(symbol) || index.isDeeplyMutated(symbol) ? UNKNOWN : value;
+  }
+
+  /**
+   * 다시 대입되는 변수의 값이다: 모든 쓰기가 단순 `=`이고 초기값·우변이 모두 같은 값이면 그 값이다.
+   *
+   * @param initial 초기값의 값
+   * @param writes 쓰기 기록(다시 선언만 됐으면 undefined)
+   * @returns 값
+   */
+  private reassignedValue(initial: OrmValue, writes: SymbolWrites | undefined): OrmValue {
+    if (writes === undefined || !writes.plain) return UNKNOWN;
+    return sameValue([initial, ...writes.assignments.map((assignment) => this.valueOf(assignment.right))]);
+  }
+
+  /**
+   * 객체 리터럴의 자기 속성 `name`이 선언 뒤에 바뀔 수 있는지 본다. 리터럴이 변수 초기값(또는 그 안쪽)이면 그 변수에
+   * 대한 속성 쓰기·`Object.assign`·별칭을 통한 쓰기를 쓰기 색인에 묻는다.
+   *
+   * @param object 객체 리터럴
+   * @param name 속성 이름
+   * @returns 바뀔 수 있으면 true
+   */
+  private memberMutated(object: ts.ObjectLiteralExpression, name: string): boolean {
+    const anchor = objectAnchor(object);
+    const symbol = anchor === undefined ? undefined : this.binder.declaredSymbol(anchor.declaration);
+    if (anchor === undefined || symbol === undefined) return false;
+    return anchor.depth === 0 ? this.binder.writes.isMutated(symbol, name) : this.binder.writes.isDeeplyMutated(symbol);
   }
 
   /**
@@ -880,6 +1079,20 @@ export class OrmEvaluator {
    * @returns 값
    */
   private bindingElementValue(element: ts.BindingElement): OrmValue {
+    const destructured = this.destructuredValue(element);
+    // `let { table } = { table: 'before' }; table = 'after';`: 구조 분해로 만든 지역 변수도 다시 대입될 수 있다.
+    const symbol = this.binder.declaredSymbol(element);
+    if (symbol === undefined || !this.binder.writes.isReassigned(symbol)) return destructured;
+    return this.reassignedValue(destructured, this.binder.writes.writes(symbol));
+  }
+
+  /**
+   * 구조 분해 원소가 선언될 때 받는 값이다(그 뒤의 대입은 보지 않는다).
+   *
+   * @param element 구조 분해 원소
+   * @returns 값
+   */
+  private destructuredValue(element: ts.BindingElement): OrmValue {
     const pattern = element.parent;
     const owner = pattern.parent;
     if (!ts.isObjectBindingPattern(pattern)) return UNKNOWN;
@@ -1044,19 +1257,27 @@ function memberSignatureType(members: ts.NodeArray<ts.TypeElement>, name: string
 }
 
 /**
- * 괄호·`as`·non-null 래퍼를 벗긴다.
+ * 값을 바꾸지 않는 껍질(괄호, `as`·`satisfies`·`<T>` 단언, non-null `!`)을 벗긴다. 타입 표기는 실행 중의 값을 바꾸지
+ * 못하므로 값 평가와 nullish 판정이 같은 식을 보게 한다. 예전에는 `satisfies`와 `<T>` 단언을 벗기지 않아
+ * `(false ? 'old' : null) satisfies string | null`의 nullish 갈래를 잊었다(재검토 4차 H8).
  *
  * @param expression 식
  * @returns 벗긴 식
  */
 function skipExpressionWrappers(expression: ts.Expression): ts.Expression {
   let current = expression;
-  while (ts.isParenthesizedExpression(current) || ts.isNonNullExpression(current) || ts.isAsExpression(current)) current = current.expression;
+  while (isValueWrapper(current)) current = (current as ts.ParenthesizedExpression).expression;
   return current;
 }
 
 /**
- * 여러 값이 모두 같은 종류·대상이면 그 값, 아니면 unknown이다.
+ * Drizzle 관계형 쿼리 스키마의 출처다: 스키마 식·타입, 없음(undefined), 또는 `'unknown'`(옵션을 줬지만 읽지 못함 — 변수에 다시
+ * 대입한 옵션, 선언 뒤에 쓴 `schema` 속성, 풀지 못한 전개). `'unknown'`은 "스키마 없음"이 아니므로 export 이름으로 대신하지 않는다.
+ */
+export type DrizzleSchemaSource = ts.Expression | ts.TypeNode | undefined | 'unknown';
+
+/**
+ * 여러 값이 모두 같은 대상이면 그 값, 아니면 unknown이다(하나라도 모르면 unknown).
  *
  * @param values 값 목록
  * @returns 공통 값
@@ -1068,19 +1289,85 @@ export function sameValue(values: readonly OrmValue[]): OrmValue {
 }
 
 /**
- * 두 값이 같은 대상인지 본다(종류와 테이블·엔터티·모델 동일성).
+ * 두 값이 같은 대상인지 본다. 종류만 같아서는 같지 않다: 문자열은 글자, 객체·함수는 같은 노드, 테이블·엔터티·모델은
+ * 같은 선언, 외부 export는 같은 모듈·이름이어야 한다. 비교 방법을 정하지 않은 종류는 다르다고 본다(같은 종류의 두
+ * 값을 한쪽으로 확정하지 않기 위해).
  *
  * @param left 왼쪽
  * @param right 오른쪽
  * @returns 같으면 true
  */
 function sameTarget(left: OrmValue, right: OrmValue): boolean {
-  if (left.kind !== right.kind) return false;
-  if (left.kind === 'drizzle-table' && right.kind === 'drizzle-table') return left.table === right.table;
-  if ((left.kind === 'typeorm-entity' || left.kind === 'typeorm-repository')
-    && (right.kind === 'typeorm-entity' || right.kind === 'typeorm-repository')) return left.entity === right.entity;
-  if (left.kind === 'sequelize-model' && right.kind === 'sequelize-model') return left.model === right.model;
-  return true;
+  if (left === right) return true;
+  switch (left.kind) {
+    case 'string': return right.kind === 'string' && left.value === right.value;
+    case 'object': return right.kind === 'object' && left.node === right.node;
+    case 'function': return right.kind === 'function' && left.node === right.node;
+    case 'module': return right.kind === 'module' && left.sourceFile === right.sourceFile;
+    case 'external': return right.kind === 'external' && left.module === right.module && left.name === right.name;
+    case 'drizzle-schema': return right.kind === 'drizzle-schema' && left.schema === right.schema;
+    case 'drizzle-creator': return right.kind === 'drizzle-creator' && left.rename === right.rename;
+    case 'drizzle-table': return right.kind === 'drizzle-table' && left.table === right.table;
+    case 'drizzle-db':
+    case 'drizzle-query': return right.kind === left.kind && sameSchemaSource(left.schema, right.schema);
+    case 'typeorm-entity':
+    case 'typeorm-repository': return right.kind === left.kind && left.entity === right.entity;
+    case 'sequelize-model': return right.kind === 'sequelize-model' && left.model === right.model;
+    case 'sql-client':
+    case 'sql-tag': return right.kind === left.kind && left.driver === right.driver;
+    case 'typeorm-manager':
+    case 'sequelize':
+    case 'knex': return right.kind === left.kind;
+    default: return false;
+  }
+}
+
+/**
+ * 두 Drizzle 스키마 출처가 같은지 본다: 같은 노드이거나, 같은 파일에서 글자가 같은 식·타입(`typeof schema`를 두 번 쓴
+ * 합 타입)이다.
+ *
+ * @param left 왼쪽 스키마 출처
+ * @param right 오른쪽 스키마 출처
+ * @returns 같으면 true
+ */
+function sameSchemaSource(left: DrizzleSchemaSource, right: DrizzleSchemaSource): boolean {
+  if (left === right) return true;
+  if (left === undefined || right === undefined || left === 'unknown' || right === 'unknown') return false;
+  return left.getSourceFile() === right.getSourceFile() && left.getText() === right.getText();
+}
+
+/** 이름을 정하는 값의 종류다. 모르는 값의 대체값(`x ?? 'name'`)으로는 확정하지 않는다. */
+const NAMING_KINDS: ReadonlySet<OrmValue['kind']> = new Set(['string', 'object', 'function', 'drizzle-schema', 'drizzle-creator', 'drizzle-table', 'typeorm-entity', 'sequelize-model']);
+
+/**
+ * 객체 리터럴을 담은 변수 선언과, 리터럴이 그 초기값 안에서 몇 겹 안쪽인지 찾는다(`const o = { a: { b } }`의 안쪽
+ * 리터럴은 깊이 1). 변수 초기값이 아니면(인자·반환값·클래스 필드) undefined다.
+ *
+ * @param object 객체 리터럴
+ * @returns 선언과 깊이 또는 undefined
+ */
+function objectAnchor(object: ts.ObjectLiteralExpression): { readonly declaration: ts.VariableDeclaration; readonly depth: number } | undefined {
+  let node: ts.Node = object;
+  for (let depth = 0; depth < MAX_DEPTH; depth++) {
+    while (isValueWrapper(node.parent)) node = node.parent;
+    const parent = node.parent;
+    if (ts.isVariableDeclaration(parent)) return parent.initializer === node && ts.isIdentifier(parent.name) ? { declaration: parent, depth } : undefined;
+    if (ts.isPropertyAssignment(parent) && parent.initializer === node) node = parent.parent;
+    else if (ts.isArrayLiteralExpression(parent)) node = parent;
+    else return undefined;
+  }
+  return undefined;
+}
+
+/**
+ * 노드가 값을 그대로 넘기는 래퍼(괄호·`as`·`satisfies`·non-null·타입 단언)인지 본다.
+ *
+ * @param node 노드
+ * @returns 래퍼면 true
+ */
+function isValueWrapper(node: ts.Node): boolean {
+  return ts.isParenthesizedExpression(node) || ts.isAsExpression(node) || ts.isSatisfiesExpression(node) || ts.isNonNullExpression(node)
+    || ts.isTypeAssertionExpression(node);
 }
 
 /**
@@ -1139,6 +1426,37 @@ function unwrapPromise(type: ts.TypeNode): ts.TypeNode {
   return ts.isTypeReferenceNode(type) && ts.isIdentifier(type.typeName) && type.typeName.text === 'Promise' && type.typeArguments?.[0] !== undefined
     ? type.typeArguments[0]
     : type;
+}
+
+/**
+ * 타입 표기에 `null`·`undefined`·`void`·`any`·`unknown`이 들어 있는지 본다.
+ *
+ * @param type 타입 노드
+ * @returns 들어 있으면 true
+ */
+function mentionsNullishType(type: ts.TypeNode): boolean {
+  const nullish = new Set([ts.SyntaxKind.NullKeyword, ts.SyntaxKind.UndefinedKeyword, ts.SyntaxKind.VoidKeyword, ts.SyntaxKind.AnyKeyword, ts.SyntaxKind.UnknownKeyword]);
+  const visit = (node: ts.Node): boolean => nullish.has(node.kind) || ts.forEachChild(node, visit) === true;
+  return visit(type);
+}
+
+/**
+ * 함수 본문이 값 없이 끝날 수 있는지 본다: 값 없는 `return;`이 있거나 마지막 문장이 `return`·`throw`가 아니다.
+ *
+ * @param body 함수 본문
+ * @returns 그럴 수 있으면 true
+ */
+function mayReturnNothing(body: ts.Block): boolean {
+  const last = body.statements.at(-1);
+  if (last === undefined || (!ts.isReturnStatement(last) && !ts.isThrowStatement(last))) return true;
+  let bare = false;
+  const visit = (node: ts.Node): void => {
+    if (bare || ts.isFunctionLike(node) || ts.isClassLike(node)) return;
+    if (ts.isReturnStatement(node) && node.expression === undefined) bare = true;
+    else ts.forEachChild(node, visit);
+  };
+  ts.forEachChild(body, visit);
+  return bare;
 }
 
 /**
@@ -1242,13 +1560,60 @@ function isFallbackOperator(kind: ts.SyntaxKind): boolean {
 }
 
 /**
- * 식이 null·undefined 리터럴인지 본다.
+ * 식이 null·undefined 리터럴(`null`, `undefined`, `void 0`)인지 본다. 괄호·타입 단언 같은 껍질은 벗기고 본다.
+ *
+ * `undefined`는 예약어가 아니라 전역 이름이라 지역 변수로 가릴 수 있다: `const undefined = 'id'; text(undefined)`의 인자는
+ * 문자열 `'id'`다. 예전에는 이름만 보고 값 없음으로 읽어 실제 열 `id`를 객체 키로 확정했다(재검토 6차 H8). 같은 파일이 그 이름을
+ * 선언하면({@link declaresUndefined}) 리터럴로 보지 않고 보통 변수처럼 따라간다.
  *
  * @param expression 식
  * @returns null·undefined면 true
  */
-function isNullish(expression: ts.Expression): boolean {
-  return expression.kind === ts.SyntaxKind.NullKeyword || (ts.isIdentifier(expression) && expression.text === 'undefined');
+export function isNullish(expression: ts.Expression): boolean {
+  const node = skipExpressionWrappers(expression);
+  if (node.kind === ts.SyntaxKind.NullKeyword || ts.isVoidExpression(node)) return true;
+  return ts.isIdentifier(node) && node.text === 'undefined' && !declaresUndefined(node.getSourceFile());
+}
+
+/** 소스 파일 → `undefined`라는 이름을 선언하는지 기억이다. */
+const undefinedShadows = new WeakMap<ts.SourceFile, boolean>();
+
+/**
+ * 파일이 `undefined`라는 이름의 값을 선언하는지 본다(변수·매개변수·구조 분해 원소·함수·클래스·import). 스코프를 따지지 않고
+ * 파일 어디든 선언이 있으면 그렇다고 답한다: 가려지지 않은 자리의 `undefined`까지 변수로 읽혀도 "값을 모름"이 늘 뿐이다.
+ * 속성 이름(`{ undefined: 1 }`, `x.undefined`)은 값을 가리지 않는다.
+ *
+ * @param sourceFile 소스 파일
+ * @returns 선언하면 true
+ */
+function declaresUndefined(sourceFile: ts.SourceFile): boolean {
+  const known = undefinedShadows.get(sourceFile);
+  if (known !== undefined) return known;
+  let found = false;
+  const visit = (node: ts.Node): void => {
+    if (found) return;
+    if (ts.isIdentifier(node) && node.text === 'undefined' && bindsValueName(node)) found = true;
+    else ts.forEachChild(node, visit);
+  };
+  visit(sourceFile);
+  undefinedShadows.set(sourceFile, found);
+  return found;
+}
+
+/**
+ * 식별자가 값 이름을 새로 묶는 선언의 이름 자리인지 본다.
+ *
+ * @param node 식별자
+ * @returns 선언의 이름이면 true
+ */
+function bindsValueName(node: ts.Identifier): boolean {
+  const parent = node.parent;
+  if (ts.isVariableDeclaration(parent) || ts.isParameter(parent) || ts.isBindingElement(parent) || ts.isFunctionDeclaration(parent)
+    || ts.isFunctionExpression(parent) || ts.isClassDeclaration(parent) || ts.isClassExpression(parent) || ts.isEnumDeclaration(parent)
+    || ts.isModuleDeclaration(parent) || ts.isImportEqualsDeclaration(parent) || ts.isNamespaceImport(parent) || ts.isImportSpecifier(parent)) {
+    return parent.name === node;
+  }
+  return ts.isImportClause(parent) && parent.name === node;
 }
 
 /**

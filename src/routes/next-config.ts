@@ -12,6 +12,11 @@
  *
  * 설정은 객체 리터럴까지 정적으로 따라갈 수 있을 때만 값을 확정한다. 함수 내보내기·
  * 비리터럴 값은 `unknown`, 감싼 호출(`withX(config)`)은 안쪽 리터럴을 읽되 감쌌다는 사실을 남긴다.
+ *
+ * - 감싼 함수가 경로 설정을 그대로 두는 것으로 아는 패키지({@link PASS_THROUGH_WRAPPER_MODULES})에서 온 것일 때만 안쪽
+ *   리터럴의 값을 최종 값으로 쓴다. 프로젝트 함수나 모르는 패키지의 래퍼는 `basePath`를 바꿔 돌려줄 수 있으므로 경로 설정을
+ *   모두 모르는 값으로 둔다.
+ * - 내보낸 뒤 `module.exports.basePath = …`·`exports.basePath = …`로 덮어쓴 키는 리터럴의 값이 최종 값이 아니므로 모른다.
  */
 
 import ts from 'typescript';
@@ -24,6 +29,7 @@ import {
   resolveExpression,
   resolveString,
   resolveStringArray,
+  unwrapExpression,
 } from './static-values.ts';
 
 /** Next.js가 찾는 설정 파일 이름(우선순위 순)이다. `.mts`는 런타임 지원 조건부라 마지막이다. */
@@ -52,8 +58,10 @@ export interface NextRouteConfig {
   readonly hasUnknownKeys: boolean;
   /** 설정에 `assetPrefix` 키가 있으면 true. `/_next` 자산이 다른 경로 접두사로도 제공된다. */
   readonly hasAssetPrefix: boolean;
-  /** 내보낸 설정을 감싼 함수 호출 수. 0보다 크면 감싼 함수가 값을 바꿨을 수 있다. */
+  /** 내보낸 설정을 감싼 함수 호출 수. 0보다 크면 감싼 함수가 라우트를 더했을 수 있다. */
   readonly wrapperCalls: number;
+  /** 그중 경로 설정을 그대로 둔다고 알지 못하는 래퍼(프로젝트 함수·모르는 패키지) 호출 수. 0보다 크면 경로 설정을 모른다. */
+  readonly unknownWrapperCalls: number;
   /** 내보낸 값을 객체 리터럴로 따라가지 못했으면 이유, 아니면 undefined */
   readonly unresolvedReason: UnresolvedConfigReason | undefined;
 }
@@ -72,8 +80,16 @@ export const DEFAULT_NEXT_ROUTE_CONFIG: NextRouteConfig = {
   hasUnknownKeys: false,
   hasAssetPrefix: false,
   wrapperCalls: 0,
+  unknownWrapperCalls: 0,
   unresolvedReason: undefined,
 };
+
+/**
+ * 받은 설정의 `basePath`·`trailingSlash`·`skipTrailingSlashRedirect`·`pageExtensions`를 그대로 두는 것으로 아는 래퍼 패키지다
+ * (webpack·turbopack 설정, 환경 변수, rewrites만 더한다): `@next/bundle-analyzer`, `@next/mdx`, `@sentry/nextjs`의
+ * `withSentryConfig`, `next-intl/plugin`, `next-pwa`.
+ */
+const PASS_THROUGH_WRAPPER_MODULES: ReadonlySet<string> = new Set(['@next/bundle-analyzer', '@next/mdx', '@sentry/nextjs', 'next-intl/plugin', 'next-pwa']);
 
 /** 객체 리터럴에서 읽은 키 → 값 식 목록과, 모르는 키가 섞였는지다. */
 interface ConfigProperties {
@@ -84,7 +100,7 @@ interface ConfigProperties {
 
 /** 내보낸 값을 따라간 결과다. */
 type ExportResolution =
-  | { readonly kind: 'object'; readonly object: ts.ObjectLiteralExpression; readonly wrapperCalls: number }
+  | { readonly kind: 'object'; readonly object: ts.ObjectLiteralExpression; readonly wrapperCalls: number; readonly unknownWrapperCalls: number }
   | { readonly kind: 'unresolved'; readonly reason: UnresolvedConfigReason; readonly wrapperCalls: number };
 
 /**
@@ -100,9 +116,9 @@ export function readNextRouteConfig(fileName: string, sourceFile: ts.SourceFile,
   const bindings = indexModuleBindings(sourceFile);
   const exported = findExportedExpression(sourceFile);
   if (exported === undefined) return unresolvedConfig(fileName, 'no-export', 0);
-  const resolution = resolveConfigObject(exported, bindings, 0, 0);
+  const resolution = resolveConfigObject(exported, bindings, { wrapperCalls: 0, unknownWrapperCalls: 0 }, 0);
   if (resolution.kind === 'unresolved') return unresolvedConfig(fileName, resolution.reason, resolution.wrapperCalls);
-  const properties = readObjectProperties(resolution.object, bindings, 0);
+  const properties = overwriteExportedKeys(readObjectProperties(resolution.object, bindings, 0), sourceFile, resolution.unknownWrapperCalls > 0);
   return {
     fileName,
     basePath: readValue(properties, 'basePath', '', (value) => resolveString(value, bindings)),
@@ -113,8 +129,241 @@ export function readNextRouteConfig(fileName: string, sourceFile: ts.SourceFile,
     hasUnknownKeys: properties.hasUnknownKeys,
     hasAssetPrefix: properties.values.has('assetPrefix'),
     wrapperCalls: resolution.wrapperCalls,
+    unknownWrapperCalls: resolution.unknownWrapperCalls,
     unresolvedReason: undefined,
   };
+}
+
+/** 경로에 영향을 주는 설정 키다. */
+const ROUTE_CONFIG_KEYS = ['basePath', 'trailingSlash', 'skipTrailingSlashRedirect', 'pageExtensions'] as const;
+
+/**
+ * 리터럴에서 읽은 속성에, 리터럴 밖에서 바뀔 수 있는 키를 "있지만 값을 모름"으로 덮어쓴다: 내보낸 뒤 `module.exports.<키> = …`·
+ * `exports.<키> = …`로 쓴 키, 그리고 모르는 래퍼를 거쳤을 때의 경로 설정 키다. 키를 정하지 못한 쓰기(`module.exports[k] = …`,
+ * `Object.assign(module.exports, …)`)는 모든 경로 설정 키를 모르게 하고 키 목록도 완전하지 않다고 표시한다.
+ *
+ * @param properties 리터럴에서 읽은 속성
+ * @param sourceFile 설정 파일
+ * @param hasUnknownWrapper 모르는 래퍼를 거쳤는지
+ * @returns 덮어쓴 속성
+ */
+function overwriteExportedKeys(properties: ConfigProperties, sourceFile: ts.SourceFile, hasUnknownWrapper: boolean): ConfigProperties {
+  const writes = exportedKeyWrites(sourceFile);
+  if (writes.keys.size === 0 && !writes.unknownKey && !hasUnknownWrapper) return properties;
+  const values = new Map(properties.values);
+  for (const key of writes.keys) values.set(key, undefined);
+  if (writes.unknownKey || hasUnknownWrapper) for (const key of ROUTE_CONFIG_KEYS) values.set(key, undefined);
+  return { values, hasUnknownKeys: properties.hasUnknownKeys || writes.unknownKey };
+}
+
+/** 내보낸 객체의 속성에 쓴 키와, 키를 정하지 못한 쓰기가 있는지다. */
+interface ExportedWrites {
+  readonly keys: Set<string>;
+  unknownKey: boolean;
+}
+
+/**
+ * 파일에서 CommonJS가 내보내는 객체(`module.exports`·`module['exports']`·`exports`와 그 객체를 담은 최상위 const 별칭)를
+ * 쓰는 자리를 모은다. 이해하는 쓰임만 허용하고 나머지는 모두 "어떤 키든 바뀔 수 있음"으로 센다:
+ *
+ * - 속성 쓰기(대입·복합 대입·증감·`delete`·구조 분해 대입의 대상·`for…of` 대상), 속성을 거친 호출
+ *   (`module.exports.pageExtensions.push(…)`), `Object.assign(module.exports.i18n, …)`은 그 키를 쓴 것이다.
+ * - 객체 자체를 값으로 넘기는 쓰임(`tweak(module.exports)`, `let cfg = module.exports`, `Object.assign(module.exports, …)`,
+ *   `const m = module`)은 키를 정하지 못한 쓰기다.
+ * - 최상위 `module.exports = …` 문, 최상위 const 별칭 선언, `typeof`, 원시 값 속성의 읽기는 쓰기가 아니다.
+ *
+ * 예전에는 `module.exports.<키>`·`exports.<키>` 꼴의 쓰기만 봐서 `const cfg = module.exports; cfg.basePath = '/new'`와
+ * `module['exports'].basePath = '/new'`를 놓쳤다(재검토 M2).
+ *
+ * @param sourceFile 설정 파일
+ * @returns 쓴 키와, 키를 정하지 못한 쓰기가 있는지
+ */
+function exportedKeyWrites(sourceFile: ts.SourceFile): ExportedWrites {
+  const writes: ExportedWrites = { keys: new Set<string>(), unknownKey: false };
+  const aliases = exportsAliases(sourceFile);
+  const visit = (node: ts.Node): void => {
+    if (ts.isIdentifier(node) && isValueReference(node)) {
+      if (node.text === 'module') recordModuleUse(node, aliases, writes);
+      else if (node.text === 'exports' || aliases.has(node.text)) recordExportsUse(node, aliases, writes);
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sourceFile);
+  return writes;
+}
+
+/**
+ * 내보낸 객체를 담은 최상위 const 이름을 모은다(`const cfg = module.exports`, 그 별칭의 별칭).
+ *
+ * @param sourceFile 설정 파일
+ * @returns 별칭 이름
+ */
+function exportsAliases(sourceFile: ts.SourceFile): Set<string> {
+  const aliases = new Set<string>();
+  for (let grew = true; grew; ) {
+    grew = false;
+    for (const statement of sourceFile.statements) {
+      if (!ts.isVariableStatement(statement) || (statement.declarationList.flags & ts.NodeFlags.Const) === 0) continue;
+      for (const declaration of statement.declarationList.declarations) {
+        if (!ts.isIdentifier(declaration.name) || declaration.initializer === undefined || aliases.has(declaration.name.text)) continue;
+        if (!isExportsObject(unwrapExpression(declaration.initializer), aliases)) continue;
+        aliases.add(declaration.name.text);
+        grew = true;
+      }
+    }
+  }
+  return aliases;
+}
+
+/**
+ * `module` 참조 하나를 본다. `module.exports`·`module['exports']`는 내보낸 객체의 쓰임으로 넘기고, 다른 이름의 속성 읽기와
+ * `typeof module`은 지나친다. `module` 자체를 값으로 쓰거나 계산된 키로 읽으면 내보낸 객체가 어디로 가는지 모른다.
+ *
+ * @param node `module` 식별자
+ * @param aliases 내보낸 객체의 별칭
+ * @param writes 쓰기 기록(갱신된다)
+ */
+function recordModuleUse(node: ts.Identifier, aliases: ReadonlySet<string>, writes: ExportedWrites): void {
+  const access = outermost(node).parent;
+  if (ts.isTypeOfExpression(access)) return;
+  const member = (ts.isPropertyAccessExpression(access) || ts.isElementAccessExpression(access)) && unwrapExpression(access.expression) === node
+    ? memberName(access)
+    : 'unknown';
+  if (member === 'exports') recordExportsUse(access as ts.Expression, aliases, writes);
+  else if (member === 'unknown') writes.unknownKey = true;
+}
+
+/**
+ * 내보낸 객체를 가리키는 식 하나의 쓰임을 분류해 적는다.
+ *
+ * @param node 내보낸 객체 식(`module.exports`, `exports`, 별칭)
+ * @param aliases 내보낸 객체의 별칭
+ * @param writes 쓰기 기록(갱신된다)
+ */
+function recordExportsUse(node: ts.Expression, aliases: ReadonlySet<string>, writes: ExportedWrites): void {
+  let top = outermost(node);
+  let key: string | undefined;
+  while ((ts.isPropertyAccessExpression(top.parent) || ts.isElementAccessExpression(top.parent)) && top.parent.expression === top) {
+    key ??= memberName(top.parent);
+    top = outermost(top.parent);
+  }
+  if (key === undefined) {
+    if (!isHarmlessObjectUse(node, top, aliases)) writes.unknownKey = true;
+    return;
+  }
+  const parent = top.parent;
+  const written = isWriteTarget(top)
+    || (ts.isCallExpression(parent) && (parent.expression === top || (isObjectMutator(parent.expression) && parent.arguments[0] === top)));
+  // 배열인 `pageExtensions`는 읽어 간 값으로도 바뀐다(`const e = module.exports.pageExtensions; e.push('mdx')`).
+  if (!written && key !== 'unknown' && key !== 'pageExtensions') return;
+  if (key === 'unknown' && written) writes.unknownKey = true;
+  else writes.keys.add(key === 'unknown' ? 'pageExtensions' : key);
+}
+
+/**
+ * 내보낸 객체 자체(속성을 거치지 않은 쓰임)가 객체를 바꾸거나 다른 곳으로 넘기지 않는 자리인지 본다: 최상위
+ * `module.exports = …` 문의 왼쪽, 별칭 const의 초기값, `typeof`다.
+ *
+ * @param node 내보낸 객체 식
+ * @param top 괄호·단언을 벗겨 올라간 바깥 식
+ * @param aliases 내보낸 객체의 별칭
+ * @returns 그런 자리면 true
+ */
+function isHarmlessObjectUse(node: ts.Expression, top: ts.Expression, aliases: ReadonlySet<string>): boolean {
+  const parent = top.parent;
+  if (ts.isTypeOfExpression(parent)) return true;
+  if (ts.isVariableDeclaration(parent)) return parent.initializer === top && ts.isIdentifier(parent.name) && aliases.has(parent.name.text);
+  return !ts.isIdentifier(node) && ts.isBinaryExpression(parent) && parent.left === top && parent.operatorToken.kind === ts.SyntaxKind.EqualsToken
+    && ts.isExpressionStatement(parent.parent) && ts.isSourceFile(parent.parent.parent);
+}
+
+/**
+ * 식을 감싼 괄호·타입 단언·non-null을 벗겨 올라간 가장 바깥 식을 돌려준다.
+ *
+ * @param node 식
+ * @returns 바깥 식
+ */
+function outermost(node: ts.Expression): ts.Expression {
+  let current = node;
+  while (
+    (ts.isParenthesizedExpression(current.parent) || ts.isAsExpression(current.parent) || ts.isSatisfiesExpression(current.parent)
+      || ts.isNonNullExpression(current.parent) || ts.isTypeAssertionExpression(current.parent))
+    && current.parent.expression === current
+  ) current = current.parent;
+  return current;
+}
+
+/**
+ * 속성 접근의 이름을 돌려준다. 계산된 키는 `'unknown'`이다.
+ *
+ * @param access 속성·원소 접근
+ * @returns 이름 또는 `'unknown'`
+ */
+function memberName(access: ts.PropertyAccessExpression | ts.ElementAccessExpression): string {
+  if (ts.isPropertyAccessExpression(access)) return access.name.text;
+  const argument = unwrapExpression(access.argumentExpression);
+  return ts.isStringLiteralLike(argument) ? argument.text : 'unknown';
+}
+
+/**
+ * 식이 쓰기의 대상인지 본다: 대입·복합 대입의 왼쪽, 증감·`delete`의 피연산자, `for (x of …)`의 대상, 구조 분해 대입 패턴 안의
+ * 대상(`({ basePath: x } = …)`, `[x] = …`, 기본값, 나머지)이다.
+ *
+ * @param expression 바깥까지 벗긴 식
+ * @returns 쓰기 대상이면 true
+ */
+function isWriteTarget(expression: ts.Expression): boolean {
+  for (let current: ts.Node = expression; ; ) {
+    const parent = current.parent;
+    if (ts.isBinaryExpression(parent)) {
+      return parent.left === current && parent.operatorToken.kind >= ts.SyntaxKind.FirstAssignment && parent.operatorToken.kind <= ts.SyntaxKind.LastAssignment;
+    }
+    if (ts.isDeleteExpression(parent)) return true;
+    if (ts.isPrefixUnaryExpression(parent) || ts.isPostfixUnaryExpression(parent)) return parent.operator === ts.SyntaxKind.PlusPlusToken || parent.operator === ts.SyntaxKind.MinusMinusToken;
+    if (ts.isForOfStatement(parent) || ts.isForInStatement(parent)) return parent.initializer === current;
+    if (ts.isParenthesizedExpression(parent) || ts.isArrayLiteralExpression(parent) || ts.isSpreadElement(parent)) current = parent;
+    else if ((ts.isPropertyAssignment(parent) && parent.initializer === current) || ts.isSpreadAssignment(parent)) current = parent.parent;
+    else return false;
+  }
+}
+
+/**
+ * 식별자가 값을 가리키는 참조인지 본다. 속성 이름(`config.module`, `{ exports: … }`)·선언 이름·타입 자리는 참조가 아니다.
+ *
+ * @param node 식별자
+ * @returns 값 참조면 true
+ */
+function isValueReference(node: ts.Identifier): boolean {
+  const parent = node.parent;
+  if (ts.isShorthandPropertyAssignment(parent)) return true;
+  if (ts.isQualifiedName(parent) || ts.isTypeReferenceNode(parent) || ts.isTypeQueryNode(parent) || ts.isLabeledStatement(parent) || ts.isBreakOrContinueStatement(parent)) return false;
+  const named = parent as ts.Node & { readonly name?: ts.Node; readonly propertyName?: ts.Node };
+  return named.name !== node && named.propertyName !== node;
+}
+
+/**
+ * 식이 CommonJS가 내보내는 객체(`module.exports`·`module['exports']`·`exports` 또는 그 별칭)인지 본다.
+ *
+ * @param expression 벗긴 식
+ * @param aliases 내보낸 객체를 담은 최상위 const 이름
+ * @returns 맞으면 true
+ */
+function isExportsObject(expression: ts.Expression, aliases: ReadonlySet<string> = new Set()): boolean {
+  if (ts.isIdentifier(expression)) return expression.text === 'exports' || aliases.has(expression.text);
+  if (!ts.isPropertyAccessExpression(expression) && !ts.isElementAccessExpression(expression)) return false;
+  const object = unwrapExpression(expression.expression);
+  return ts.isIdentifier(object) && object.text === 'module' && memberName(expression) === 'exports';
+}
+
+/**
+ * 호출 대상이 첫 인자 객체의 속성을 바꾸는 `Object.assign`·`Object.defineProperty`·`Object.defineProperties`인지 본다.
+ *
+ * @param callee 호출 대상
+ * @returns 맞으면 true
+ */
+function isObjectMutator(callee: ts.Expression): boolean {
+  return ts.isPropertyAccessExpression(callee) && ts.isIdentifier(callee.expression) && callee.expression.text === 'Object'
+    && ['assign', 'defineProperty', 'defineProperties'].includes(callee.name.text);
 }
 
 /**
@@ -136,6 +385,7 @@ export function unresolvedConfig(fileName: string, reason: UnresolvedConfigReaso
     hasUnknownKeys: true,
     hasAssetPrefix: false,
     wrapperCalls,
+    unknownWrapperCalls: 0,
     unresolvedReason: reason,
   };
 }
@@ -180,38 +430,100 @@ function isDefaultExport(declaration: ts.FunctionDeclaration): boolean {
  */
 function isModuleExportsAssignment(expression: ts.Expression): boolean {
   if (!ts.isBinaryExpression(expression) || expression.operatorToken.kind !== ts.SyntaxKind.EqualsToken) return false;
-  const left = expression.left;
-  return ts.isPropertyAccessExpression(left) && ts.isIdentifier(left.expression)
-    && left.expression.text === 'module' && left.name.text === 'exports';
+  const left = unwrapExpression(expression.left);
+  return !ts.isIdentifier(left) && isExportsObject(left);
+}
+
+/** 따라가며 센 감싼 호출 수다. */
+interface WrapperCounts {
+  readonly wrapperCalls: number;
+  readonly unknownWrapperCalls: number;
 }
 
 /**
  * 내보낸 값을 객체 리터럴까지 따라간다.
  *
- * 감싼 호출(`withA(withB(config))`, `withC(opts)(config)`)은 첫 인자를 따라가고 호출 수를 센다.
+ * 감싼 호출(`withA(withB(config))`, `withC(opts)(config)`)은 첫 인자를 따라가고 호출 수를 센다. 래퍼가 경로 설정을 그대로
+ * 두는 패키지에서 온 것이 아니면 모르는 래퍼로 따로 센다.
  *
  * @param node 내보낸 식 또는 함수 선언
  * @param bindings 바인딩 색인
- * @param wrapperCalls 지금까지 지난 감싼 호출 수
+ * @param counts 지금까지 지난 감싼 호출 수
  * @param depth 추적 깊이
  * @returns 객체 리터럴 또는 확정 실패 이유
  */
 function resolveConfigObject(
   node: ts.Expression | ts.FunctionDeclaration,
   bindings: ModuleBindings,
-  wrapperCalls: number,
+  counts: WrapperCounts,
   depth: number,
 ): ExportResolution {
+  const { wrapperCalls } = counts;
   if (ts.isFunctionDeclaration(node)) return { kind: 'unresolved', reason: 'function-export', wrapperCalls };
   const resolved = depth > MAX_RESOLUTION_DEPTH ? undefined : resolveExpression(node, bindings);
   if (resolved === undefined) return { kind: 'unresolved', reason: 'non-literal-export', wrapperCalls };
-  if (ts.isObjectLiteralExpression(resolved)) return { kind: 'object', object: resolved, wrapperCalls };
+  if (ts.isObjectLiteralExpression(resolved)) return { kind: 'object', object: resolved, ...counts };
   if (ts.isArrowFunction(resolved) || ts.isFunctionExpression(resolved)) {
     return { kind: 'unresolved', reason: 'function-export', wrapperCalls };
   }
   const [first] = ts.isCallExpression(resolved) ? resolved.arguments : [];
-  if (first === undefined) return { kind: 'unresolved', reason: 'non-literal-export', wrapperCalls };
-  return resolveConfigObject(first, bindings, wrapperCalls + 1, depth + 1);
+  if (first === undefined || !ts.isCallExpression(resolved)) return { kind: 'unresolved', reason: 'non-literal-export', wrapperCalls };
+  const unknown = isPassThroughWrapper(resolved.expression, bindings, 0) ? 0 : 1;
+  return resolveConfigObject(first, bindings, { wrapperCalls: wrapperCalls + 1, unknownWrapperCalls: counts.unknownWrapperCalls + unknown }, depth + 1);
+}
+
+/**
+ * 호출 대상이 경로 설정을 그대로 두는 것으로 아는 패키지의 래퍼인지 본다. 가져온 이름(`import withX from 'pkg'`,
+ * `import { withSentryConfig } from '@sentry/nextjs'`, 네임스페이스의 멤버), `require('pkg')`, 그리고 그 팩토리를 부른 결과
+ * (`require('@next/bundle-analyzer')({ enabled })`, `createNextIntlPlugin()`)를 담은 바뀌지 않는 상수를 따라간다.
+ *
+ * @param callee 호출 대상 식
+ * @param bindings 바인딩 색인
+ * @param depth 따라간 깊이
+ * @returns 아는 래퍼면 true
+ */
+function isPassThroughWrapper(callee: ts.Expression, bindings: ModuleBindings, depth: number): boolean {
+  if (depth > MAX_RESOLUTION_DEPTH) return false;
+  const node = unwrapExpression(callee);
+  if (ts.isPropertyAccessExpression(node)) return isPassThroughWrapper(node.expression, bindings, depth + 1);
+  if (ts.isCallExpression(node)) {
+    const required = requiredModule(node);
+    return required === undefined ? isPassThroughWrapper(node.expression, bindings, depth + 1) : PASS_THROUGH_WRAPPER_MODULES.has(required);
+  }
+  if (!ts.isIdentifier(node) || bindings.mutated.has(node.text)) return false;
+  const imported = importedModuleOf(bindings.sourceFile, node.text);
+  if (imported !== undefined) return PASS_THROUGH_WRAPPER_MODULES.has(imported);
+  const initializer = bindings.constants.get(node.text);
+  return initializer !== undefined && isPassThroughWrapper(initializer, bindings, depth + 1);
+}
+
+/**
+ * `require('모듈')` 호출이면 모듈 이름을 돌려준다.
+ *
+ * @param call 호출
+ * @returns 모듈 이름 또는 undefined
+ */
+function requiredModule(call: ts.CallExpression): string | undefined {
+  const [argument] = call.arguments;
+  return ts.isIdentifier(call.expression) && call.expression.text === 'require' && call.arguments.length === 1 && argument !== undefined && ts.isStringLiteralLike(argument) ? argument.text : undefined;
+}
+
+/**
+ * 파일 최상위 `import` 선언이 그 이름으로 가져온 모듈이다(기본·이름·네임스페이스 가져오기).
+ *
+ * @param sourceFile 설정 파일
+ * @param name 지역 이름
+ * @returns 모듈 이름 또는 undefined
+ */
+function importedModuleOf(sourceFile: ts.SourceFile, name: string): string | undefined {
+  for (const statement of sourceFile.statements) {
+    if (!ts.isImportDeclaration(statement) || !ts.isStringLiteral(statement.moduleSpecifier)) continue;
+    const clause = statement.importClause;
+    const bindings = clause?.namedBindings;
+    const names = [clause?.name?.text, ...(bindings === undefined ? [] : ts.isNamespaceImport(bindings) ? [bindings.name.text] : bindings.elements.map((element) => element.name.text))];
+    if (names.includes(name)) return statement.moduleSpecifier.text;
+  }
+  return undefined;
 }
 
 /**

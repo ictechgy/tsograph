@@ -1,5 +1,7 @@
 /** 기존 심볼 기반 impact와 구별되는 실제 Git 변경 명령이다. */
+import { CaptureError } from '../change/capture.ts';
 import { analyzeChange } from '../change/impact.ts';
+import { FrozenInputError } from '../graph/frozen-inputs.ts';
 import { DISPATCH_MODES, type DispatchMode } from '../graph/graph-model.ts';
 import { encodeSortedJsonWithinLimit } from '../exchange/sorted-json.ts';
 import { inputFailure, success, usageFailure, type CommandResult } from './command-result.ts';
@@ -37,5 +39,23 @@ export async function runChangeCommand(args: readonly string[], environment: Cli
     const report = await analyzeChange({ project, base, ...(head === undefined ? {} : { head }), maxDepth, maxReached, dispatch: dispatch as DispatchMode, toolVersion: environment.toolVersion, generatedAt: environment.now() });
     const encoded = encodeSortedJsonWithinLimit(report, 16 * 1024 * 1024);
     return encoded === undefined ? inputFailure('change report exceeds output budget; lower --max-reached') : success(encoded);
-  } catch { return inputFailure('change capture or analysis failed; check Git 2.45+, local revisions, repository root, UTF-8 paths, stable sources and capture budgets'); }
+  } catch (error) { return captureFailure(error); }
+}
+
+/**
+ * 캡처·분석 실패를 원인이 드러나는 입력 실패로 바꾼다.
+ *
+ * `CaptureError`와 `FrozenInputError`의 문구는 경로 원문과 git stderr를 담지 않는 고정 문장이라 그대로 낸다. 모든
+ * 실패를 한 문장으로 뭉치면 사용자가 고칠 대상(예산·리비전·저장소 루트·실행 파일)을 알 수 없다. 그 밖의 예외는
+ * 도구 결함일 수 있으므로 입력 실패로 숨기지 않고 다시 던져 내부 오류 경로(`runCliSafely`)로 보낸다.
+ *
+ * @param error 캡처·분석이 던진 값
+ * @returns 종료 코드 2 결과
+ */
+function captureFailure(error: unknown): CommandResult {
+  if (error instanceof CaptureError) {
+    return inputFailure(`change capture failed: ${error.message}; check Git 2.45+, local revisions, repository root, UTF-8 paths, stable sources and capture budgets`);
+  }
+  if (error instanceof FrozenInputError) return inputFailure(`change analysis failed: ${error.message}`);
+  throw error;
 }

@@ -9,6 +9,10 @@
  *   `fastify-plugin`에 넘기면 건너뛴다(`'yes'`). `fastify-plugin`은 받은 함수에 그 심볼을 직접 쓰고 같은 함수를 돌려준다. 4.3.0 이상
  *   배포본에 `encapsulate: true`를 주면 거짓을 쓴다(`'off'`, {@link fastifyPluginEffect}): 그 근거만 있으면 건너뛰지 않고, 참을 쓰는
  *   근거와 함께 있으면 마지막 쓰기를 몰라 모른다.
+ * - 참을 쓰는 자리가 그 파일의 최상위 `await` 뒤에 있으면 "늦은 쓰기"다. Fastify는 `ready()`·`listen()`에서 플러그인을 실행하며 그때
+ *   심볼을 읽으므로, `app.register(routes, { prefix }); await app.ready(); fp(routes);`의 `routes`는 이미 캡슐화돼 `prefix`가 붙었다.
+ *   늦은 쓰기는 같은 파일의 최상위 등록 호출보다 앞에 있을 때와, 등록이 다른 파일에 있고 쓰기가 플러그인·바인딩을 선언한 파일에 있을
+ *   때(등록하는 쪽이 그 모듈을 먼저 불러온다)만 참을 쓴 것으로 본다. 그 밖에는 모른다.
  * - 같은 쓰기가 함수 안·조건 아래에 있거나, 값·키를 모르거나, 바인딩이 다른 곳으로 흘러가면 건너뛰는지 모른다(`'unknown'`). 흘러가지
  *   않는 자리: `register()` 첫 인자, 호출 대상, 점 접근, 읽기 원소 접근, 내보내기, 비교·`typeof`·조건 판정, `console.*` 인자, `const`
  *   별칭(그 별칭의 사용도 함께 본다), 대상이 정적으로 하나인 프로젝트 함수(다시 대입하지 않는 함수 선언·`const` 함수)의 매개변수
@@ -39,7 +43,22 @@ export type SkipOverride = 'no' | 'yes' | 'unknown';
  * 쓰는지 모르는 자리다. 쓰지 않은 심볼은 거짓으로 읽히므로 `'off'`만 있으면 건너뛰지 않고, `'yes'`와 `'off'`가 함께 있으면 마지막에
  * 쓴 쪽을 몰라 모른다. `'unknown'`이 가장 강하다.
  */
-type Level = 'yes' | 'off' | 'unknown';
+type Level = 'yes' | 'off' | 'unknown' | LateYes;
+
+/**
+ * 참을 쓰지만 그 파일의 최상위 `await` 뒤에 있는 자리다. 숫자는 그런 자리 중 가장 먼저 끝나는 자리의 시작·끝 위치다. 쓰기는 그 식의
+ * 인자를 모두 평가한 뒤(끝 위치)에 일어난다. 등록한 플러그인이 이미 실행된 뒤일 수 있어, 등록 호출과의 순서를 알아야 참을 쓴 것으로
+ * 볼 수 있다({@link settleLate}).
+ */
+type LateYes = `late:${number}:${number}`;
+
+/** 늦은 쓰기 하나의 범위다. */
+interface LateSite {
+  /** 쓰는 식의 시작 위치 */
+  readonly start: number;
+  /** 쓰는 식의 끝 위치(쓰기가 일어나는 때) */
+  readonly end: number;
+}
 
 /** 파일별 가장 강한 근거다. */
 type Evidence = Map<ts.SourceFile, Level>;
@@ -139,8 +158,16 @@ export function skipOverrideOf(context: InterpreterContext, chain: ReadonlySet<t
   mergeInto(merged, globalEvidence(census, context));
   const declarations = [fn, ...[...tracked].flatMap((symbol) => symbol.declarations ?? [])];
   mergeEscapedExports(merged, escapedExports(census, context), tracked, declarations);
-  const privileged = new Set([...declarations.map((declaration) => declaration.getSourceFile()), call.getSourceFile()]);
-  return verdictOf(census, context, merged, privileged, call.getSourceFile());
+  const declarationFiles = new Set(declarations.map((declaration) => declaration.getSourceFile()));
+  const privileged = new Set([...declarationFiles, call.getSourceFile()]);
+  return verdictOf(census, context, merged, privileged, call, { declarationFiles, tracked, checker });
+}
+
+/** 늦은 쓰기의 순서를 정할 때 보는 것이다: 플러그인 함수와 바인딩을 선언한 파일, 그 바인딩 심볼, 타입 검사기. */
+interface LateOrder {
+  readonly declarationFiles: ReadonlySet<ts.SourceFile>;
+  readonly tracked: ReadonlySet<ts.Symbol>;
+  readonly checker: ts.TypeChecker;
 }
 
 /**
@@ -171,14 +198,19 @@ function mergeEscapedExports(merged: Evidence, escaped: EscapedExports, tracked:
  * @param context 해석기 문맥
  * @param evidence 파일별 근거
  * @param privileged 늘 보는 파일
- * @param registrationFile 등록 호출이 있는 파일
+ * @param call 등록 호출
+ * @param order 늦은 쓰기의 순서를 정할 때 보는 것
  * @returns 판정
  */
-function verdictOf(census: SkipCensus, context: InterpreterContext, evidence: Evidence, privileged: ReadonlySet<ts.SourceFile>, registrationFile: ts.SourceFile): SkipOverride {
+function verdictOf(census: SkipCensus, context: InterpreterContext, evidence: Evidence, privileged: ReadonlySet<ts.SourceFile>, call: ts.Node, order: LateOrder): SkipOverride {
+  const registrationFile = call.getSourceFile();
   const registrationInTests = isTestSource(context, registrationFile);
   const importedExcluded = importedExcludedFiles(census, context);
-  const seen = new Set<Level>();
-  for (const [file, level] of evidence) {
+  const seen = new Set<'yes' | 'off' | 'unknown'>();
+  for (const [file, recorded] of evidence) {
+    const level = settleLate(recorded, file, call, order,
+      () => importsTransitively(census, context, file, registrationFile) && importsTransitively(census, context, registrationFile, file),
+      () => runsPluginBeforeWrite(census, context, file, registrationFile, order.declarationFiles.has(file)));
     if (!privileged.has(file)) {
       const path = context.project.pathOf(file);
       if (path === undefined || (!context.includesFile(path) && !importedExcluded.has(file))) continue;
@@ -195,6 +227,240 @@ function verdictOf(census: SkipCensus, context: InterpreterContext, evidence: Ev
 }
 
 /**
+ * 늦은 쓰기(최상위 `await` 뒤에서 참을 쓰는 자리)를 등록 하나에 대해 참을 씀·모름으로 정한다.
+ *
+ * - 등록 호출과 같은 파일이면, 등록이 모듈 최상위에서 조건 없이 실행되고 그 쓰기보다 뒤에 있을 때만 참을 쓴 것이다. 등록이 쓰기보다
+ *   앞이면 사이의 `await`에서 플러그인이 이미 실행됐을 수 있고, 등록이 함수 안이면 언제 불리는지 모른다. 쓰는 식의 인자 안에 있는
+ *   등록(`fp(routes, { name: (app.register(routes), await app.ready(), 'late') })`)도 쓰기보다 앞이다.
+ * - 등록이 다른 파일에 있고 쓰기가 플러그인·바인딩을 선언한 파일에 있으면, 등록하는 쪽이 그 모듈을 불러와 끝까지 평가한 뒤다. 다만 그
+ *   파일이 쓰기보다 앞에서 바인딩을 다른 곳에 넘기면(`mount(app, routes); await app.ready(); fp(routes)`) 넘겨받은 쪽이 `await`보다
+ *   먼저 등록했을 수 있어 순서를 모른다. 쓰는 식의 인자 안에서 넘기는 것(`fp(routes, { name: (await mount(app, routes), 'late') })`)도
+ *   쓰기보다 앞이다 — 예전에는 쓰는 식의 시작 위치와 비교해 이것을 쓰기 뒤로 봤다(재검토 3차 H4). 쓰기가 있는 파일이 등록하는
+ *   파일을 (다른 파일을 거쳐서라도) 불러오고 그 파일도 쓰기가 있는 파일을 불러오면 순환 import다: 등록하는 쪽은 그 모듈이 끝까지 평가되기 전에 내보낸 함수를 받아
+ *   (`import { routes } from './entry'`) 쓰기보다 먼저 등록할 수 있다. 바인딩을 넘기지 않는 `fp(routes, { name: (await mount(app),
+ *   'late') })`도 그렇다 — 예전에는 이것을 쓰기 뒤의 등록으로 확정했다(재검토 4차 H4).
+ * - 그 밖의 파일(등록 모듈을 불러온 뒤 `await app.ready()`를 하고 쓰는 진입 파일)은 순서를 모른다.
+ *
+ * @param level 근거
+ * @param file 근거가 있는 파일
+ * @param call 등록 호출
+ * @param order 늦은 쓰기의 순서를 정할 때 보는 것
+ * @param loadsRegistration 근거가 있는 파일과 등록 호출의 파일이 서로를 불러오는지(순환 import, 늦은 쓰기일 때만 계산한다)
+ * @param registersFirst 늦지 않은 쓰기인데도 등록한 플러그인이 그 쓰기보다 먼저 실행될 수 있는지({@link runsPluginBeforeWrite})
+ * @returns 늦은 쓰기가 아니면 그대로(먼저 실행될 수 있는 참 쓰기는 모름), 늦은 쓰기면 참을 씀 또는 모름
+ */
+function settleLate(level: Level, file: ts.SourceFile, call: ts.Node, order: LateOrder, loadsRegistration: () => boolean, registersFirst: () => boolean): 'yes' | 'off' | 'unknown' {
+  const site = lateSite(level);
+  if (site === undefined) return level === 'yes' && file !== call.getSourceFile() && registersFirst() ? 'unknown' : level as 'yes' | 'off' | 'unknown';
+  if (file === call.getSourceFile()) return runsOnceAtTopLevel(call) && call.pos >= site.end ? 'yes' : 'unknown';
+  return order.declarationFiles.has(file) && !handsOverBefore(order, file, site) && !loadsRegistration() ? 'yes' : 'unknown';
+}
+
+/**
+ * 파일이 값을 불러오는 import·`require()`·`import()`를 따라 대상 파일에 닿는지 본다.
+ *
+ * @param census census
+ * @param context 해석기 문맥
+ * @param from 시작 파일
+ * @param target 대상 파일
+ * @returns 닿으면 true
+ */
+function importsTransitively(census: SkipCensus, context: InterpreterContext, from: ts.SourceFile, target: ts.SourceFile): boolean {
+  const seen = new Set<ts.SourceFile>([from]);
+  const queue = [from];
+  while (queue.length > 0) {
+    const file = queue.pop()!;
+    for (const specifier of census.moduleSpecifiers.get(file) ?? []) {
+      const module = moduleFileOf(context, specifier);
+      if (module === target) return true;
+      if (module === undefined || seen.has(module)) continue;
+      seen.add(module);
+      queue.push(module);
+    }
+  }
+  return false;
+}
+
+/**
+ * 쓰는 파일에 `await`가 없어도 등록한 플러그인이 그 쓰기보다 먼저 실행될 수 있는지 본다. 쓰는 파일이 불러오는 모듈은 그 파일의
+ * 본문보다 먼저 평가된다. 그중에 등록하는 파일이 있고(쓰는 파일 → 등록하는 파일), 그 파일이 순환 import로 쓰는 파일의 끌어올린
+ * 함수를 받으며(등록하는 파일 → 쓰는 파일), 먼저 평가되는 모듈 어딘가에 최상위 `await`가 있으면(`await app.ready()`) 플러그인은
+ * `fp(routes)`보다 앞에서 캡슐화된 채 실행된다. 예전에는 `await`가 쓰는 파일에 있을 때만 순서를 의심해,
+ * `import './mount.js'; export async function routes(a) { … } fp(routes);`의 실제 `/v1/x`를 `/x`로 냈다(재검토 5차 H4).
+ * 최상위 `await`가 없으면 등록만 먼저 되고 플러그인은 쓰기 뒤에 실행되므로 그대로 참을 쓴 것이다.
+ *
+ * 쓰는 파일이 플러그인을 선언한 파일이 아니면(다른 모듈에서 가져온 함수를 `fp(routes)`로 감싼다) 순환이 없어도 순서를 모른다:
+ * 등록하는 파일은 선언한 파일에서 함수를 바로 가져올 수 있어, 쓰는 파일이 평가됐는지와 상관없이 등록하고 실행할 수 있다
+ * (`entry.js`: `import './mount.js'; import { routes } from './routes.js'; fp(routes);`, `mount.js`: `app.register(routes, { prefix:
+ * '/v1' }); await app.ready();`). 예전에는 순환 import일 때만 의심해 이 실제 `/v1/x`를 `/x`로 냈다(재검토 6차 H4). 등록하는 파일이
+ * 쓰는 파일을 불러올 때만(그 모듈의 본문이 등록보다 먼저 끝난다) 쓰기가 앞이다.
+ *
+ * @param census census
+ * @param context 해석기 문맥
+ * @param writer 참을 쓰는 파일
+ * @param registration 등록 호출이 있는 파일
+ * @param declaresPlugin 쓰는 파일이 플러그인 함수나 그 바인딩을 선언한 파일인지
+ * @returns 먼저 실행될 수 있으면 true
+ */
+function runsPluginBeforeWrite(census: SkipCensus, context: InterpreterContext, writer: ts.SourceFile, registration: ts.SourceFile, declaresPlugin: boolean): boolean {
+  const reachesWriter = importsTransitively(census, context, registration, writer);
+  if (!declaresPlugin && !reachesWriter) return true;
+  const loaded = importedFiles(census, context, writer);
+  if (!loaded.has(registration) || !reachesWriter) return false;
+  return [...loaded].some((file) => file !== writer && firstTopLevelAwaitEnd(file) !== undefined);
+}
+
+/**
+ * 파일이 값을 불러오는 import를 따라 닿는 모든 파일이다(자기 자신으로 돌아오는 순환 포함).
+ *
+ * @param census census
+ * @param context 해석기 문맥
+ * @param from 시작 파일
+ * @returns 닿는 파일
+ */
+function importedFiles(census: SkipCensus, context: InterpreterContext, from: ts.SourceFile): Set<ts.SourceFile> {
+  const seen = new Set<ts.SourceFile>();
+  const queue = [from];
+  while (queue.length > 0) {
+    const file = queue.pop()!;
+    for (const specifier of census.moduleSpecifiers.get(file) ?? []) {
+      const module = moduleFileOf(context, specifier);
+      if (module === undefined || seen.has(module)) continue;
+      seen.add(module);
+      queue.push(module);
+    }
+  }
+  return seen;
+}
+
+/**
+ * 파일이 늦은 쓰기보다 앞에서 플러그인 바인딩을 다른 곳에 넘길 수 있는지 본다. 모듈 최상위에서 쓰기가 끝나기 전에 있는 참조와, 언제
+ * 불리는지 모르는 함수 안의 참조가 그렇다. 선언하는 이름과 `export { routes }`·`export default routes`는 실행 중에 값을 넘기지 않고,
+ * 쓰는 식이 직접 받는 대상(`fp(routes)`의 `routes`, `routes[key] = true`의 `routes`)은 쓰기 자신이다.
+ *
+ * @param order 늦은 쓰기의 순서를 정할 때 보는 것
+ * @param file 늦은 쓰기가 있는 파일
+ * @param site 늦은 쓰기의 범위
+ * @returns 넘길 수 있으면 true
+ */
+function handsOverBefore(order: LateOrder, file: ts.SourceFile, site: LateSite): boolean {
+  let found = false;
+  const visit = (node: ts.Node, inFunction: boolean): void => {
+    if (found) return;
+    if (ts.isIdentifier(node) && (inFunction || node.getStart() < site.end) && !isWriteSubject(node, site) && isHandOverReference(order, node)) {
+      found = true;
+      return;
+    }
+    const nested = inFunction || ts.isFunctionLike(node) || ts.isClassLike(node);
+    ts.forEachChild(node, (child) => visit(child, nested));
+  };
+  visit(file, false);
+  return found;
+}
+
+/**
+ * 식별자가 늦은 쓰기의 식이 직접 받는 대상인지 본다: `fp(routes, …)`의 첫 인자, `routes[key] = true`·`routes.x = true`의 대상 객체다.
+ * 쓰는 식 안의 다른 호출에 넘긴 참조(`fp(routes, { name: (mount(app, routes), 'x') })`의 둘째 `routes`)는 대상이 아니다.
+ *
+ * @param node 식별자
+ * @param site 늦은 쓰기의 범위
+ * @returns 쓰기의 대상이면 true
+ */
+function isWriteSubject(node: ts.Identifier, site: LateSite): boolean {
+  if (node.getStart() < site.start || node.end > site.end) return false;
+  let current: ts.Node = node;
+  for (;;) {
+    const parent = current.parent;
+    if (parent === undefined || parent.end > site.end || parent.getStart() < site.start) return false;
+    const atSite = parent.getStart() === site.start && parent.end === site.end;
+    if (atSite && ts.isCallExpression(parent)) return parent.arguments[0] === current;
+    if (atSite && ts.isBinaryExpression(parent)) return parent.left === current;
+    const passesThrough = ts.isParenthesizedExpression(parent) || ts.isAsExpression(parent) || ts.isNonNullExpression(parent) || ts.isSatisfiesExpression(parent)
+      || ((ts.isPropertyAccessExpression(parent) || ts.isElementAccessExpression(parent)) && parent.expression === current);
+    if (!passesThrough) return false;
+    current = parent;
+  }
+}
+
+/**
+ * 식별자가 플러그인 바인딩의 값을 읽어 넘길 수 있는 참조인지 본다.
+ *
+ * @param order 늦은 쓰기의 순서를 정할 때 보는 것
+ * @param node 식별자
+ * @returns 그런 참조면 true
+ */
+function isHandOverReference(order: LateOrder, node: ts.Identifier): boolean {
+  const parent = node.parent;
+  if (ts.isExportSpecifier(parent) || (ts.isExportAssignment(parent) && parent.expression === node)) return false;
+  if ((parent as ts.NamedDeclaration).name === node && !ts.isPropertyAccessExpression(parent)) return false;
+  const symbol = resolvedSymbol(order.checker, node);
+  return symbol !== undefined && order.tracked.has(symbol);
+}
+
+/**
+ * 늦은 쓰기 근거의 범위다.
+ *
+ * @param level 근거
+ * @returns 범위, 늦은 쓰기가 아니면 undefined
+ */
+function lateSite(level: Level | 'no'): LateSite | undefined {
+  if (!level.startsWith('late:')) return undefined;
+  const [start, end] = level.slice('late:'.length).split(':').map(Number) as [number, number];
+  return { start, end };
+}
+
+/**
+ * 참을 쓰는 자리의 근거다. 그 파일의 최상위 `await`보다 뒤에 있거나, 쓰는 식 안에서 쓰기보다 먼저 평가하는 `await`가 있으면
+ * (`fp(routes, { name: (await app.ready(), 'late') })`는 인자를 다 평가한 뒤에야 쓴다) 늦은 쓰기다.
+ *
+ * @param site 참을 쓰는 자리(모듈 최상위에서 조건 없이 실행된다)
+ * @returns `'yes'` 또는 늦은 쓰기
+ */
+function truthyWriteLevel(site: ts.Node): 'yes' | LateYes {
+  const awaited = firstTopLevelAwaitEnd(site.getSourceFile());
+  const late = (awaited !== undefined && awaited <= site.getStart()) || containsAwait(site);
+  return late ? `late:${site.getStart()}:${site.end}` : 'yes';
+}
+
+/**
+ * 식 안(중첩 함수 밖)에 `await`가 있는지 본다.
+ *
+ * @param node 식
+ * @returns 있으면 true
+ */
+function containsAwait(node: ts.Node): boolean {
+  if (ts.isAwaitExpression(node)) return true;
+  if (ts.isFunctionLike(node) || ts.isClassLike(node)) return false;
+  return ts.forEachChild(node, containsAwait) === true;
+}
+
+/** 파일 → 첫 최상위 `await`가 끝나는 위치(없으면 null) 메모다. */
+const topLevelAwaitMemo = new WeakMap<ts.SourceFile, number | null>();
+
+/**
+ * 파일의 모듈 최상위(함수 밖)에서 가장 먼저 끝나는 `await`·`for await`의 끝 위치다. 그 뒤의 문장은 다른 비동기 작업
+ * (`ready()`가 시작한 플러그인 실행)이 끼어든 뒤에 실행될 수 있다.
+ *
+ * @param sourceFile 파일
+ * @returns 끝 위치, 최상위 `await`가 없으면 undefined
+ */
+function firstTopLevelAwaitEnd(sourceFile: ts.SourceFile): number | undefined {
+  const memo = topLevelAwaitMemo.get(sourceFile);
+  if (memo !== undefined) return memo ?? undefined;
+  let first: number | undefined;
+  const visit = (node: ts.Node): void => {
+    if (ts.isFunctionLike(node) || ts.isClassLike(node)) return;
+    // `for await (…)`는 머리(반복 대상 식)를 평가한 뒤 본문 앞에서 기다린다.
+    const end = ts.isAwaitExpression(node) ? node.end : ts.isForOfStatement(node) && node.awaitModifier !== undefined ? node.expression.end : undefined;
+    if (end !== undefined && (first === undefined || end < first)) first = end;
+    ts.forEachChild(node, visit);
+  };
+  visit(sourceFile);
+  topLevelAwaitMemo.set(sourceFile, first ?? null);
+  return first;
+}
+
+/**
  * 파일이 테스트 소스인지 본다.
  *
  * @param context 해석기 문맥
@@ -207,7 +473,8 @@ function isTestSource(context: InterpreterContext, file: ts.SourceFile): boolean
 }
 
 /**
- * 근거에 한 파일의 근거를 더한다(`'unknown'`이 이기고, 같은 파일의 `'yes'`와 `'off'`는 `'unknown'`이 된다).
+ * 근거에 한 파일의 근거를 더한다(`'unknown'`이 이기고, 같은 파일의 `'yes'`와 `'off'`는 `'unknown'`이 된다). 같은 파일에 `await`보다
+ * 앞선 참 쓰기와 늦은 쓰기가 함께 있으면 앞선 쓰기가 이미 참을 썼고, 늦은 쓰기끼리는 가장 앞의 것만 남긴다.
  *
  * @param evidence 근거
  * @param file 파일
@@ -217,7 +484,22 @@ function addLevel(evidence: Evidence, file: ts.SourceFile, level: Level | 'no'):
   if (level === 'no') return;
   const previous = evidence.get(file);
   if (previous === 'unknown') return;
-  evidence.set(file, previous === undefined || previous === level ? level : 'unknown');
+  evidence.set(file, previous === undefined || previous === level ? level : combinedLevel(previous, level));
+}
+
+/**
+ * 한 파일의 서로 다른 두 근거를 합친다.
+ *
+ * @param left 근거
+ * @param right 근거
+ * @returns 합친 근거
+ */
+function combinedLevel(left: Level, right: Level): Level {
+  const leftLate = lateSite(left);
+  const rightLate = lateSite(right);
+  if (leftLate !== undefined && rightLate !== undefined) return leftLate.end <= rightLate.end ? left : right;
+  const [late, other] = leftLate !== undefined ? [left, right] : [right, left];
+  return lateSite(late) !== undefined && other === 'yes' ? 'yes' : 'unknown';
 }
 
 /**
@@ -850,8 +1132,8 @@ function classifyUse(census: SkipCensus, context: InterpreterContext, use: ts.Ex
 }
 
 /**
- * 호출 인자로 넘긴 바인딩을 분류한다. `fastify-plugin` 한 인자 호출은 건너뜀, 첫 인자로 넘기고 옵션이 캡슐화를 증명하는
- * ({@link fastifyPluginEffect}가 `'encapsulate'`) 호출은 거짓을 씀(둘 다 모듈 최상위·조건 없음일 때, 그 밖의 `fastify-plugin` 호출은 모름),
+ * 호출 인자로 넘긴 바인딩을 분류한다. 첫 인자로 넘긴 `fastify-plugin` 호출은 그 호출이 쓰는 값({@link fastifyPluginEffect})대로 참을 씀·
+ * 거짓을 씀·모름이다(모듈 최상위·조건 없음일 때만, 그 밖의 `fastify-plugin` 호출은 모름),
  * `console.*`은 바꾸지 않음, 호출 대상이 정적으로 하나로 정해지는 프로젝트 함수면 받는 매개변수의 사용을 따라간다({@link projectFunction}).
  * 그 밖(패키지·전역 함수, 메서드, 다시 대입할 수 있는 바인딩, 모르는 호출)은 모름이다 — `fastify-plugin`처럼 받은 함수에 심볼을 쓰는
  * 패키지가 있을 수 있다.
@@ -866,8 +1148,8 @@ function classifyArgument(census: SkipCensus, context: InterpreterContext, call:
   const checker = context.checker;
   if (calleeFromPackage(checker, call.expression, ['fastify-plugin'], ['default', '*', 'fastifyPlugin']) !== undefined) {
     if (call.arguments[0] !== argument || !runsOnceAtTopLevel(call)) return 'unknown';
-    if (call.arguments.length === 1) return 'yes';
-    return fastifyPluginEffect(context, call, census.pluginEncapsulate) === 'encapsulate' ? 'off' : 'unknown';
+    const effect = fastifyPluginEffect(context, call, census.pluginEncapsulate);
+    return effect === 'skip' ? truthyWriteLevel(call) : effect === 'encapsulate' ? 'off' : 'unknown';
   }
   if (isConsoleCall(context, call)) return 'no';
   const parameter = parameterReceiving(census, context, call, argument);
@@ -1057,13 +1339,13 @@ const argumentsMemo = new WeakMap<ts.SignatureDeclaration, boolean>();
  * @param write 원소 쓰기
  * @returns 근거
  */
-function classifyWrite(checker: ts.TypeChecker, write: ts.ElementAccessExpression): SkipOverride {
+function classifyWrite(checker: ts.TypeChecker, write: ts.ElementAccessExpression): Level | 'no' {
   const key = keyKind(checker, write.argumentExpression);
   if (key === 'other') return 'no';
   if (key === 'unknown') return 'unknown';
   const parent = outermostWrapper(write).parent;
   const assigned = ts.isBinaryExpression(parent) && parent.operatorToken.kind === ts.SyntaxKind.EqualsToken ? unwrap(parent.right) : undefined;
-  return assigned !== undefined && isTruthyLiteral(assigned) && runsOnceAtTopLevel(parent) ? 'yes' : 'unknown';
+  return assigned !== undefined && isTruthyLiteral(assigned) && runsOnceAtTopLevel(parent) ? truthyWriteLevel(parent) : 'unknown';
 }
 
 /**

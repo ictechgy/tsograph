@@ -39,6 +39,12 @@ export interface NodeRoutesResult {
     readonly truncatedCalls: number;
     /** 라우터를 인자로 넘기지만 본문에 라우터 문법이 없어 걷지 않은 프로젝트 함수 호출 자리 수 */
     readonly unfollowedRouterCalls: number;
+    /** 라우터를 담은 인자를 매개변수에 묶지 못한 호출 자리 수 */
+    readonly unboundRouterArguments: number;
+    /** 인자를 라우터로 풀지 못한 매개변수에 대한 라우트 등록 모양의 호출 자리 수 */
+    readonly unresolvedParameterRoutes: number;
+    /** 따라가지 못하는 쓰기(구조 분해·반복문 대상·복합 대입·별칭을 통한 속성 쓰기)를 거친 라우터 참조 수 */
+    readonly unfollowedWriteRouters: number;
     /** 분석한(테스트 제외 등) 파일 중 구문 오류가 있는 파일 수 */
     readonly syntaxErrorFiles: number;
     /** 분석할(테스트 제외 등) 파일 중 구문 중첩이 상한을 넘거나 파싱이 호출 스택을 넘겨 Program에서 뺀 파일 수 */
@@ -97,7 +103,7 @@ function extractNodeContext(input: NodeRoutesInput, frameworks: DetectedFramewor
   const deeplyNestedFiles = project.deeplyNestedFiles.filter(includeFile).length;
   return { detected: frameworks, analysis: {
     project, frameworks: results, truncatedCalls: interpretation.truncatedCalls,
-    unfollowedRouterCalls: interpretation.unfollowedRouterCalls, syntaxErrorFiles, deeplyNestedFiles, factLimitCause: budget.exceededCause,
+    unfollowedRouterCalls: interpretation.unfollowedRouterCalls, unboundRouterArguments: interpretation.unboundRouterArguments, unresolvedParameterRoutes: interpretation.unresolvedParameterRoutes, unfollowedWriteRouters: interpretation.unfollowedWriteRouters, syntaxErrorFiles, deeplyNestedFiles, factLimitCause: budget.exceededCause,
   } };
 }
 

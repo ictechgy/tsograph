@@ -949,6 +949,10 @@ function inputLimitations(counts: GraphCounts): string[] {
     result.push("entry-points: the project's routers expand to more route registrations than the flattening limit when routers mounted at "
       + 'several paths are flattened; route handlers are not marked');
   }
+  if (routeFactLimit === 'mounted-layers') {
+    result.push("entry-points: the project's routers expand to more mounted layers (routes, mounts and middleware) than the flattening limit when "
+      + 'routers mounted at several paths are flattened; route handlers are not marked');
+  }
   return result;
 }
 

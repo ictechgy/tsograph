@@ -31,6 +31,7 @@ import {
   SavedGraphError,
   parseSavedGraphChunks,
   parseSavedGraphInput,
+  savedGraphWriteProblem,
   type ParsedSavedGraph,
 } from '../graph/saved-graph.ts';
 import { type CommandResult, inputFailure, isStackExhaustion, stackExhaustionFailure, success, usageFailure, usageFailureWithOutput } from './command-result.ts';
@@ -151,6 +152,9 @@ export async function runGraphCommand(arguments_: readonly string[], environment
   const loaded = await loadGraph(parsed!.valueFlags.get('--project')!, withClock(environment, generatedAt ?? undefined), buildOptions(parsed!.valueFlags), graphUsage);
   if ('exitCode' in loaded) return loaded;
   const document = createGraphSnapshot(loaded.graph, loaded.header);
+  // 다시 읽지 못할 스냅샷은 쓰지 않는다. 저장이 성공하면 `--graph-file`이 그 파일을 읽을 수 있어야 한다.
+  const unreadable = savedGraphWriteProblem(document);
+  if (unreadable !== undefined) return inputFailure(unreadable);
   const format = parsed!.valueFlags.get('--format') === 'ndjson' ? 'ndjson' : 'json';
   if (environment.graphOutput !== undefined) {
     try { await writeGraphOutput(document, format, environment.graphOutput); return graphAnalysisStatus(success(''), document.limitations); }

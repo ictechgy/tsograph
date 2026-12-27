@@ -37,18 +37,70 @@ symlink를 거치면 역시 쓰지 않고 센다(그 디렉터리에서 글롭�
 - 모든 프로젝트 모듈의 최상위 문장을 모듈 프레임에서 순서대로 걷는다. 호출 식은 수신자 체인·인자를 먼저 평가하고 호출을
   나중에 본다(사건 위치는 호출 식의 끝). 인자로 넘긴 함수 식(핸들러·콜백)은 지금 실행되지 않으므로 걷지 않는다.
 - 프레임워크 멤버(`get`·`use`·`route`·`register`…)를 부르는 호출은 수신자를 라우터 대상으로 푼다: 생성 식(`new Hono()`,
-  `express()`, `express.Router()`, `new Koa()`, `new Router()`, `Fastify()`), `const`·초기값 있는 변수, import·재수출, 기본
+  `express()`, `express.Router()`, `new Koa()`, `new Router()`, `Fastify()`), 다시 쓰이지 않는 변수의 초기값, import·재수출, 기본
   내보내기, CommonJS `module.exports`·`exports.x`·`require('./x')`, 객체 속성, 클래스의 `this.app`, 체이닝, Hono `basePath()` 파생,
   라우터를 돌려주는 프로젝트 팩토리 함수.
+- **값이 그대로일 때만 초기값으로 읽는다.** 선언 뒤에 다시 쓰이는 바인딩(`let p = '/a'; p = '/b'`, 복합 대입·`++`·구조 분해 대입·
+  `for…of` 대상, 본문에서 다시 쓰는 매개변수, 재선언)과 속성이 바뀔 수 있는 객체(`opts.prefix = '/v2'`, 별칭·구조 분해·도우미
+  매개변수를 통한 쓰기, `delete`, `Object.assign`·`defineProperty`, 배열 변형 메서드)는 프로젝트 소스의 쓰기 색인
+  (`src/scan/write-index.ts`)으로 걸러 모르는 값으로 둔다 — 경로는 dynamic·base, 옵션은 미확정이다. 쓰기가 사용 지점보다 뒤인지,
+  실제로 실행되는지는 따지지 않는다. 초기값 없이 선언하고 같은 블록에서 한 번만 대입한 변수(`let app; app = express();`)는 그 값을
+  읽는다. 읽는 자리가 그 블록 안일 때만이다: `if (flag) { var s; s = 'v2'; }` 뒤에서 읽는 `s`는 모르는 값이다(함수 본문과 모듈
+  최상위는 그 안의 모든 읽기를 품는다). 초기값이 있는 `var`도 같다: 조건 아래 블록의 초기값(`if (flag) { var s = 'v2'; }`)과
+  같은 함수에서 읽기보다 뒤에 있는 초기값은 읽는 값이 아닐 수 있어 모르는 값이다(`let`·`const`는 그대로 읽는다).
+  다른 함수 안에서 읽는 `var`는 그 함수가 초기값보다 먼저 불릴 수 있는지를 본다: `mount(app); var part = 'old';
+  function mount(a) { a.get('/api/' + part, h); }`의 `part`는 모르는 값이다. 내보낸 함수·클래스는 다른 모듈도 부를 수 있다:
+  그 파일이 초기값(대입)보다 먼저 불러오는 모듈이 import를 따라 그 파일로 되돌아오면(순환 import, 풀지 못한 상대 경로 포함) 그
+  모듈이 먼저 부를 수 있으므로 모르는 값이다(`import './setup.js'; var part; export function mount(a) { … part … } part = 'v';`).
+  클래스 본문의 `static {}` 블록과 정적 필드 초기값은 클래스를 정의하는 자리에서 적힌 순서대로 실행된다: `this`·클래스 이름을 쓰는
+  그런 코드가 있는 클래스의 메서드는 정의와 함께 불릴 수 있고(`static { this.mount(); }`), 그런 코드보다 뒤에 있는 정적 필드를
+  메서드에서 읽으면 초기값을 거쳤는지 모른다. 이름으로만 닿는 함수(함수 선언, 변수에 담은 함수 식·
+  화살표 함수, 변수에 담은 객체·클래스의 메서드)는 그 이름이 초기값보다 앞에서(또는 먼저 불릴 수 있는 다른 함수 안에서) 쓰였는지로
+  따지고, 인자로 바로 넘긴 함수와 즉시 실행 함수는 초기값보다 앞에 있으면 먼저 불릴 수 있다고 본다. 앞에서 만들고 초기값 뒤에서만
+  부르는 함수(`const mount = (a) => …; var part = 'old'; mount(app);`)는 초기값을 읽는다.
+  앞 문장에 이어 조건 없이 실행되는 자리는 조건 아래가 아니다: 그냥 블록(`{ var r = app; }`), 조건이 리터럴로 정해진 `if`의
+  실행되는 갈래(`if (true) { … }`, `if (false) … else { … }`), 자기 레이블로 빠져나가지 않는 레이블 문장의 초기값은 그대로 읽는다.
+  조건을 모르는 `if`·죽은 갈래·반복문·`switch`·`try`에서 멈춘다. 초기값을 거쳤는지 모르는 `var`로 받은 **라우터**는 초기값의
+  라우터가 조건부 후보라, 그 위의 등록은 사라지지 않고 `route-coverage:`가 된다.
+  컨테이너에 담아 넘긴 객체는 담은 겹만큼 구조 분해를 벗겨 따라간다
+  (`update({ root: { options: opts } })`를 `{ root: { options } }`로 받으면 `options`가 `opts`다). 펼침은 겹을 더하지 않는다
+  (`update([...[opts]])`를 `[o]`로 받으면 `o`가 `opts`다). 펼친 인자(`update(...list)`)의 원소는 남은 매개변수 어디로든 갈 수
+  있다고 본다.
+  다시 대입되는 **라우터** 변수는 초기값과 대입한 값이 모두 조건부 후보라, 그 위의 등록은 선언이 아니라 `route-coverage:`다.
+  구조 분해로 선언한 변수(`let { r } = { r: a }`)의 초기값도 후보이고, 초기값을 풀지 못하는 패턴(`let [r] = [a]`)이면 범위 없는
+  한계를 함께 낸다. 구조 분해 원소의 기본값(`let { r = a } = { r: maybe }`)도 후보다: 속성이 없으면 기본값이 값이고, 속성의 값이
+  조건 없이 라우터가 아니면 둘 다 조건부다. 원본이 갈래로 고른 값이면(`let { r = a } = flag ? {} : { r: b }`, `box ?? { r: b }`)
+  갈래마다 읽어 후보를 합치고(모두 조건부), 읽지 못한 갈래가 있으면 범위 없는 한계를 함께 낸다. 후보 가운데 일부만 라우터로
+  풀었을 때도 그렇다: 속성을 찾았지만 값을 풀지 못한 갈래(`false ? { r: a } : { r: routers[0] }`), 조건식·`||`·`??`의 한쪽
+  (`flag ? a : routers[0]`), 초기값·대입값의 하나(`let r = a; if (flag) r = routers[0]`)는 어느 라우터든 될 수 있으므로 푼 후보의
+  경로만으로 범위를 좁히지 않는다(`null`·`undefined`·리터럴처럼 라우터가 아님이 보이는 값은 제외). 같은 객체를 가리키는 이름은 한 동치류로 본다: `const alias = box; box.h = next;` 뒤의
+  `alias.h`도 바뀐 속성이다. 객체·배열에 담았다가 꺼낸 별칭도 같다: `const holder = { box }; const alias = holder.box; box.h = next;`
+  뒤의 `alias.h`는 바뀐 속성이다(원본이 바뀌면 그것을 담은 컨테이너의 안쪽이 바뀐 것으로 본다).
+  바뀔 수 있는 속성에서 옮겨 담은 라우터(`alias.r = b` 뒤의 `const r = box.r`, `r = box.r`, `const { r } = box`)는 아는 후보가
+  있어도 실제 라우터를 덮는다고 증명하지 못하므로, 그 위의 등록은 범위 없는 `route-coverage:`다. 핸들러 속성(`box.h`)도 별칭을
+  거친 쓰기가 있으면 초기값의 함수로 판단하지 않는다.
+  색인은 식별자의 이름 해석만 쓰므로, 호출이 돌려준 값을 거친 별칭(`const a = identity(opts)`)과 콜백 매개변수, 이름으로 찾을 수 없는
+  메서드 호출에 넘긴 객체의 변형은 보지 못한다(남은 한계).
 - 라우터를 인자로 받거나 만드는 프로젝트 함수 호출(`registerRoutes(app)`, `createApp()`, Fastify 플러그인)은 새 프레임에서 본문을
-  걷는다(매개변수 → 호출 인자 바인딩, 깊이 8, 프레임 20,000개, 재귀는 한 번). 넘으면 `route-coverage:`로 센다. 본문에 라우터 문법
+  걷는다(매개변수 → 호출 인자 바인딩, 깊이 8, 프레임 20,000개, 재귀는 한 번). 넘으면 `route-coverage:`로 센다. 매개변수는 인자에
+  자리대로 묶되 TypeScript의 `this` 의사 매개변수는 자리를 차지하지 않고, 전개 인자(`...args`)부터 뒤와 나머지 매개변수는 묶지 않는다.
+  구조 분해 매개변수(`{ app, prefix }`)는 인자 객체 리터럴의 속성에 묶는다. 라우터를 담은 인자를 묶지 못한 호출과
+  `f.call(…)`·`f.apply(…)`·`f.bind(…)`로 라우터를 넘기는 호출은 `route-coverage:`로 센다. 인자를 라우터로 풀지 못한 매개변수
+  (`helper(routers[0])`)는 타입 주석이 라우터면 붙는 위치를 모르는 라우터(base 사실)로, 아니면 그 위의 등록 모양 호출(`/`로 시작하는
+  경로와 핸들러)을 `route-coverage:`로 센다. 본문에 라우터 문법
   (프레임워크 멤버 호출·생성 식)이 없는 함수는 걷지 않는다. 그런 함수(받은 라우터를 다른 도우미에 넘기기만 하는 함수)나 풀지 못한 프로젝트
   쪽 대상에 라우터를 넘기는 호출(인자 자체, `||`·`??`·`&&`·쉼표·`?:`의 피연산자, 배열 원소, 객체 리터럴 속성 값에 라우터가 있음)은 그 아래
   등록이 빠질 수 있어 호출 자리 수를 `route-coverage:`로 센다. 패키지·lib 함수와 수신자를 풀지 못한 라우터 API 호출은 세지 않고, 클로저로
-  잡은 라우터는 세지 못한다. 걷기는 조건부 `return` 뒤·`?:`로 고른 수신자·제너레이터 본문을 무조건 실행으로 보므로, 그런 함수를 따라 걸면
-  실제로 등록되지 않는 경로를 사실로 낸다(라우터 문법이 있는 함수에서는 그 거짓 사실이 남은 한계다).
+  잡은 라우터는 세지 못한다. 제너레이터 본문은 무조건 실행으로 본다(남은 한계).
 - if·switch·반복문·catch·`?:`·`&&`·`||`·`??` 아래의 등록은 **조건부**다. 사실 대신 그 템플릿으로 스코프를 단
-  `route-coverage:`로 낸다(pythograph의 Django 조건부 등록과 같은 결정).
+  `route-coverage:`로 낸다(pythograph의 Django 조건부 등록과 같은 결정). 조건은 아래로 이어진다:
+  - 조건부 **mount**(`if (flag) app.use('/admin', router)`, Hono `flag && app.route(…)`, @koa/router 중첩 `use`) 아래의 라우트는 자식
+    라우터에 조건 없이 등록했어도 그 경로에서 조건부다. 같은 라우터를 조건 없이 붙인 다른 경로는 그대로 선언이다.
+  - 수신자나 붙이는 값이 여러 후보 중 하나면(`cond ? a : b`, `a || b`, `a ?? b`, return이 여러 개인 팩토리, 다시 대입되는 변수)
+    모든 후보에 대한 등록이 조건부다.
+  - 조건 없는 `return`·`throw`·`break`·`continue` 뒤의 문장은 걷지 않고, 조건부로 빠져나갈 수 있는 문장(`if (!on) return;`, return이
+    든 반복문) 뒤의 등록은 조건부다. 호출이 던지는 예외는 모델링하지 않는다.
+  - 조건 아래에서 정의한 함수(조건 아래 콜백 포함)와, 내보내지도 참조하지도 않는 함수 선언을 독립 프레임으로 걸을 때도 조건부다.
 - 어느 프레임에서도 걷지 않은 함수 중 라우터 문법이 있는 것(프로젝트 밖에서 부르는 `export default function (app: Hono)`,
   생성자에서 `this.app = express()`)은 마지막에 독립 프레임으로 걷는다. 타입 주석만으로 라우터임을 아는 매개변수(`Hono`,
   Express `Router`·`Express`·`Application`, @koa/router `Router`, `FastifyInstance`)는 붙는 위치를 모르는 라우터로 보고
@@ -96,8 +148,8 @@ symlink를 거치면 역시 쓰지 않고 센다(그 디렉터리에서 글롭�
 | 규칙 | 확인한 소스 |
 |---|---|
 | `fastify.METHOD(url, [options], handler)`·`route({method, url, handler})`, `all`은 지원 method 전부. GET 라우트에는 HEAD가 자동으로 붙는다(`exposeHeadRoutes`) | fastify 5.12.5·4.29.1 `lib/route.js` |
-| `register(plugin, {prefix})`는 새 캡슐화 인스턴스와 `buildRoutePrefix` 접두사. `fastify-plugin`(`skip-override`)은 부모 인스턴스를 쓰고 접두사를 무시한다. 단 `fastify-plugin` 4.3.0 이상(배포본 소스 확인: 4.3.0~4.5.1·5.0.0~5.1.0·6.0.0·6.0.1)은 `options.encapsulate !== true`를 쓰고 그 전(1.6.1·2.3.4·3.0.1·4.0.0~4.2.1)은 늘 참을 쓴다(실제 fastify 4.29.1·5.12.8로 3.0.1·4.2.1·4.3.0·4.5.1·5.1.0·6.0.1 실행). 프로젝트 어디서든 설치될 수 있는 버전(잠금 파일 어디에든 있는 설치 버전 — npm 중첩 `node_modules`, pnpm 모든 importer, yarn·bun 모든 항목, 없으면 루트 선언 범위 — 과 루트 밖 모든 `package.json`의 정확한 버전·`^`·`~` 선언)이 모두 [4.3.0, 7.0.0)이면 옵션을 읽고 모두 4.3.0 미만이면 읽지 않는 것으로 보며, 섞이거나 정하지 못하면(루트 밖 `package.json`을 찾는 걷기가 불완전하거나 읽지 못함 포함) 모른다 — workspace 패키지가 다른 버전을 고정하면 그 파일은 그 버전으로 풀린다. 옵션은 호출에 직접 쓴 리터럴만 읽는다: 없음·문자열·`encapsulate`가 없거나 `true`가 아닌 리터럴이면 건너뛴다; 마지막 `encapsulate`가 `true` 키워드이고 옵션을 읽는 버전이면 감싸기가 거짓을 써서, 다른 자리가 그 함수에 skip-override를 쓴 근거가 없을 때만 접두사를 붙인다; 그 밖(버전을 모름, 변수에 담은 옵션, 그 뒤의 전개·계산된 키·접근자·`__proto__`, 리터럴이 아닌 값, 다른 자리의 참 쓰기)은 접두사를 모르는 값으로 본다. 바인딩을 첫 인자로 넘긴 `fp(plugin, { encapsulate: true })`(모듈 최상위·조건 없음, 옵션을 읽는 버전)는 거짓을 쓰는 근거다: 그 근거만 있으면 건너뛰지 않고, 참을 쓰는 근거와 함께 있으면 마지막 쓰기를 몰라 모른다(그 밖의 두 인자 `fastify-plugin` 호출은 모름). 프로젝트 코드가 플러그인 바인딩(변수·함수·객체 속성·네임스페이스 속성)에 `Symbol.for('skip-override')`를 참 리터럴로 모듈 최상위에서 조건 없이 쓰거나(그 심볼을 담은 `const` 키, CommonJS `module.exports[…]`, 다른 이름으로 가져온 바인딩 포함) 그 바인딩을 `fastify-plugin` 한 인자 호출에 넘겨도 같다. 다음이면 건너뛰는지 증명하지 못한 것으로 보고 접두사를 모르는 값으로 본다(root는 부모 접두사까지만 아는 dynamic, base는 알 수 없는 base에 합친다): 그 바인딩에 함수 안·조건 아래에서 쓰거나 값·키를 모르게 씀; 바인딩이 `register()` 첫 인자·호출 대상·점 접근·비교·`&&`·쉼표의 왼쪽·바인딩에 대입하는 왼쪽·`console.*` 인자·태그 없는 템플릿 보간(태그 붙은 템플릿의 보간은 태그 함수 인자라 흘러감)·`const` 별칭·대상이 정적으로 하나인 프로젝트 함수의 매개변수(식별자로 부르는, 다시 대입하지 않는 함수 선언·`const` 함수 식; 그 매개변수의 사용을 따라 보고 서로 부르는 도우미는 순환 전체의 근거를 합친다; 반환하면 흘러감) 밖으로 흘러감(객체·배열·다른 변수·반환값·패키지 함수·메서드·`let`·다시 대입하는 함수의 인자); 값의 출처를 따라가지 않는 대상(매개변수·반복 변수·구조 분해·원소 접근·호출 결과)에 그 키를 쓴 곳이 프로젝트에 있음(모든 플러그인); 모듈 객체(네임스페이스 import, `require()`·`import()` 결과와 `import().then` 콜백, `module.exports`·`exports`, TS 네임스페이스, 별칭을 따라가 모듈로 풀리는 이름)가 호출 인자·컨테이너·다른 변수·대입으로 흘러가거나 원소 접근으로 읽힘(그 모듈이 내보낸 값의 플러그인; 별칭을 선언까지 따라가고 `export *`·`export { a } from`·다시 내보낸 네임스페이스를 펼친다; `exports.P = require(…)`·`module.exports = require(…)`처럼 모듈 객체를 내보내는 대입, TS 파일의 `const { a } = require(…)`와 `exports.a = x`는 받는 쪽에서 잇지 못해 그 자체로 흘러감이다; 따라간 `const` 별칭·매개변수가 그렇게 닿아도 플러그인의 근거다). 근거는 등록 호출·플러그인 함수·따라간 바인딩 선언이 있는 파일(테스트 디렉터리 이름이어도), 해석 대상 파일, 해석 대상 파일이 (거쳐서라도) 문자열 지정자로 불러오는 파일에서 모은다. 운영 코드가 불러오는 테스트 경로 파일과 `--include-tests`의 테스트 소스 근거는 테스트 밖 등록을 많아야 모르는 값으로 만든다. 판정 비용은 살펴본 사용 자리 수에 선형이다(순환은 Tarjan 강연결 요소로 재귀 없이 묶는다; 흘러간 모듈 객체는 닿는 내보낸 값마다 근거를 하나 더 두고, 흘려보내는 파일이 많아도 늘 세는 파일은 하나로 줄인다). 남은 한계: 문자열 리터럴이 아닌 `require(x)`·`import(x)`는 따라가지 않는다(그 결과가 흘러가는 것도, 그것으로만 불러오는 테스트 경로 파일의 쓰기도 보지 않는다). 문법에 드러나지 않는 호출(`instanceof`의 `Symbol.hasInstance`, `==`·템플릿이 부르는 변환 메서드, getter·Proxy)로 넘어가는 것은 무해로 센다. 부모 접두사가 `/`로 끝나고 플러그인 접두사가 `/` 아닌 글자로 시작하면 5는 그대로 잇고(`/v1/` + `bare` → `/v1/bare`) 4는 `/`를 더한다(`/v1//bare`). 그 주 버전에서 켜진 `ignoreDuplicateSlashes`(최상위 값은 4·5 모두, `routerOptions` 값은 5만 읽는다)면 겹친 `/`를 줄여 두 주 버전이 같다. 주 버전을 모르면 그 이음 아래 라우트는 부모 접두사까지만 아는 dynamic이고, 접두사 아래 `/` 라우트의 두 decl(`prefix`·`prefix/`)도 dynamic 하나가 된다. 타입으로만 아는 `FastifyInstance`(base) 아래에서는 리터럴 접두사만 꼬리로 잇고, 값을 모르거나 앞부분만 아는 접두사와 주 버전을 몰라 정하지 못한 이음은 알 수 없는 base에 합친다(그 뒤 라우트 경로는 base 꼬리로 남는다). 그래서 base에 합친 접두사 아래 경로(`process.env.TENANT` 아래 `/users/:id`)와 리터럴 접두사 아래 경로(`/users` 아래 `/:id`)가 같은 channel(`/users/{}` base)이 될 수 있고, 실제로는 다른 경로여도 isthmus가 `route-decl-conflict` 경고를 낼 수 있다 | 5.12.5 `lib/plugin-override.js`·`lib/plugin-utils.js#shouldSkipOverride`, 4.29.1 `lib/pluginOverride.js`·`lib/pluginUtils.js` |
-| 접두사 아래 `/`는 `prefixTrailingSlash`(기본 `both`: `prefix`와 `prefix/`, `slash`, `no-slash`)대로 등록한다 | `lib/route.js#route` |
+| `register(plugin, {prefix})`는 새 캡슐화 인스턴스와 `buildRoutePrefix` 접두사. `fastify-plugin`(`skip-override`)은 부모 인스턴스를 쓰고 접두사를 무시한다. 단 `fastify-plugin` 4.3.0 이상(배포본 소스 확인: 4.3.0~4.5.1·5.0.0~5.1.0·6.0.0·6.0.1)은 `options.encapsulate !== true`를 쓰고 그 전(1.6.1·2.3.4·3.0.1·4.0.0~4.2.1)은 늘 참을 쓴다(실제 fastify 4.29.1·5.12.8로 3.0.1·4.2.1·4.3.0·4.5.1·5.1.0·6.0.1 실행). 프로젝트 어디서든 설치될 수 있는 버전(잠금 파일 어디에든 있는 설치 버전 — npm 중첩 `node_modules`, pnpm 모든 importer, yarn·bun 모든 항목, 없으면 루트 선언 범위 — 과 루트 밖 모든 `package.json`의 정확한 버전·`^`·`~` 선언)이 모두 [4.3.0, 7.0.0)이면 옵션을 읽고 모두 4.3.0 미만이면 읽지 않는 것으로 보며, 섞이거나 정하지 못하면(루트 밖 `package.json`을 찾는 걷기가 불완전하거나 읽지 못함 포함) 모른다 — workspace 패키지가 다른 버전을 고정하면 그 파일은 그 버전으로 풀린다. 옵션은 호출에 직접 쓴 리터럴만 읽는다: 없음·문자열·`encapsulate`가 없거나 `true`가 아닌 리터럴이면 건너뛴다; 마지막 `encapsulate`가 `true` 키워드이고 옵션을 읽는 버전이면 감싸기가 거짓을 써서, 다른 자리가 그 함수에 skip-override를 쓴 근거가 없을 때만 접두사를 붙인다; 그 밖(버전을 모름, 변수에 담은 옵션, 그 뒤의 전개·계산된 키·접근자·`__proto__`, 리터럴이 아닌 값, 다른 자리의 참 쓰기)은 접두사를 모르는 값으로 본다. 바인딩을 첫 인자로 넘긴 `fp(plugin, { encapsulate: true })`(모듈 최상위·조건 없음, 옵션을 읽는 버전)는 거짓을 쓰는 근거다: 그 근거만 있으면 건너뛰지 않고, 참을 쓰는 근거와 함께 있으면 마지막 쓰기를 몰라 모른다(옵션이 참을 쓰는 것으로 정해지는 두 인자 호출은 참을 쓰는 근거, 정하지 못하면 모름). `register()`에 넘긴 값이 `fp(fn)` 감싸기여도 `fn`·감싼 값에 대한 다른 쓰기(뒤따르는 `fp(fn, { encapsulate: true })`, `plugin[Symbol.for('skip-override')] = false`)를 같은 근거로 함께 보아, 감싼 자리가 참을 써도 다른 쓰기를 정하지 못하면 접두사를 모르는 값으로 본다. 프로젝트 코드가 플러그인 바인딩(변수·함수·객체 속성·네임스페이스 속성)에 `Symbol.for('skip-override')`를 참 리터럴로 모듈 최상위에서 조건 없이 쓰거나(그 심볼을 담은 `const` 키, CommonJS `module.exports[…]`, 다른 이름으로 가져온 바인딩 포함) 그 바인딩을 `fastify-plugin` 한 인자 호출에 넘겨도 같다. 단 참을 쓰는 자리가 그 파일의 최상위 `await`(`for await` 포함) 뒤에 있거나 쓰는 식 안에 쓰기보다 먼저 평가하는 `await`가 있으면(`fp(routes, { name: (await app.ready(), 'late') })` — `fp()`는 인자를 다 평가한 뒤에 쓴다) "늦은 쓰기"다. Fastify는 `ready()`·`listen()`에서 플러그인을 실행하며 그때 심볼을 읽으므로 `app.register(routes, { prefix: '/v1' }); await app.ready(); fp(routes);`는 `/v1/x`이고, `await` 없이 등록 뒤에 쓴 `fp(routes)`는 `/x`다(재검토 H4가 실제 fastify 5 실행으로 보고한 동작). 늦은 쓰기는 같은 파일의 모듈 최상위 등록 호출보다 앞에 있거나, 등록이 다른 파일에 있고 쓰기가 플러그인·바인딩을 선언한 파일에 있으며 그 파일이 쓰기보다 앞에서(또는 함수 안에서) 바인딩을 읽어 넘기지 않을 때(등록하는 모듈은 그 모듈의 평가가 끝난 뒤 실행된다)만 참을 쓴 근거이고, 그 밖(같은 파일의 앞선 등록·함수 안의 등록, 앱을 불러와 기다린 뒤 쓰는 진입 파일, `mount(app, routes); await app.ready(); fp(routes);`처럼 다른 모듈의 도우미가 `await`보다 먼저 등록할 수 있는 파일)은 모른다. 쓰기는 쓰는 식이 끝날 때 일어나므로, 쓰는 식의 인자 안에 있는 등록과 넘기기(`fp(routes, { name: (await mount(app, routes), 'late') })`)도 쓰기보다 앞이다(쓰는 식이 직접 받는 대상 `fp(routes)`의 `routes`는 넘긴 것이 아니다). 쓰기가 있는 파일과 등록하는 파일이 import로 서로를 불러오면(순환 import, 다른 파일을 거친 것과 `import()`·`require()` 포함) 등록하는 쪽이 내보낸 플러그인 함수를 쓰기보다 먼저 받아 등록할 수 있으므로, 바인딩을 넘기지 않는 `fp(routes, { name: (await mount(app), 'late') })`도 순서를 모른다. 쓰기가 있는 파일이 등록하는 파일을 불러오고 그 순환 안에서 불러온 파일 어느 하나가 최상위 `await`를 가지면(`app.register(routes, { prefix: '/v1' }); await app.ready();`), 등록한 플러그인이 쓰기가 있는 파일의 본문보다 먼저 돌 수 있으므로 최상위 `fp(routes)`도 순서를 모른다(최상위 `await`가 없으면 플러그인은 모든 모듈 평가가 끝난 뒤에 돈다). 쓰는 파일이 플러그인을 선언한 파일이 아니면(다른 모듈에서 가져온 함수를 `fp(routes)`로 감싼다) 등록하는 파일이 그 파일을 불러올 때만 쓰기가 등록보다 앞이다: 불러오지 않으면(`entry.js`가 `import './mount.js'; import { routes } from './routes.js'; fp(routes);`이고 `mount.js`가 `routes.js`에서 바로 가져와 등록한다) 순환이 없어도 그 쓰기가 등록한 플러그인보다 먼저 실행되는지 모른다. 다음이면 건너뛰는지 증명하지 못한 것으로 보고 접두사를 모르는 값으로 본다(root는 부모 접두사까지만 아는 dynamic, base는 알 수 없는 base에 합친다): 그 바인딩에 함수 안·조건 아래에서 쓰거나 값·키를 모르게 씀; 바인딩이 `register()` 첫 인자·호출 대상·점 접근·비교·`&&`·쉼표의 왼쪽·바인딩에 대입하는 왼쪽·`console.*` 인자·태그 없는 템플릿 보간(태그 붙은 템플릿의 보간은 태그 함수 인자라 흘러감)·`const` 별칭·대상이 정적으로 하나인 프로젝트 함수의 매개변수(식별자로 부르는, 다시 대입하지 않는 함수 선언·`const` 함수 식; 그 매개변수의 사용을 따라 보고 서로 부르는 도우미는 순환 전체의 근거를 합친다; 반환하면 흘러감) 밖으로 흘러감(객체·배열·다른 변수·반환값·패키지 함수·메서드·`let`·다시 대입하는 함수의 인자); 값의 출처를 따라가지 않는 대상(매개변수·반복 변수·구조 분해·원소 접근·호출 결과)에 그 키를 쓴 곳이 프로젝트에 있음(모든 플러그인); 모듈 객체(네임스페이스 import, `require()`·`import()` 결과와 `import().then` 콜백, `module.exports`·`exports`, TS 네임스페이스, 별칭을 따라가 모듈로 풀리는 이름)가 호출 인자·컨테이너·다른 변수·대입으로 흘러가거나 원소 접근으로 읽힘(그 모듈이 내보낸 값의 플러그인; 별칭을 선언까지 따라가고 `export *`·`export { a } from`·다시 내보낸 네임스페이스를 펼친다; `exports.P = require(…)`·`module.exports = require(…)`처럼 모듈 객체를 내보내는 대입, TS 파일의 `const { a } = require(…)`와 `exports.a = x`는 받는 쪽에서 잇지 못해 그 자체로 흘러감이다; 따라간 `const` 별칭·매개변수가 그렇게 닿아도 플러그인의 근거다). 근거는 등록 호출·플러그인 함수·따라간 바인딩 선언이 있는 파일(테스트 디렉터리 이름이어도), 해석 대상 파일, 해석 대상 파일이 (거쳐서라도) 문자열 지정자로 불러오는 파일에서 모은다. 운영 코드가 불러오는 테스트 경로 파일과 `--include-tests`의 테스트 소스 근거는 테스트 밖 등록을 많아야 모르는 값으로 만든다. 판정 비용은 살펴본 사용 자리 수에 선형이다(순환은 Tarjan 강연결 요소로 재귀 없이 묶는다; 흘러간 모듈 객체는 닿는 내보낸 값마다 근거를 하나 더 두고, 흘려보내는 파일이 많아도 늘 세는 파일은 하나로 줄인다). 남은 한계: 문자열 리터럴이 아닌 `require(x)`·`import(x)`는 따라가지 않는다(그 결과가 흘러가는 것도, 그것으로만 불러오는 테스트 경로 파일의 쓰기도 보지 않는다). 문법에 드러나지 않는 호출(`instanceof`의 `Symbol.hasInstance`, `==`·템플릿이 부르는 변환 메서드, getter·Proxy)로 넘어가는 것은 무해로 센다. 부모 접두사가 `/`로 끝나고 플러그인 접두사가 `/` 아닌 글자로 시작하면 5는 그대로 잇고(`/v1/` + `bare` → `/v1/bare`) 4는 `/`를 더한다(`/v1//bare`). 그 주 버전에서 켜진 `ignoreDuplicateSlashes`(최상위 값은 4·5 모두, `routerOptions` 값은 5만 읽는다)면 겹친 `/`를 줄여 두 주 버전이 같다. 주 버전을 모르면 그 이음 아래 라우트는 부모 접두사까지만 아는 dynamic이고, 접두사 아래 `/` 라우트의 두 decl(`prefix`·`prefix/`)도 dynamic 하나가 된다. 타입으로만 아는 `FastifyInstance`(base) 아래에서는 리터럴 접두사만 꼬리로 잇고, 값을 모르거나 앞부분만 아는 접두사와 주 버전을 몰라 정하지 못한 이음은 알 수 없는 base에 합친다(그 뒤 라우트 경로는 base 꼬리로 남는다). 그래서 base에 합친 접두사 아래 경로(`process.env.TENANT` 아래 `/users/:id`)와 리터럴 접두사 아래 경로(`/users` 아래 `/:id`)가 같은 channel(`/users/{}` base)이 될 수 있고, 실제로는 다른 경로여도 isthmus가 `route-decl-conflict` 경고를 낼 수 있다 | 5.12.5 `lib/plugin-override.js`·`lib/plugin-utils.js#shouldSkipOverride`, 4.29.1 `lib/pluginOverride.js`·`lib/pluginUtils.js` |
+| 접두사 아래 `/`는 `prefixTrailingSlash`(기본 `both`: `prefix`와 `prefix/`, `slash`, `no-slash`)대로 등록한다. 옵션 객체의 전개·계산된 키로 그 옵션이 있는지 모르면 기본값으로 읽지 않고 접두사까지만 아는 dynamic으로 낸다 | `lib/route.js#route` |
 | find-my-way: 끝 선택 파라미터는 두 경로, `::`는 리터럴 `:`, 제약 없는 파라미터와 `*`는 **빈 값도 받는다**(빈 값 변형 decl), 한 세그먼트에 파라미터가 둘 이상이면 dynamic | find-my-way 9.9.0·8.2.2 `index.js#on`·`#_on`·`#find` |
 | 정적 > 파라미터(정규식 먼저) > 와일드카드로 고르고 되돌아간다 → `specificity`. 같은 (method, 템플릿)의 명시적 정적 선언이 있으면 빈 값 변형은 요청을 받지 않아 뺀다 | `lib/node.js#getNextNode` |
 | `caseSensitive: false`면 대소문자 무시, `ignoreTrailingSlash`면 끝 슬래시 선택(마지막 세그먼트의 빈 값 변형 없음), `ignoreDuplicateSlashes`면 중복 슬래시를 줄인다. 5는 `routerOptions`에 그 키가 있으면 그 값을, 없으면 최상위 값을 쓰고, 4는 `routerOptions`를 읽지 않아 최상위 값만 쓴다. 주 버전을 모르면 두 값이 같을 때만 그 값을 쓴다. 다르면 `trailingSlash`는 생략하고(모름), 증명했을 때만 싣는 `caseInsensitive`는 싣지 않으며(대소문자를 구분하는 것으로 읽힌다 — 대소문자만 다른 호출은 isthmus에서 `route-case-mismatch` 경고), 겹친 `/`는 줄이지 않는 것으로 컴파일하고 접두사 이음은 위 규칙대로 dynamic이다 | `index.js#find`, fastify 5 `lib/route.js#buildRouterOptions` |
@@ -119,9 +171,13 @@ symlink를 거치면 역시 쓰지 않고 센다(그 디렉터리에서 글롭�
 | 규칙 | 확인한 소스(@nestjs/core·common 12.1.2) |
 |---|---|
 | 경로 = 전역 접두사 + URI 버전 `/<prefix><version>` + RouterModule 모듈 경로 + 컨트롤러 경로 + 메서드 경로, `stripEndSlash(a) + addLeadingSlash(b)`로 잇고 끝 슬래시를 뗀다. `@Get()`의 경로는 `/` | `router/route-path-factory.js#create`, `common/utils/shared.utils.js`, `decorators/http/request-mapping.decorator.js` |
-| 모듈의 `controllers`에 든 컨트롤러만 등록하고, 여러 모듈에 있으면 모듈마다 등록한다. 목록 원소는 펼치지 않는다. 메서드는 정의 순서(상속 메서드는 뒤). tsograph는 배열 리터럴·`const` 배열 참조·펼침(`...shared`)을 따라가고, 읽지 못한 원소가 있으면 `route-coverage:`로 알린다 | `scanner.js#reflectControllers`, `router/routes-resolver.js`, `metadata-scanner.js#getAllMethodNames` |
+| 모듈 메타데이터의 `controllers`에 든 컨트롤러만 등록하고, 여러 모듈에 있으면 모듈마다 등록한다. 목록 원소는 펼치지 않는다. tsograph는 `@Module()` 인자, 프로젝트 클래스의 정적 메서드가 돌려주는 동적 모듈(`Feature.register()`), `Test.createTestingModule()` 인자만 메타데이터로 읽는다 — 이름이 `controllers`인 다른 객체 속성은 등록이 아니다. 동적 모듈은 정적 `Feature`와 다른 모듈이라 정적 메서드마다 따로 두고(정적 `@Module()` 메타데이터와 돌려준 메타데이터를 함께 가진다) 그 호출을 import한 모듈에서만 닿는다 — 쓰지 않는 모듈이 import한 `Feature.debug()`의 컨트롤러를 정적 `Feature`에 섞지 않는다. 돌려준 메타데이터의 `module`이 가리키는 클래스는 `const` 별칭(`const target = Actual; return { module: target }`)까지 따라가 그 클래스의 `@Module()` 메타데이터를 바탕으로 삼는다. `return`이 여럿이면 모두 같은 클래스를 가리킬 때만 그 클래스이고(`if (flag) return { module: Actual }; return { module: Actual };`), 메타데이터는 `return`마다 따로 읽어 풀어낸 컨트롤러·import로 비교한다: 모든 `return`이 싣는 것은 그대로 싣고 일부만 싣는 것은 조건부(`route-coverage:` + 템플릿 스코프)다. 식의 글자는 비교하지 않는다 — 갈래마다 따로 선언한 `const controllers = [A]`와 `const controllers = [B]`는 글자가 같아도 다른 목록이다. 정하지 못하면(다시 대입한 변수·초기값을 거쳤는지 모르는 `var`(`if (flag) { var extra = { controllers: [A] }; return …; } return { module: Feature, ...extra }`)·호출 결과·뒤따르는 전개·읽지 못한 반환값·서로 다른 클래스를 가리키는 갈래·값 없는 `return`) 정적 메서드를 가진 클래스로 대신하지 않고 그 imports 목록을 읽지 못한 것으로 센다. 같은 컨트롤러가 같은 설정·모듈 경로로 여러 모듈에 실리면 한 번만 낸다. 목록은 배열 리터럴, 다시 대입·변형하지 않는 배열 변수, 펼침(`...shared`), 조건식(`flag ? [A] : []`)을 따라가고, 읽지 못한 원소·메타데이터가 있으면 `route-coverage:`로 알린다 | `scanner.js#reflectControllers`, `router/routes-resolver.js` |
+| 앱은 `NestFactory.create()`에 준 루트 모듈에서 `imports`(모듈 클래스, `forwardRef(() => M)`, 동적 모듈)를 따라 닿는 모듈만 싣는다. 어느 앱에서도 닿지 않는 모듈의 컨트롤러는 내지 않는다. 조건식 안에서만 import하는 모듈, 그리고 루트·`imports`를 끝까지 읽지 못했을 때 닿는지 모르는 모듈의 라우트는 조건부(`route-coverage:` + 템플릿 스코프)다. 패키지 모듈(`TypeOrmModule.forRoot()`)은 프로젝트 컨트롤러를 싣지 않는 것으로 본다. 부트스트랩이 없으면 모든 모듈을 닿는 것으로 본다 | `scanner.js#scanForModules` |
+| 메서드는 프로토타입의 메서드를 정의 순서(상속 메서드는 뒤)로 등록한다: 정적 메서드는 라우트가 아니고, 이름이 문자열·계산된 키인 메서드는 라우트다. 경로 메타데이터는 프로토타입 사슬로 읽으므로 `@Controller()`가 조상 클래스에만 있어도 컨트롤러다. `controllers`에 있는데 `@Controller()`를 읽지 못한 클래스(`applyDecorators()`로 감싼 데코레이터)와, 프로젝트가 정의한 데코레이터만 붙은 메서드는 `route-coverage:`로 센다 | `metadata-scanner.js#getAllMethodNames`, `router/router-explorer.js` |
+| 데코레이터·설정 인자의 객체는 찾음·없음·모름으로 읽는다: 축약(`{ path }`)·문자열 키(`{ 'path': … }`)·전개(`{ ...base }`)·변수에 담은 옵션을 실제 값으로 풀고, 풀지 못한 전개·계산된 키·다시 대입하거나 변형한 변수는 모름이다. 모르는 `path`는 dynamic, 모르는 `host`는 `narrowed`, 모르는 `version`·`exclude`·모듈 경로는 `pathAnchor: "base"`다 | — |
+| 전역 접두사·버전은 앱(`NestFactory.create()` 호출)마다 읽는다. 그 결과가 흘러가는 바인딩 — 직접 담은 변수, `let app; app = …`, `const alias = app`, 프로젝트 함수의 매개변수(`configure(app)`), 앱을 돌려주는 함수의 호출 결과, `.then((app) => …)`, 이어 부른 호출 — 에 대한 `setGlobalPrefix()`·`enableVersioning()`만 그 앱의 설정이다. 어느 앱의 것인지 정하지 못한 설정 호출이 하나라도 있으면 모든 앱의 그 설정을 모르는 값으로 두고, 조건 아래의 호출(앞 문장의 `return` 포함)·같은 앱에 둘 이상인 호출도 모름이다(`unresolved-route-prefix:`, base). 값을 두 번 이상 받는 변수(`let active = a; active = b;`)는 설정 호출 시점에 어느 앱을 담는지 몰라 그 변수와 거기서 이어진 바인딩의 설정이 모두 모름이고(초기값 없이 선언해 한 번 대입한 변수는 하나만 담는다), 바깥 변수의 앱을 설정하는 클로저(`const cfg = () => app.setGlobalPrefix('api')`)는 내보내지 않은 이름 있는 함수가 조건 없는 호출 하나로만 쓰일 때만 실행된 것으로 본다(`if (flag) cfg();`, 부르지 않음, 다른 곳에 넘김은 모름). 클로저 안에서 그 앱을 지역 별칭에 옮겨 담거나(`const alias = app; alias.setGlobalPrefix('api')`) 이어 부른 호출 끝에서 설정해도(`app.useGlobalPipes().setGlobalPrefix('api')`) 바깥 변수까지 거슬러 올라가 같은 규칙으로 따진다. 클로저가 그 앱을 도우미에 넘기거나 바깥 변수에 담아도(`const cfg = () => apply(app); if (flag) cfg();`) 넘기는 자리가 실행되는지를 같은 규칙으로 따져, 도우미를 몇 단계 거치든 그 안의 설정은 조건부다. 실행되지 않을 수 있는 자리는 `if`·반복문·`switch`·`try`·단락 연산(`&&`·`||`·`??`와 `&&=`·`||=`·`??=`의 오른쪽)·조건식의 갈래, 그리고 매개변수·구조 분해 원소의 기본값(`function setup(x = apply(app)) {}`, 구조 분해 대입 `({ x = apply(app) } = opts)`·`[x = apply(app)] = list` 포함)과 선택적 호출·접근의 인자(`opts.run?.(apply(app))`)다. 앱이 도우미의 반환값으로 넘어와도 같다(`function getApp() { return app; }`, `const cfg = () => apply(getApp()); if (flag) cfg();`): 이미 있는 앱을 꺼내 주기만 하는 함수의 결과는 받은 자리를 감싼 함수가 실행되는지를 따지고, 앱을 새로 만들어 돌려주는 함수(`createApp()`)의 결과는 받은 자리가 곧 앱이 생기는 자리다. 한 모듈에 닿는 앱들의 설정이 서로 다르면 그 모듈의 라우트도 base다. 어댑터는 `new FastifyAdapter()`·그 값을 담은 변수·타입 인자 `create<NestFastifyApplication>()`로 정하고, Fastify 어댑터 패키지가 있는데 정하지 못하면 경로를 dynamic으로 낸다 | `nest-factory.js#create`, `nest-application.js#setGlobalPrefix`·`#enableVersioning` |
 | `setGlobalPrefix(prefix, {exclude})`: 제외는 버전 접두사를 뗀 경로를 `pathToRegexp(path)` 기본값(대소문자 무시)으로 비교한다. tsograph는 리터럴 제외만 옮기고, 파라미터·식이 든 제외는 어느 경로가 접두사를 받는지 모르므로 `pathAnchor: "base"`다. `enableVersioning({type: URI, prefix, defaultVersion})`, `VERSION_NEUTRAL`은 버전 없음 | `route-path-factory.js#isExcludedFromGlobalPrefix`·`#truncateVersionPrefixFromPath`, `middleware/utils.js#mapToExcludeRoute`, `router/utils/exclude-route.util.js` |
-| `RouterModule.register([{path, module, children}])`는 `normalizePath`로 모듈 경로를 잇는다 | `router/router-module.js`, `router/utils/flatten-route-paths.util.js` |
+| `RouterModule.register([{path, module, children}])`는 `normalizePath`로 모듈 경로를 잇는다(모듈을 싣지는 않는다 — `imports`에도 있어야 한다). 경로는 그 호출을 `imports`에 둔 모듈(직접 쓴 호출, 바뀌지 않는 변수에 담은 호출)이 앱에 실릴 때만 적용하므로 앱마다 그 앱이 싣는 모듈의 호출만 읽고, 모듈에 닿는 앱들의 경로가 다르면 base다. 조건부로 import한 호출·조건부로만 닿는 모듈의 호출, 어느 모듈의 `imports`에도 달지 못한 호출, 그래프를 끝까지 읽지 못했을 때 닿지 않은 모듈의 호출이 이름 붙인 모듈도 경로를 모른다(base). 앱이 없거나 어느 앱에서도 닿지 않는 모듈은 프로젝트의 모든 호출을 읽는다. 라우트 배열·원소·`module`·`children`을 읽지 못하면 어느 모듈이 경로를 받는지 몰라 모든 모듈 경로를 모르는 값(base)으로 둔다 | `router/router-module.js`, `router/utils/flatten-route-paths.util.js` |
 | Express 어댑터: Nest 10은 Express 4, 11·12는 Express 5에 `LegacyRouteConverter`(`files/*` → `files/{*path}`)를 거친다. 기본 대소문자 무시·끝 슬래시 선택 | `router/legacy-route-converter.js`, platform-express `express-adapter.js#normalizePath` |
 | host 필터·헤더/미디어 타입 버전 필터는 조건이 맞지 않으면 `next()`로 넘긴다 → 조건부(`narrowed`)·순서 없음. `@Next()`를 받는 핸들러도 순서 없음 | `router/router-explorer.js#applyHostFilter`, express-adapter `#applyVersionFilter` |
 | `routeResolutionStrategy: 'specificity'`는 등록 순서를 구체성으로 바꾼다(Nest 12) → 순서를 싣지 않는다 | `nest-application.js#registerRouter`, `router/route-specificity-sorter.js` |
@@ -157,6 +213,8 @@ symlink를 거치면 역시 쓰지 않고 센다(그 디렉터리에서 글롭�
   method·symbol·location으로 더한다. 펼친 템플릿이 16개를 넘으면 dynamic과 `route-template-expansion-capped:`다.
   Express는 mount 접두사의 대안을 단계마다 곱하므로(선택 그룹 넷이면 16배), 이은 대안이 2,000개를 넘으면 늘어놓지 않고
   같은 dynamic·`route-template-expansion-capped:`로 내며 그 접두사의 스코프는 싣지 않는다(문서 전체 효과).
+  한계 하나의 스코프가 2,000개 안이어도 문서 전체로는 스코프 항목 1,000개·경로 원소 합 10,000개(isthmus 상한)를 넘지 않게,
+  넘기게 되는 스코프는 통째로 빼고 그 문장을 문서 전체 한계로 둔다.
 - **paramConstraints**: 파라미터 정규식이 숫자만 받으면 `int`, slug 문자(`[-A-Za-z0-9_]`)만 받으면 `slug`, 그 밖은 `regex`와 원문,
   catch-all은 정보용 `path`. `/`를 받을 수 있거나 빈 값을 받는 정규식은 dynamic이다(`.+`는 끝 catch-all).
 - **trailingSlash**: 끝 슬래시를 정확히 비교하면 `strict`, 선택이면 `optional`, 빈 값 변형으로 생긴 끝 슬래시는 `strict`, `{**}`로
@@ -181,14 +239,14 @@ symlink를 거치면 역시 쓰지 않고 센다(그 디렉터리에서 글롭�
 | 모르는 mount 접두사·타입으로만 아는 라우터 | `pathAnchor: "base"`, `unresolved-route-prefix:` + `templateSuffixes` 스코프(`{**}`·루트가 있으면 생략) |
 | 계약 밖 동사(`query`, `purge`, `search`…) | 그 동사는 내지 않음, `route-coverage:` + 템플릿 스코프 |
 | 정적 파일(`express.static`, `serve-static`, `koa-static`, `@fastify/static`, Hono `serveStatic`) | `framework-provided-routes:` + 붙인 경로 접두사, Express·Koa·Fastify는 `GET`·`HEAD`(Hono `serveStatic`은 method를 보지 않아 생략) |
-| 모르는 패키지 미들웨어·플러그인, `@fastify/cors`(OPTIONS), `@fastify/autoload` | `framework-provided-routes:`·`route-coverage:` + 붙인 경로 접두사(없으면 스코프 없음) |
+| 모르는 패키지 미들웨어·플러그인, `@fastify/cors`(OPTIONS), `@fastify/autoload` | `framework-provided-routes:`·`route-coverage:` + 붙인 경로 접두사(없으면 스코프 없음). Fastify에서 모르는 패키지 플러그인과 풀지 못한 플러그인 값은 `fastify-plugin`으로 캡슐화를 껐을 수 있어 `register()`의 `prefix`로 좁히지 않고 부모 인스턴스 접두사까지만 단다 |
 | 경로를 붙여 넘긴 값을 풀지 못함(`use('/x', require(dynamic))`), Hono `route()`의 풀지 못한 앱, `mount()` | `route-coverage:` + 그 접두사 |
 | 경로 없이 넘긴 값을 풀지 못했고 타입이 라우터일 수 있음(Express·Koa `use(x)`: 타입을 모르거나 `route`·`routes`·`router`·`stack` 속성이 있음) | `route-coverage:` + 붙인 라우터의 접두사. 라우터 표식이 없는 함수 타입은 넘기는 미들웨어 |
 | 핸들러가 프로젝트 밖·해석 불가, 마지막 핸들러가 펼침(`get('/x', ...handlers)`) | usr 없음·순서 없음, `missing-route-usrs:`(체인 전용) |
 | 자기 노드를 얻지 못한 인라인 핸들러(계산된 이름 멤버 안), 요청을 넘긴다고 본 미들웨어 | `framework-dispatch-unmodeled:`(체인 전용) |
 | 순서를 증명하지 못한 decl | `route-dispatch-order-unknown:` + 템플릿 스코프 |
 | 확인하지 않은 주 버전, 모델링하지 않는 서버 프레임워크, symlink·크기 초과(4 MiB)·구문 오류 파일, 구문 중첩이 400단을 넘거나 파싱이 호출 스택을 넘겨 Program에서 뺀 파일·선언, 교환 형식이 금지하는 문자가 든 파일·디렉터리 이름, 컴파일러가 읽지 못한 파일(권한, 걷기 뒤 삭제, 백슬래시가 든 이름), 해석하지 못한 `tsconfig.json`·`jsconfig.json`, 프로젝트 밖을 가리키거나 건너뛰는 디렉터리·symlink 경로를 이름으로 적은 설정 `include`·`files` 항목, 4 MiB를 넘는 compiler 입력, 따라가지 못한 호출 | `route-framework-version-unknown:`, `route-coverage:`(스코프 없음) |
-| 사실이 100,000개를 넘음(공유 하위 라우터를 여러 경로에 붙이면 펼친 라우트가 mount 단계마다 곱으로 는다) | 부분 문서 없이 종료 코드 `2`. Hono·Express·Koa는 펼치면서 서로 다른 (method, 앵커, channel) 수를 세어 상한을 넘는 즉시 멈춘다. 같은 사실로 합쳐지거나 사실을 내지 않는(조건부) 등록도 펼친 수가 200,000개(사실 상한의 2배)를 넘으면 멈추며, 이때 문구는 사실 수가 아니라 펼친 등록 수(`more than 200000 route registrations`)를 원인으로 든다. `tsograph graph`는 라우트 핸들러를 진입점으로 표시하지 못하고 그 원인의 `entry-points:`로 알린다 |
+| 사실이 100,000개를 넘음(공유 하위 라우터를 여러 경로에 붙이면 펼친 라우트가 mount 단계마다 곱으로 는다) | 부분 문서 없이 종료 코드 `2`. Hono·Express·Koa는 펼치면서 서로 다른 (method, 앵커, channel) 수를 세어 상한을 넘는 즉시 멈춘다. 같은 사실로 합쳐지거나 사실을 내지 않는(조건부) 등록도 펼친 수가 200,000개(사실 상한의 2배)를 넘으면 멈추며, 이때 문구는 사실 수가 아니라 펼친 등록 수(`more than 200000 route registrations`)를 원인으로 든다. `tsograph graph`는 라우트 핸들러를 진입점으로 표시하지 못하고 그 원인의 `entry-points:`로 알린다. 라우트 없이 mount·미들웨어만 곱으로 느는 트리는 펼친 등록 수가 늘지 않으므로, 펼치며 지나간 레이어(라우트·mount·미들웨어·제공 경로)가 800,000개를 넘으면 같은 방식으로 멈추고 `more than 800000 mounted layers`를 원인으로 든다 |
 
 ## 결정(초안·형제 도구와 다른 부분)
 
@@ -196,9 +254,23 @@ symlink를 거치면 역시 쓰지 않고 센다(그 디렉터리에서 글롭�
   body-parser·express.json…·Hono 내장 미들웨어·Fastify 공식 플러그인 대부분)는 라우트를 만들지 않는다고 본다. 인증 실패 401
   같은 응답은 라우트가 아니기 때문이다. `cors`는 OPTIONS 사전 요청에 직접 응답하지만 isthmus가 OPTIONS 호출을 `options-any`로
   이으므로 판정이 바뀌지 않는다. 목록에 없는 패키지는 응답할 수 있다고 보아 제공 경로로 알린다.
-- **`next`를 받지 않는 `use()` 함수는 끝이 열린 라우트다**(`/p`와 `/p/{**}`의 ANY). 다만 본문이 404를 만드는 "찾지 못함"
-  처리기(`res.status(404)`, `ctx.status = 404`)와 넷 매개변수 오류 처리기는 라우트로 내지 않는다 — 선언 없는 모든 경로를 받는
-  decl이 되어 누락 호출을 모두 가리기 때문이다.
+- **`next`를 받지 않는 `use()` 함수는 끝이 열린 라우트다**(`/p`와 `/p/{**}`의 ANY). 다만 모든 응답이 404인 "찾지 못함"
+  처리기와 넷 매개변수 오류 처리기는 라우트로 내지 않는다 — 선언 없는 모든 경로를 받는 decl이 되어 누락 호출을 모두 가리기
+  때문이다. "찾지 못함" 처리기는 **응답 매개변수에 쓴 상태**가 **모든 종료 경로**에서 404인 함수다(`res.status(404)`·
+  `sendStatus(404)`·`writeHead(404)`·`statusCode = 404`·`ctx.status = 404`·`ctx.response.status = 404`·`ctx.throw(404)`).
+  이름만 `status`인 다른 객체(`row.status = 404`)와 응답 객체의 하위 객체(`res.locals.status = 404`)는 응답 상태가 아니고,
+  `.send(debug ? 'a' : 'b')`처럼 본문 값을 고르는 갈래는 상태를 바꾸지 않는다. 응답 객체는 매개변수 자신, 그 매개변수로 초기화하고
+  다시 대입하지 않는 지역 변수(`const out = res`), 응답 객체를 돌려주는 메서드의 결과(`res.type('txt')`, `res.set(…)`,
+  `res.cookie(…)`, Node의 `res.setHeader(…)`·`res.on(…)`·`res.once(…)` 같은 헤더·리스너 메서드), Koa의 `ctx.response`·`ctx.res`다.
+  문자열 키의 대괄호 접근(`res['status'](404)`)은 점 접근과 같다. 헤더를 보내는 호출(`end`·`send`·`json`·`sendStatus`·
+  `writeHead`·`write`·`flushHeaders`, Express의 `redirect`)이 실행되면 그때의 상태가 보낸 상태로
+  고정되고(`res.redirect(404, '/gone')`처럼 인자가 둘이면 첫 인자가 상태다), 체인은 안쪽 수신자부터 실행 순서대로 따라간다: `res.status(404).end().status(200)`은 404 처리기이고
+  `res.end().status(404)`는 기본 상태로 응답하는 라우트다(Koa의 `ctx.redirect()`는 상태만 정하고 보내지 않는다). `sendFile`·`sendfile`·`download`와 콜백 없는 `render`는 파일·템플릿을 처리한 **뒤에** 보내므로 호출한 자리에서 상태를 고정하지 않는다: 같은 틱에 뒤따라 쓴 상태가 보낸 상태다(`res.sendFile(p); res.status(404)`는 404 처리기). 그런 호출 뒤에 `await`·`yield`(`for await` 반복문과 `await using` 선언 포함)나 나중에 도는 함수 안에서 쓴 상태는 전송보다 먼저인지 모르므로 `route-coverage:`다. 콜백을 준 `render`는 스스로 보내지 않는다. 조건에 따라 404도 내고 다른 상태로도 끝나는 함수는 라우트다. 404를 쓰지만 모든 경로가 그런지 증명하지
+  못한 함수(`res.status(found ? 200 : 404)`, 응답 객체를 다른 함수에 넘김, 다시 대입하거나 조건식으로 고른 별칭에 쓴 404,
+  무엇을 돌려주는지 모르는 메서드의 결과에 쓴 404(`res.custom().status(404)`), 계산한 키나 `.call`·`.apply`로 쓴 404
+  (`res[k](404)`, `res.status.call(res, 404)`), 404를 쓴 함수에서 어느 멤버인지 모르는 호출·대입이 상태를 되돌릴 수 있는 경우
+  (`res.status(404)[k](200).end()`), 레이블 건너뛰기, finally의 상태 쓰기)는 선언으로 내지 않고 그 접두사에 `route-coverage:`를 낸다. 같은 원인의 등록이 여럿이면
+  한 문장으로 세고 스코프는 접두사의 합집합이다. 접두사를 증명하지 못한 등록이 섞였을 때만 문서 전체 한계다.
 - **인라인 핸들러의 usr는 자기 그래프 노드다.** 호출 인자로 넘긴 화살표·함수 식은 그래프·schema·routes가 같은 규칙으로 id를
   짓는다(`<콜백 식이 속한 스코프 id>.<호출 대상>(<키 인자>)[~n]`). 줄·열 대신 등록 호출의 대상과 경로 리터럴을 써서 무관한
   수정에 흔들리지 않게 했고, 겹치면 소스 순서 번호로 가른다. 그래서 핸들러 안의 relation-use가 같은 id를 갖고, reach가 같은

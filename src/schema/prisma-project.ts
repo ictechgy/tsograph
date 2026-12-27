@@ -9,9 +9,10 @@ import { readdirSync } from 'node:fs';
 
 import { compareStrings } from '../exchange/sorted-json.ts';
 import { isWithinDirectory } from './module-resolver.ts';
-import { buildPrismaCatalog, type LoadedSchemaFile, type PrismaCatalog, stringProperty } from './prisma-catalog.ts';
-import { locatePrismaSchemas, readManifest, type SchemaLocation } from './prisma-locate.ts';
+import { buildPrismaCatalog, type LoadedSchemaFile, mergePrismaCatalogs, type PrismaCatalog, stringProperty } from './prisma-catalog.ts';
+import { locatePrismaSchemas, readManifest, type SchemaLocation, type SchemaRoot } from './prisma-locate.ts';
 import { parsePrismaSchema, type PrismaBlock } from './prisma-schema.ts';
+import type { NamedPackage, SchemaScope } from './prisma-scope.ts';
 import {
   decideNamingRules,
   LOCKFILE_NAMES,
@@ -36,6 +37,13 @@ export interface PrismaProject {
   readonly location: SchemaLocation;
   readonly schemaFiles: readonly LoadedSchemaFile[];
   readonly catalog: PrismaCatalog | undefined;
+  /**
+   * 스키마 루트마다의 소유 범위와 그 스키마만의 이름 표다(스키마 파일이 있는 루트만). 제 스키마를 가리켰지만 읽지 못한 패키지도
+   * 이름 표 없는 범위로 들어 있다.
+   */
+  readonly scopes: readonly SchemaScope[];
+  /** 이름이 있는 package.json이다(다른 패키지의 스키마를 이름으로 가져오는 import를 알아보는 데 쓴다). */
+  readonly packages: readonly NamedPackage[];
   /** generator output 절대 디렉터리다(소스 스캔에서 제외하고 import 출처로 쓴다). */
   readonly outputDirectories: readonly string[];
   /** TypedSQL `.sql` 파일 절대 경로다. */
@@ -83,9 +91,11 @@ export function loadPrismaProject(root: string, reader: ProjectReader): PrismaPr
     schemasOutsideProject: 0, unresolvedGeneratorOutputs: 0, generatorOutputsContainingProject: 0, unresolvedTypedSql: 0, skippedSymlinks: 0,
   };
   const schemaFiles = loadSchemaFiles(root, location, reader, counts);
-  const catalog = schemaFiles.length === 0 ? undefined : buildPrismaCatalog(schemaFiles, naming.rules);
+  const bySchema = filesBySchemaRoot(root, location, schemaFiles);
+  const scopes = [...schemaScopes(root, bySchema, naming), ...unreadScopes(location, bySchema)];
+  const catalog = mergePrismaCatalogs(scopes.flatMap((scope) => scope.catalog ?? []));
   const generators = generatorBlocks(root, schemaFiles);
-  const sqlFiles = typedSqlFiles(root, location, generators, counts, paths);
+  const sqlFiles = typedSqlFiles(root, bySchema, counts, paths);
   counts.skippedSymlinks = [...paths.skippedLinks].filter((link) => !walk.skippedSymlinkPaths.has(link)).length;
   return {
     walk,
@@ -93,11 +103,81 @@ export function loadPrismaProject(root: string, reader: ProjectReader): PrismaPr
     location,
     schemaFiles,
     catalog,
+    scopes,
+    packages: namedPackages(packageFiles, reader),
     outputDirectories: outputDirectories(root, generators, counts),
     typedSqlFiles: sqlFiles,
     usesPrisma: observed.length > 0 || packageFiles.some((path) => manifestUsesPrisma(path, reader)),
     counts,
   };
+}
+
+/**
+ * 스키마 루트마다 그 스키마만의 이름 표와 소유 범위를 만든다. 스키마 파일이 없는 루트(다른 루트가 먼저 가져간 파일뿐인
+ * 루트)는 뺀다. output 계수는 프로젝트 전체 계수와 겹치지 않게 따로 센다.
+ *
+ * @param root 프로젝트 realpath
+ * @param bySchema 스키마 루트 → 그 루트의 스키마 파일
+ * @param naming 이름 규칙 판정
+ * @returns 범위 목록(루트 순)
+ */
+function schemaScopes(root: string, bySchema: ReadonlyMap<SchemaRoot, readonly LoadedSchemaFile[]>, naming: NamingDecision): SchemaScope[] {
+  const scopes: SchemaScope[] = [];
+  for (const [schemaRoot, files] of bySchema) {
+    if (files.length === 0) continue;
+    const own: PrismaProjectCounts = {
+      schemasOutsideProject: 0, unresolvedGeneratorOutputs: 0, generatorOutputsContainingProject: 0, unresolvedTypedSql: 0, skippedSymlinks: 0,
+    };
+    const outputs = outputDirectories(root, generatorBlocks(root, files), own);
+    scopes.push({
+      baseDirectories: schemaRoot.baseDirectories,
+      catalog: buildPrismaCatalog(files, naming.rules),
+      outputDirectories: outputs,
+      outputsResolved: own.unresolvedGeneratorOutputs === 0 && own.generatorOutputsContainingProject === 0,
+    });
+  }
+  return scopes;
+}
+
+/**
+ * 제 스키마를 가리켰지만 읽지 못한 패키지의 범위를 만든다: 설정을 읽지 못했거나 가리킨 경로가 없거나, 스키마 파일이 모두
+ * 프로젝트 밖이라 하나도 읽지 못한 루트다. 이름 표가 없는 범위로 남겨, 그 패키지의 파일이 다른 패키지의 스키마 이름을 빌리지
+ * 않게 한다. 예전에는 이런 패키지가 범위 목록에서 빠져, 스키마가 하나만 남은 것처럼 그 패키지의 `db.order`를 다른 패키지의
+ * 테이블로 확정했다(재검토 5차 H10).
+ *
+ * @param location 스키마 탐색 결과
+ * @param bySchema 스키마 루트 → 그 루트의 스키마 파일
+ * @returns 이름 표 없는 범위 목록
+ */
+function unreadScopes(location: SchemaLocation, bySchema: ReadonlyMap<SchemaRoot, readonly LoadedSchemaFile[]>): SchemaScope[] {
+  const claimed = new Set<string>();
+  for (const [schemaRoot, files] of bySchema) {
+    if (files.length > 0) for (const path of schemaRoot.files) claimed.add(path);
+  }
+  // 파일을 하나도 읽지 못한 루트만이다. 다른 루트가 먼저 가져간 파일뿐인 루트는 그 루트의 범위가 이미 있다.
+  const unloaded = [...bySchema]
+    .filter(([schemaRoot, files]) => files.length === 0 && !schemaRoot.files.some((path) => claimed.has(path)))
+    .flatMap(([schemaRoot]) => schemaRoot.baseDirectories);
+  return [...new Set([...location.unreadBases, ...unloaded])].sort(compareStrings)
+    .map((base) => ({ baseDirectories: [base], catalog: undefined, outputDirectories: [], outputsResolved: true }));
+}
+
+/**
+ * 이름이 있는 package.json을 모은다.
+ *
+ * @param packageFiles package.json 절대 경로
+ * @param reader 파일 읽기 도우미
+ * @returns 이름과 디렉터리
+ */
+function namedPackages(packageFiles: readonly string[], reader: ProjectReader): NamedPackage[] {
+  const packages: NamedPackage[] = [];
+  for (const path of packageFiles) {
+    const manifest = readManifest(path, reader);
+    const name = manifest?.name;
+    if (manifest === undefined || typeof name !== 'string' || name === '') continue;
+    packages.push('exports' in manifest ? { name, directory: dirname(path), exports: manifest.exports } : { name, directory: dirname(path) });
+  }
+  return packages;
 }
 
 /**
@@ -206,6 +286,32 @@ function loadSchemaFiles(root: string, location: SchemaLocation, reader: Project
   return files;
 }
 
+/**
+ * 읽은 스키마 파일을 스키마 루트별로 나눈다. 서로 다른 패키지의 스키마는 provider·generator·TypedSQL 설정이 독립이라
+ * 루트마다 따로 판정한다(여러 파일로 된 한 스키마는 한 루트로 함께 둔다). 두 루트가 같은 파일을 가리키면 앞 루트에만 둔다.
+ *
+ * @param root 프로젝트 realpath
+ * @param location 스키마 탐색 결과
+ * @param files 읽은 스키마 파일
+ * @returns 스키마 루트 → 그 루트의 파일(읽지 못한 루트는 빈 목록)
+ */
+function filesBySchemaRoot(root: string, location: SchemaLocation, files: readonly LoadedSchemaFile[]): Map<SchemaRoot, LoadedSchemaFile[]> {
+  const unclaimed = new Map(files.map((file) => [file.path, file]));
+  const result = new Map<SchemaRoot, LoadedSchemaFile[]>();
+  for (const schemaRoot of location.roots) {
+    const own: LoadedSchemaFile[] = [];
+    for (const path of schemaRoot.files) {
+      const relative = toPosixRelative(root, path);
+      const file = unclaimed.get(relative);
+      if (file === undefined) continue;
+      unclaimed.delete(relative);
+      own.push(file);
+    }
+    result.set(schemaRoot, own);
+  }
+  return result;
+}
+
 /** generator 블록과 그 파일의 절대 디렉터리다. */
 interface GeneratorBlock {
   readonly block: PrismaBlock;
@@ -250,29 +356,24 @@ function outputDirectories(root: string, generators: readonly GeneratorBlock[], 
 }
 
 /**
- * TypedSQL이 켜진 경우의 `.sql` 파일을 모은다(설정 `typedSql.path` 또는 `<스키마 루트>/sql`, 최상위만).
+ * TypedSQL이 켜진 스키마의 `.sql` 파일을 모은다(설정 `typedSql.path` 또는 `<스키마 루트>/sql`, 최상위만). 미리보기
+ * 기능은 스키마(루트)마다 본다: 한 패키지의 generator가 `typedSql`을 켰다고 다른 패키지의 `sql/` 폴더를 읽지 않는다.
  *
  * @param root 프로젝트 realpath
- * @param location 스키마 탐색 결과
- * @param generators generator 블록
+ * @param bySchema 스키마 루트 → 그 루트의 스키마 파일
  * @param counts 계수(갱신된다)
  * @param paths 링크를 따라가지 않는 경로 판정기
  * @returns `.sql` 파일 절대 경로(정렬)
  */
 function typedSqlFiles(
   root: string,
-  location: SchemaLocation,
-  generators: readonly GeneratorBlock[],
+  bySchema: ReadonlyMap<SchemaRoot, readonly LoadedSchemaFile[]>,
   counts: PrismaProjectCounts,
   paths: LinkFreePaths,
 ): string[] {
-  const enabled = generators.some(({ block }) => {
-    const features = block.properties.get('previewFeatures');
-    return features?.kind === 'list' && features.items.some((item) => item.kind === 'string' && item.value === 'typedSql');
-  });
-  if (!enabled) return [];
   const files = new Set<string>();
-  for (const schemaRoot of location.roots) {
+  for (const [schemaRoot, schemaFiles] of bySchema) {
+    if (!enablesTypedSql(generatorBlocks(root, schemaFiles))) continue;
     if (schemaRoot.typedSqlDirectory === 'unresolved') {
       counts.unresolvedTypedSql++;
       continue;
@@ -281,6 +382,19 @@ function typedSqlFiles(
     for (const file of sqlFilesIn(directory, paths)) if (!toPosixRelative(root, file).startsWith('..')) files.add(file);
   }
   return [...files].sort(compareStrings);
+}
+
+/**
+ * generator 가운데 `previewFeatures`에 `typedSql`을 켠 것이 있는지 본다.
+ *
+ * @param generators 한 스키마의 generator 블록
+ * @returns 켰으면 true
+ */
+function enablesTypedSql(generators: readonly GeneratorBlock[]): boolean {
+  return generators.some(({ block }) => {
+    const features = block.properties.get('previewFeatures');
+    return features?.kind === 'list' && features.items.some((item) => item.kind === 'string' && item.value === 'typedSql');
+  });
 }
 
 /**

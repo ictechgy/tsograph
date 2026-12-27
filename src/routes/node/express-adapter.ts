@@ -18,7 +18,7 @@ import ts from 'typescript';
 
 import type { HttpMethod, RouteDeclMethod } from '../../exchange/bridge-facts.ts';
 import { compileExpress4Path } from './express4-path.ts';
-import { eventsByInstance, type FlatProvided, type FlatRoute, type FrameworkRoutes, type OrderCounter, partitionEvents, takeOrder } from './flat-route.ts';
+import { eventsByInstance, type FlatProvided, type FlatRoute, type FrameworkRoutes, isConditionalMount, type OrderCounter, partitionEvents, takeOrder, walkMounted } from './flat-route.ts';
 import { instanceGroupName } from './group-name.ts';
 import { classifyPackageMiddleware } from './middleware-packages.ts';
 import type { NodeFactBudget } from './node-facts.ts';
@@ -27,6 +27,7 @@ import { type CompiledPath, isRootVariant, joinVariants, type PathVariant, prefi
 import { compilePte8Path } from './pte8-path.ts';
 import type { FrameworkAdapter, InstanceSpec, InterpreterContext } from './router-interpreter.ts';
 import type { EventSite, Frame, MountEvent, PathArgument, ProvidedEvent, RouteEvent, RouterEvent, RouterInstance, RouterTarget, SettingEvent } from './router-model.ts';
+import { classifyFallback, type FallbackVerdict } from './response-status.ts';
 import { calleeFromPackage, mayCarryRoutes, packageBindingOf, unwrap } from './symbols.ts';
 
 /** Express가 method 멤버로 만드는 동사(`methods` 패키지·Node `http.METHODS`)다. */
@@ -263,8 +264,14 @@ function recordUseFunction(target: RouterTarget, prefix: PathArgument | undefine
     if (!isErrorHandler(fn, site.frame, context)) context.emit({ kind: 'middleware', target, site });
     return;
   }
-  if (setsNotFound(fn, site.frame, context)) return;
+  const verdict = fallbackVerdict(fn, site.frame, context);
+  if (verdict === 'not-found') return;
   const path: PathArgument = prefix ?? { value: { kind: 'literal', text: '/' }, node: call };
+  if (verdict === 'unclear') {
+    // 항상 404일 수도 있는 함수를 끝이 열린 ANY로 내면 없는 경로의 호출이 모두 일치한다. 그 접두사 아래를 미확정으로 알린다.
+    context.emit({ kind: 'provided', target, prefix: path, methods: undefined, prefixKind: 'route-coverage', description: UNCLEAR_FALLBACK, site });
+    return;
+  }
   context.emit({ kind: 'route', target, methods: ['ANY'], unsupportedMethods: [], paths: [path], handler, narrowed: false, methodDynamic: false, site, registrationNode: call, openEnded: true });
 }
 
@@ -316,26 +323,21 @@ function isErrorHandler(fn: ts.Expression, frame: Frame, context: InterpreterCon
 }
 
 /**
- * 함수 본문이 404 응답을 만드는지 본다(`res.status(404)`, `res.sendStatus(404)`, `statusCode = 404`). 끝에 붙인 "찾지 못함"
- * 처리기는 선언 없는 경로를 받는 라우트가 아니라서 decl로 내지 않는다(문서화한 결정).
+ * `use()` 함수의 응답을 판정한다. 모든 응답이 404인 "찾지 못함" 처리기는 선언 없는 경로를 받는 라우트가 아니라서 decl로 내지
+ * 않는다(문서화한 결정). 404를 쓰지만 모든 경로가 그런지 증명하지 못하면 호출자가 `route-coverage:`로 알린다.
  *
  * @param fn 함수 식
  * @param frame 프레임
  * @param context 문맥
- * @returns 404 처리기면 true
+ * @returns 판정(함수를 찾지 못하면 정상 응답으로 본다)
  */
-function setsNotFound(fn: ts.Expression, frame: Frame, context: InterpreterContext): boolean {
+function fallbackVerdict(fn: ts.Expression, frame: Frame, context: InterpreterContext): FallbackVerdict {
   const found = context.resolveFunction(fn, frame);
-  if (found === undefined) return false;
-  let hit = false;
-  const visit = (node: ts.Node): void => {
-    if (hit) return;
-    if (ts.isNumericLiteral(node) && node.text === '404') hit = true;
-    ts.forEachChild(node, visit);
-  };
-  visit(found.node);
-  return hit;
+  return found === undefined ? 'responds' : classifyFallback(found.node, 1);
 }
+
+/** 404만 응답하는지 증명하지 못한 `use()` 함수의 한계 설명이다. */
+const UNCLEAR_FALLBACK = 'a use() function that writes a 404 status on some paths; tsograph could not prove whether every response is a 404';
 
 /**
  * `app.set('strict routing', true)`·`app.enable(...)`·`app.disable(...)`를 기록한다.
@@ -390,6 +392,8 @@ interface FlattenContext {
   readonly active: Set<RouterInstance>;
   /** 프레임워크가 함께 쓰는 사실 하한 계수기. 상한을 넘으면 남은 사건을 펼치지 않는다 */
   readonly budget: NodeFactBudget;
+  /** 지금 펼치는 자리 위의 조건부 mount 수 */
+  conditionalDepth: number;
 }
 
 /**
@@ -433,7 +437,7 @@ export function flattenExpress(project: NodeProject, instances: readonly RouterI
   const express = instances.filter((instance) => instance.framework === 'express');
   const expressEvents = events.filter((event) => event.target.instance.framework === 'express');
   const grammar: ExpressGrammar = major === 4 || major === 5 ? major : undefined;
-  const context: FlattenContext = { byInstance: eventsByInstance(expressEvents), grammar, routes: [], provided: [], middlewareCount: 0, active: new Set(), budget };
+  const context: FlattenContext = { byInstance: eventsByInstance(expressEvents), grammar, routes: [], provided: [], middlewareCount: 0, active: new Set(), budget, conditionalDepth: 0 };
   const mounted = new Set(expressEvents.flatMap((event) => (event.kind === 'mount' ? event.children.map((child) => child.instance) : [])));
   for (const root of express.filter((instance) => !mounted.has(instance))) {
     const counter: OrderCounter = { group: root.kind === 'opaque' ? undefined : instanceGroupName('express', project, root), next: 0, assigned: new Map() };
@@ -498,7 +502,7 @@ function walkRouter(context: FlattenContext, instance: RouterInstance, prefix: P
  * @param isOrdered 순서를 증명했는지
  */
 function handleEvent(context: FlattenContext, event: RouterEvent, prefix: Prefix, options: ReturnType<typeof routerOptions>, counter: OrderCounter, isOrdered: boolean): void {
-  if (context.budget.isExceeded) return;
+  if (!context.budget.visit()) return;
   if (event.kind === 'route') return routeEvent(context, event, prefix, options, counter, isOrdered);
   if (event.kind === 'mount') return mountEvent(context, event, prefix, counter, isOrdered);
   if (event.kind === 'provided') return context.provided.push(providedOf(context, event, prefix)), undefined;
@@ -519,7 +523,8 @@ function routeEvent(context: FlattenContext, event: RouteEvent, prefix: Prefix, 
   const openEnded = event.openEnded === true;
   for (const [element, path] of event.paths.entries()) {
     const compiled = compileWithPrefix(context, prefix, path, options.strict ?? false, openEnded ? 'use' : 'route');
-    const provable = isOrdered && !event.handler.mayCallNext && !event.site.conditional;
+    const conditional = event.site.conditional || context.conditionalDepth > 0;
+    const provable = isOrdered && !event.handler.mayCallNext && !conditional;
     const route: FlatRoute = {
       handler: event.handler,
       unsupportedMethods: event.unsupportedMethods,
@@ -532,7 +537,7 @@ function routeEvent(context: FlattenContext, event: RouteEvent, prefix: Prefix, 
       trailingSlash: compiled.trailingSlash(options.strict),
       caseInsensitive: prefix.caseInsensitive && options.caseSensitive === false,
       narrowed: false,
-      conditional: event.site.conditional,
+      conditional,
     };
     context.routes.push(route);
     context.budget.add(route);
@@ -540,7 +545,8 @@ function routeEvent(context: FlattenContext, event: RouteEvent, prefix: Prefix, 
 }
 
 /**
- * mount 사건을 펼친다. 붙인 라우터의 스택은 요청 시점에 걸리므로 등록 시점과 무관하게 모두 이어진다.
+ * mount 사건을 펼친다. 붙인 라우터의 스택은 요청 시점에 걸리므로 등록 시점과 무관하게 모두 이어진다. 조건부 mount 아래의 라우트는
+ * 자식 라우터에 조건 없이 등록했어도 이 경로에서는 조건부다(같은 자식을 조건 없이 붙인 다른 경로는 그대로 선언이다).
  *
  * @param context 펼치기 문맥
  * @param event 사건
@@ -551,7 +557,10 @@ function routeEvent(context: FlattenContext, event: RouteEvent, prefix: Prefix, 
 function mountEvent(context: FlattenContext, event: MountEvent, prefix: Prefix, counter: OrderCounter, isOrdered: boolean): void {
   const mountPath = event.prefix ?? { value: { kind: 'literal', text: '/' }, node: event.site.node };
   const next = extendPrefix(context, prefix, mountPath);
-  for (const child of event.children) walkRouter(context, child.instance, next, counter, isOrdered && !event.site.conditional);
+  for (const child of event.children) {
+    const conditional = isConditionalMount(event.site, child);
+    walkMounted(context, conditional, () => walkRouter(context, child.instance, next, counter, isOrdered && !conditional));
+  }
 }
 
 /**

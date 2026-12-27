@@ -16,7 +16,10 @@
   규칙은 `docs/NODE-ROUTES.md`), `tsograph schema`(Prisma 스키마·Prisma Client·Drizzle·TypeORM·Sequelize 6·
   knex·원시 SQL 드라이버·Cloudflare D1·원시 SQL → persistence `relation-use`, 규칙은 `docs/PERSISTENCE.md`),
   `tsograph graph`·`reach`·`impact`(호출 그래프 → isthmus `language-traversal` v1, id는 routes·schema
-  `symbol.usr`와 같은 문자열, 인라인 콜백도 안정 id, 간선 근거 `direct`·`bound`·`candidate`와 `--dispatch`).
+  `symbol.usr`와 같은 문자열, 인라인 콜백도 안정 id, 간선 근거 `direct`·`bound`·`candidate`와 `--dispatch`),
+  `tsograph navigation`(JSON으로 선언한 등록 함수·객체 필드의 화면 URL 매핑 → 그래프 id, 규칙은
+  `docs/NAVIGATION.md`), `tsograph change-impact`(Git base/head 또는 작업 트리 변경을 격리한 before/after
+  그래프로 비교, 규칙은 `docs/CHANGE-IMPACT.md`).
   장기 범위: 그 밖의 ORM/드라이버 relation-use(Kysely·Objection·MikroORM·pg-promise·sequelize-typescript·
   MSSQL·Oracle·slonik), 그 밖의 클라이언트 라이브러리 route-call.
   `routes --role client`는 전역 fetch(웹/RN), axios와 ky 호출부를 구현했다.

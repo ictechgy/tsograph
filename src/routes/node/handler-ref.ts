@@ -14,9 +14,10 @@
 import ts from 'typescript';
 
 import { scopeIdOf } from '../../graph/symbol-ids.ts';
+import type { WriteIndex } from '../../scan/write-index.ts';
 import type { Frame, HandlerInfo } from './router-model.ts';
 import { resolveAlias, symbolAt, unwrap } from './symbols.ts';
-import { findBinding } from './value-resolver.ts';
+import { findBinding, mayHaveChanged } from './value-resolver.ts';
 
 /** 핸들러 추적 최대 깊이다. */
 const MAX_HANDLER_DEPTH = 8;
@@ -26,6 +27,8 @@ export interface HandlerEnvironment {
   readonly checker: ts.TypeChecker;
   /** 프로젝트 파일이면 기준 경로 */
   pathOf(sourceFile: ts.SourceFile): string | undefined;
+  /** 쓰기 색인(다시 대입한 핸들러 이름을 초기값으로 읽지 않는다) */
+  readonly writes: WriteIndex;
 }
 
 /** 찾은 핸들러 함수다. */
@@ -120,13 +123,32 @@ function isInlineFunction(argument: ts.Expression): boolean {
 function referencedFunction(environment: HandlerEnvironment, node: ts.Identifier | ts.PropertyAccessExpression, frame: Frame | undefined, depth: number): FoundFunction | undefined {
   const symbol = symbolAt(environment.checker, ts.isIdentifier(node) ? node : node.name);
   if (symbol === undefined) return undefined;
+  // 다시 대입한 이름(`let f = a; f = b`)·다시 쓴 속성은 등록 시점에 어느 함수인지 모른다. 초기값의 함수로 판단하지 않는다.
+  if (isRewritten(environment, node, symbol)) return undefined;
   const binding = frame === undefined ? undefined : findBinding(frame, symbol);
   if (binding?.expression !== undefined) return findFunction(environment, binding.expression, binding.frame, false, depth + 1);
   const declaration = resolveAlias(environment.checker, symbol).valueDeclaration;
   if (declaration === undefined) return undefined;
   if (ts.isFunctionDeclaration(declaration) || ts.isMethodDeclaration(declaration)) return { node: declaration, inline: false };
-  const initializer = declarationInitializer(declaration);
+  // 초기값 없이 선언하고 읽기 전에 한 번만 대입한 변수(`let f; f = (req, res) => …;`)는 그 우변이 값이다.
+  const initializer = declarationInitializer(declaration) ?? (ts.isIdentifier(node) ? environment.writes.soleAssignment(symbol, node) : undefined);
   return initializer === undefined ? undefined : findFunction(environment, initializer, undefined, false, depth + 1);
+}
+
+/**
+ * 핸들러 이름이 선언 뒤에 다시 쓰이는지 본다. 초기값 없이 선언하고 읽기 전에 한 번만 대입한 변수는 다시 쓴 것이 아니다.
+ * 속성은 직접 쓰기뿐 아니라 별칭·도우미를 거친 쓰기(`const alias = box; alias.h = …`)와 객체를 담은 변수의 재대입도 본다.
+ * 예전에는 뿌리 이름으로 쓴 `box.h = …`만 세어 별칭으로 바꾼 처리기를 초기값의 함수로 판단했다(재검토 2차 H3).
+ *
+ * @param environment 환경
+ * @param node 식별자 또는 속성 접근
+ * @param symbol 그 심볼
+ * @returns 다시 쓰이면 true
+ */
+function isRewritten(environment: HandlerEnvironment, node: ts.Identifier | ts.PropertyAccessExpression, symbol: ts.Symbol): boolean {
+  const { writes } = environment;
+  if (ts.isPropertyAccessExpression(node)) return writes.memberWritesAt(node) > 0 || mayHaveChanged(environment, unwrap(node.expression), node.name.text);
+  return writes.isReassigned(symbol) && writes.soleAssignment(symbol, node) === undefined;
 }
 
 /**

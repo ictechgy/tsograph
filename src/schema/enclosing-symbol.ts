@@ -141,6 +141,33 @@ function ownerNames(callback: InlineFunction, readOuter: CallbackNameReader): re
   return names === null || names.length > 0 ? names : [MODULE_SCOPE_NAME];
 }
 
+/** 심볼 이름 조각에서 바꿔 쓰는 문자다: 역슬래시, 계약이 금지하는 제어 문자·줄 구분자, 짝 없는 서로게이트. */
+const ESCAPED_IN_SEGMENT = /[\\\u0000-\u001F\u007F-\u009F\u2028\u2029\uD800-\uDFFF]/gu;
+
+/**
+ * 이름을 심볼 이름 조각으로 바꾼다. 문자열 리터럴 멤버 이름(`'a\nb'() {}`)은 줄바꿈 같은 제어 문자를 담을 수 있는데,
+ * 교환 계약은 `qualifiedName`·`usr`에 제어 문자를 금지해 소비자가 문서 전체를 거부한다. 그런 문자를 인라인 콜백 키와 같이
+ * `\uxxxx`(소문자 16진수 네 자리)로 쓰고, 원래 그 글자열을 가진 이름과 겹치지 않게 역슬래시도 `\\`로 쓴다. 식별자 이름은
+ * 이런 문자를 담지 못해 그대로다.
+ *
+ * @param name 선언 이름
+ * @returns 심볼 이름 조각
+ */
+export function symbolSegment(name: string): string {
+  return name.replace(ESCAPED_IN_SEGMENT, (character) => (character === '\\' ? '\\\\' : `\\u${character.charCodeAt(0).toString(16).padStart(4, '0')}`));
+}
+
+/**
+ * 멤버 이름 노드의 심볼 이름 조각이다.
+ *
+ * @param name 멤버 이름
+ * @returns 조각, 계산된 이름이면 null
+ */
+function memberSegment(name: ts.PropertyName): string | null {
+  const text = memberName(name);
+  return text === undefined ? null : symbolSegment(text);
+}
+
 /**
  * 조상 노드 하나가 이름 조각이 되는지 본다.
  *
@@ -155,11 +182,11 @@ function declarationSegment(node: ts.Node, child: ts.Node, insideFunction: boole
   if (ts.isConstructorDeclaration(node)) return 'constructor';
   if (ts.isMethodDeclaration(node) || ts.isGetAccessorDeclaration(node) || ts.isSetAccessorDeclaration(node)
     || ts.isPropertyDeclaration(node)) {
-    return memberName(node.name) ?? null;
+    return memberSegment(node.name);
   }
   if (ts.isPropertyAssignment(node)) {
     if (child !== node.initializer || !insideFunction || !isFunctionValued(node.initializer)) return undefined;
-    return memberName(node.name) ?? null;
+    return memberSegment(node.name);
   }
   if (ts.isVariableDeclaration(node)) return variableSegment(node, child, insideFunction);
   if (ts.isExportAssignment(node) && node.isExportEquals !== true) return 'default';

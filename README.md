@@ -63,7 +63,33 @@ expanded within 4,096 steps, and one template or `+` join may yield at most 1,02
 literal text; past these bounds the whole URL is unknown (`channel: null`, `pathAnchor: "base"`).
 
 Unknown spreads, mutable/escaped configuration, interceptors, hooks, adapters and unproven methods
-retain `dynamic`, `methodDynamic`, `pathAnchor: "base"` or limitations. Wrappers with additional
+retain `dynamic`, `methodDynamic`, `pathAnchor: "base"` or limitations. A change to a package's
+global client (`axios.defaults.baseURL = …`, `axios.interceptors.request.use(…)`) is matched by
+package name, so it reaches every axios call and `axios.create()` instance in every file whether or
+not the package is installed, including a change made through `const local = require('axios')` in a
+TypeScript file. A request interceptor may return a different config, so when the analyzed sources
+read `interceptors` (other than `interceptors.response`; destructuring assignments and constant or
+unknown bracket keys count as reads), axios calls through a mutated or escaped client are
+`methodDynamic` as well. `defaults.method` applies to calls that state no method, so when the sources
+read `defaults` other than through a named property that is not `method` (`defaults.baseURL`), such
+calls (`axios('/users')`, `axios({ url })`) through a mutated or escaped client are `methodDynamic`;
+taking `defaults` out as a whole (`const d = axios.defaults`, `axios['defaults']`, `const { defaults: d } = axios`)
+counts as a change to that client. A constant key is read from its initializer even when an annotation
+widens its type (`const key: string = 'defaults'; axios[key]`), and a key whose value is unknown
+(`axios[key]`, but not a direct call such as `axios[method]('/x')`) may be `defaults` as well. A key whose initializer cannot
+be read is judged by its type (`const key: 'defaults' = JSON.parse(…)`), and a receiver widened to a string index type
+(`const bag: Record<string, any> = axios; bag[key]`) may hand out `defaults` under any such key (a dictionary of
+primitives such as `Record<string, string>` cannot, so a lookup in one does not count). An annotation or assertion written over an
+`any` value is not checked by the compiler, so `const key: 'get' = JSON.parse(…)` is an unknown key, while
+`declare const key: 'get'` and a typed initializer are trusted. A `method` given to `axios.create()` is an instance default too, so
+`api.defaults.method = 'post'` makes `api('/users')` `methodDynamic` as well. `axios(arg)`/`axios.request(arg)` whose argument is not proven to be a
+string URL may carry a config object, so its method is `methodDynamic`; an options object with
+`__proto__: value` may inherit `method`, so it is unknown too. A function declaration that is
+reassigned (`request = other`) is not followed as a wrapper, and `require('axios')` is a package
+import only where `require` is not a parameter, loop variable or local declaration
+(`const require = createRequire(…)` counts as the loader only when `createRequire` comes from
+`module`/`node:module`; a `var require` in a function body does not shadow `require` in that function's
+parameter default expressions, which are evaluated in their own scope). Wrappers with additional
 statements, rewritten/default/rest arguments, class methods, URL/Request
 objects, computed method access, runtime configuration, ky prefix+baseUrl combinations and global
 fetch replacement are outside the proven scope. The coverage limitation remains even for zero calls.
@@ -485,13 +511,23 @@ bundled docs under `dist/docs/`), not guessed.
 
 `next.config.*` is read statically: `export default`, `module.exports`, or `export =`,
 followed through `const` bindings, `satisfies`/`as`, and resolvable spreads. Names that are
-reassigned, mutated, or passed to `Object.assign` are not followed.
+reassigned, mutated (also through an alias declared anywhere in the file — a nested block or function
+included — a part taken out of it such as `const { images } = config`, or an alias taken back out of an
+object or array literal such as `const { config: alias } = { config }`, or an alias that receives it as the default of a
+destructured element or parameter such as `const { alias = config } = {}`, as a target of a destructuring assignment such as
+`({ basePath: alias.basePath } = …)`, by `delete`, or as a loop target), or passed to `Object.assign`
+are not followed, and a key written after the export (`module.exports.basePath = …`,
+`module['exports'].basePath = …`, `exports.basePath = …`, or through an alias such as
+`const cfg = module.exports; cfg.basePath = …`) is unknown. When the exported object itself is
+handed to other code (`tweak(module.exports)`, `let cfg = module.exports`, `const m = module`),
+every path setting is unknown.
 
 | Situation | Result |
 |---|---|
 | Config exports a function, a non-object, nothing, or has syntax errors, or nests syntax more than 400 levels deep (or overflows the parser's call stack) | `pathAnchor: "base"` + `unresolved-route-prefix:` |
 | `basePath` is not a string literal, or is a value Next.js rejects | `pathAnchor: "base"` + `unresolved-route-prefix:` |
-| Config passes through wrapper calls (`withX(config)`) | values read from the wrapped literal, `root`, plus `unresolved-route-prefix:` (a wrapper may change them or add routes) |
+| Config passes through a wrapper from `@next/bundle-analyzer`, `@next/mdx`, `@sentry/nextjs`, `next-intl/plugin`, or `next-pwa` (they leave `basePath`, `trailingSlash`, and `pageExtensions` alone) | values read from the wrapped literal, `root`, plus `unresolved-route-prefix:` (a wrapper may add routes) |
+| Config passes through any other wrapper call (a project function, an unlisted package) | `basePath`, `trailingSlash`, and `pageExtensions` are unknown: `pathAnchor: "base"` + `unresolved-route-prefix:` |
 | `pageExtensions` is not a literal string array | default extensions + `route-coverage:` |
 | `rewrites`, `redirects`, `i18n`, or keys tsograph cannot enumerate | `framework-provided-routes:` |
 | `proxy`/`middleware` file, metadata files, non-empty `public/` or legacy `static/` | `framework-provided-routes:` (no synthetic decls) |
@@ -513,7 +549,9 @@ reporting a false error. Limitations carry counts and project-relative names onl
 **Limitation scopes.** A limitation without a scope applies to every call in the document.
 When tsograph can prove an upper bound for what a framework-provided route can serve, it adds
 a `limitationScopes` entry (isthmus "http limitation scopes") so that only calls inside it
-become `-unverified`:
+become `-unverified`. A document carries at most 1,000 scope entries and 10,000 scoped path elements
+(`templates` + `templatePrefixes` + `templateSuffixes`, the limits isthmus accepts); a scope that would
+exceed either is left out and its limitation applies to the whole document:
 
 | Limitation | Scope | Condition |
 |---|---|---|
@@ -537,9 +575,10 @@ are checked against the contract before they are written (`src/exchange/http-lim
   decl. A CommonJS handler has no usr, so its prefix decl is emitted as a plain decl. Next.js
   rejects an explicit route at the same place (build error E458), so it cannot collide with an
   explicit decl; the cost is that it may appear in `route-decl-without-call` / drift warnings.
-- **Wrapped configs stay `root`.** Treating every `withX(config)` as an unknown basePath
-  would make most real projects `base`; the literal inside is used and the uncertainty is
-  reported with `unresolved-route-prefix:`, which already prevents false errors.
+- **Only known wrappers keep `root`.** Treating every `withX(config)` as an unknown basePath
+  would make most real projects `base`, so wrappers from the packages listed above keep the
+  literal inside. Any other wrapper can return a different `basePath` (a project function
+  often does), and a wrong `root` path is worse than a `base` one, so its settings are unknown.
 - **Config lookup is the project root only.** Next.js searches parent directories too
   (`find-up`); pass the directory that holds `next.config.*`.
 
@@ -593,7 +632,9 @@ synthetic fixtures under `fixtures/node/`.
   unverified major versions (`route-framework-version-unknown:`), and unmodeled server frameworks, symlinks,
   oversized or unparsable files (`route-coverage:`). Middleware that calls `next` and well-known packages
   (cors, helmet, body parsers, Hono built-ins, most official Fastify plugins) are assumed to pass requests
-  on; a `use()` function that takes no `next` is an open-ended `ANY` route, except a trailing 404 handler.
+  on; a `use()` function that takes no `next` is an open-ended `ANY` route, except a 404 handler: a function whose
+  response parameter carries status 404 on every exit path is not a route, and one that writes 404 on some paths
+  tsograph cannot prove is reported as `route-coverage:` for its prefix instead of a catch-all declaration.
 
 **Oracle.** `experiments/node-routes-oracle/run-oracle.mjs <scratch>` installs each fixture into a scratch
 copy from the npm registry, loads it with the real framework (Hono `app.request`, Express/Koa/NestJS on an
@@ -739,7 +780,63 @@ For the project root, every directory with a `prisma.config.*` file, and every p
    older; Prisma 7 no longer reads it.
 
 A non-literal config value (`path.join(...)`, environment variables) is not guessed:
-`unresolved-prisma-config:`. A configured path that does not exist: `missing-prisma-schemas:`.
+`unresolved-prisma-config:`. The same holds for a config passed through any call other than
+`defineConfig` imported from `prisma/config` (or `@prisma/config`), and for a config object
+that is changed after its declaration (`c.schema = …`, `Object.assign(c, …)`, a destructuring
+assignment such as `({ schema: c.schema } = …)`) or handed to other code. In a CommonJS config any
+use of `module` or `exports` other than the top-level `module.exports = …` and plain member reads
+(`const cfg = module.exports; cfg.schema = …`, `module['exports'].schema = …`) counts as such a change.
+Parentheses and type assertions around the target do not hide a write (`delete (module.exports.schema)`,
+`(c.schema)++`). A method called on the config object (`module.exports.configure()`) may change any field, and a
+method, accessor or function member of the config literal that writes through `this` (`configure() { this.schema = …;
+this.typedSql.path = …; }`) counts as a change to those fields wherever it is called from. Handing an object-valued member to other code or keeping it in an alias counts too
+(`Object.assign((module.exports).typedSql, { path: 'live' })`, `const t = config.typedSql; t.path = 'live'`):
+only members holding a primitive such as a string, and positions that merely test the value
+(`if (config.typedSql)`), are plain reads. Changes are counted per top-level field: writing to or aliasing
+`typedSql` leaves `schema` readable (the schema is read and only the TypedSQL files are withheld, under
+`unresolved-typed-sql:`), writing to `schema` leaves `typedSql.path` readable, and only a change that cannot be
+attributed to one field — the whole object handed out or aliased, a write through a computed key — discards both.
+A computed property key is read when it is a string literal or a top-level `const` initialized with one
+(`const k = 'path'; … typedSql: { path: 'old', [k]: 'live' }` is `live`); any other computed key may shadow every
+property of that object. `require('prisma/config')`
+counts only when the file does not declare its own `require` (a `require` made by `createRequire`
+from `module`/`node:module` is still the loader). A configured path that does not exist:
+`missing-prisma-schemas:`. A package that points at its own schema which tsograph could not read (an unresolved
+config, a missing path, a schema outside `--project`) keeps its package boundary: the Prisma client calls in its
+files, and in files connected to them by imports, are `dynamic` instead of being resolved with another package's
+schema.
+
+Each schema root is judged on its own. A `mongodb` schema in one package does not remove the
+facts of a SQL schema in another, and `previewFeatures = ["typedSql"]` in one schema does not
+make tsograph read another schema's `sql/` folder.
+
+When two packages' schemas use the same model name (`Order` in a PostgreSQL package and in a
+MongoDB package), `prisma.order` is resolved with the schema of the package the file is in: the
+deepest directory among those where a schema was found. This is done only when no source file
+outside another package reaches into it — by a relative or `paths` import, by its `package.json`
+name, or through its generator `output` — and every generator `output` of the other schemas is a
+string literal. The files connected to the file by imports (in either direction) must also stay
+inside that one package: a client can arrive as the return value of an imported module or as an
+argument from a caller, so `list(db)` in one package that another package imports and calls with its
+own client keeps `db.order` `dynamic`. A workspace package name with a subpath
+(`@fixture/sql/src/list`) is followed into that package's directory (when that package's `package.json`
+has `exports`, that map is consulted first, so `"./list": "./src/list.js"` leads to that file — the file as
+written when it exists on disk, because Node opens `list.js` even when a sibling `list.ts` exists, and the TypeScript
+source of the same name only when it does not — and a
+subpath the map does not pin to one file — a missing key, a pattern, different targets per condition —
+is left unresolved), so a function the package only
+re-exports from a file outside it (`tools/list.ts`) is connected to the caller too; an import of that
+package's sources that still does not resolve to a file counts against every file of the package and
+every file its sources are connected to. A file outside every package uses the schema its
+import group points at when that is exactly one — `import { PrismaClient } from
+'./packages/sql/generated/client'` — unless such a file also imports the default-location client
+(`@prisma/client`), whose schema the specifier does not tell. Otherwise the name alone does not pick
+a schema and the use stays `dynamic`. A `mongodb` package's own uses are not emitted. When another package's
+schema could not be read, that package's uses are still emitted as `dynamic` (with its `unresolved-prisma-config:` or
+`missing-prisma-schemas:` line) even if every schema that was read is `mongodb`. A relative import or `require` that ends in
+`.js`, `.cjs` or `.mjs` is connected to the file as written and, when both exist, to the TypeScript source of the same
+name as well (`require('./bridge.js')` with `bridge.js` and `bridge.ts` side by side): which of the two runs depends on
+how the project is run.
 
 ### Prisma naming rules
 
@@ -761,7 +858,7 @@ Verified against Prisma's source for the pinned versions (prisma-engines at the 
   schema of model `A`. Names longer than 63 characters are emitted as dynamic (identifier
   truncation is not guessed). Native Prisma 8 PSL has no implicit many-to-many.
 - **Not emitted**: relation fields, `@ignore` fields, `@@ignore` models (absent from the client),
-  composite `type` blocks, and every model when the datasource provider is `mongodb`
+  composite `type` blocks, and every model of a schema whose datasource provider is `mongodb`
   (`non-relational-stores:`). `Unsupported("…")` fields are columns and are emitted.
 - **Client delegate**: the model name with its first character lowercased (`uncapitalize`);
   the exact model name is accepted too, as the runtime also exposes it.
@@ -865,6 +962,15 @@ Naming rules, sources, and the naming oracle are documented in Korean in
   annotations and their members, decorators, callback parameters, imports and CommonJS
   `require`/`module.exports`). The phase is skipped when no source imports a supported package or
   mentions `D1Database`.
+- **One value or dynamic.** A name is static only when every path gives the same value: both
+  branches of a condition, every `return`, and the initializer plus every assignment of a `let`
+  (`a ? 'x_archive' : 'x_live'` and `let t = 'one'; t = 'two'` are dynamic; `sql += ' JOIN …'`
+  makes the call argument dynamic). A property of an object changed after its declaration
+  (`T.u = 'b'`, `Object.assign(T, …)`) is not read from the literal. `env.TABLE ?? 'defaults'`
+  is dynamic because the left side is unknown. A TypeORM or Sequelize name option that is present
+  but unreadable (`{ name: process.env.COL }`, `{ tableName: process.env.T }`, a changed options
+  object) is never replaced by the default name: the table becomes dynamic, the column is omitted,
+  and `orm-naming-unverified:` and `unreadable-orm-declarations:` report it.
 - **Drizzle** (drizzle-orm 0.45.3): table names as written (`pgTable`, `sqliteTable`, `mysqlTable`,
   views, `pgSchema().table`, statically computable `pgTableCreator`); column = builder name, else
   the object key converted by the `casing` option (`snake_case`/`camelCase`) only when every
@@ -992,6 +1098,11 @@ node/edge integrity and graph hash; truncated or modified records fail rather th
 The small-input path holds the bounded input and reconstructed graph in memory. The large path holds one bounded
 record and the validated graph, then traversal builds its own indexes; streaming is not a total-memory guarantee.
 No traversal result is returned before complete EOF, counts and graphRevision validation. Recapture after code changes.
+`graph` runs the reader's own node, id and limitation checks before it writes, so a snapshot it writes with exit `0` is
+one `--graph-file` accepts (within the size limits above). A node id is at most 8,192 characters, and its file boundary is
+the `#` right after the node's `location.path`, so a path that itself contains `#` (`#entry.ts`) round-trips. A graph
+with a longer id, or with a source path holding a backslash or a control character, is not written: `graph` exits `2`
+with a message that does not quote the name.
 
 - `graph` writes a `tsograph-graph` v1 snapshot (tsograph's own format, not an isthmus input):
   `nodes` (`id`, `kind`, `location`, optional `entries`, optional `unresolvedCalls`), `edges`
@@ -1043,7 +1154,7 @@ generated clients are never nodes; calls into them are counted as external.
 | `new` | `new C()` → the constructor with a body, else the class node |
 | `callback` | a function value passed as an argument (`items.map(format)`, `withAuth(handler)`) |
 | `reference` | any other function value reference (`export default handler`, `{ onClick: h }`, `action={fn}`) |
-| `jsx` | a JSX component (`<JobList />`) |
+| `jsx` | a JSX component (`<JobList />`, `<화면 />`): every tag that is not intrinsic by TypeScript's rule (an ASCII lowercase first letter, or a `-` in the name) |
 | `alias` | export node → the declaration it resolves to |
 | `initializer` | constructor/class → instance field initializers, derived class without a constructor → base construction, module scope → top-level variable initializers and static fields |
 | `contains` | the node that lexically holds an inline callback → the callback node (`<path>#<module>` → `<path>#<module>.app.get("/users")`). The caller of a callback (`app.get`, `items.map`) is usually external, so this edge keeps reach from the holder and impact from code inside the callback connected. It does not prove the callback runs; before inline callbacks had nodes their code was attributed to the holder, so reach sets are unchanged |
@@ -1495,8 +1606,14 @@ compatibility; released isthmus-cli 0.11.0 rejects `symbol.entries`, so upgrade 
 - `graphRevision` is `sha256:` over node ids, kinds, entries, per-mode unresolved-call counts, and edges
   with their evidence (locations excluded), so `graph`, `reach`, and `impact` over the same graph agree
   whatever the `--dispatch` mode. `revision` is the project root's git
-  `HEAD` commit read from `.git` (working-tree changes are not reflected). Git metadata may be a symlink (a legacy
-  symlinked `HEAD`) but is read only as regular files within 1 MiB; a FIFO or device omits `revision`.
+  `HEAD` commit read from `.git` (working-tree changes are not reflected). The scanned repository is not trusted:
+  Git metadata is read only as regular, non-symlink files within 1 MiB (a symlinked `.git`, ref, `packed-refs`, or
+  intermediate `refs/…` directory, a FIFO, or a device omits `revision`; a legacy symlinked `HEAD` is read as the
+  ref name in the link text, never followed), a symbolic ref must be a well-formed `refs/…` name (no `..`, `.`,
+  empty segment, backslash, or control character), a `gitdir:` outside the project is used only when that
+  directory points back to this project (a worktree's `gitdir` file or `core.worktree` of a submodule), and
+  `commondir` only when it names the `<common>` of a `<common>/worktrees/<name>` layout. A repository created with
+  `--separate-git-dir` has no such back-pointer, so its `revision` is omitted.
 - `limitations` carries the graph's limitations for the mode plus the document-scoped
   `non-http-entries:`. The `unresolved-calls:` and `partial-dispatch:` counts exclude the interface
   calls the mode links, and `bound-dispatch:`/`candidate-dispatch:` report how many calls the mode's
@@ -1607,6 +1724,12 @@ facts, and `symbol.usr` on relation-use facts, so isthmus can chain them by exac
 - Code outside every named declaration (top-level statements, members with computed names, and
   callbacks inside them) belongs to the module scope `<path>#<module>`.
 - An inline callback has its own id: see [inline callback ids](#inline-callback-ids).
+- A member named by a string literal keeps its text, except that the characters the exchange contract forbids in an
+  identifier are written as escapes: a control character, U+2028, U+2029, or a lone surrogate becomes `\uxxxx`
+  (four lowercase hex digits), and a backslash becomes `\\`, so `'a\nb'() {}` in `Api` is `#Api.a\u000ab` and two
+  different names never share an id. Export names that are string literals and ORM declaration symbols (`#model:` ids built from a
+  string model name) follow the same rule. Ids of names
+  without these characters are unchanged.
 - An anonymous default export is `<path>#default` (also for `export default <expr>`).
 - An export that is not itself a named declaration (`export { a as GET }`, `export { GET } from
   './impl'`, `export const { GET } = handlers`, `export let x;`) gets an export node

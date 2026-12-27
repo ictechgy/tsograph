@@ -21,7 +21,7 @@ import ts from 'typescript';
 import type { HttpMethod, RouteDeclMethod } from '../../exchange/bridge-facts.ts';
 import { instanceGroupName } from './group-name.ts';
 import { compileHonoPath, honoMergePath, literalPrefix } from './hono-path.ts';
-import { type CopyCutoff, eventsByInstance, type FlatProvided, type FlatRoute, type FrameworkRoutes, type OrderCounter, partitionEvents, takeOrder } from './flat-route.ts';
+import { type CopyCutoff, eventsByInstance, type FlatProvided, type FlatRoute, type FrameworkRoutes, isConditionalMount, type OrderCounter, partitionEvents, takeOrder, walkMounted } from './flat-route.ts';
 import { type CompiledPath, prefixTemplates } from './path-model.ts';
 import { joinPieces } from './path-join.ts';
 import type { FrameworkAdapter, InstanceSpec, InterpreterContext } from './router-interpreter.ts';
@@ -328,6 +328,8 @@ interface FlattenContext {
   readonly active: Set<RouterInstance>;
   /** 프레임워크가 함께 쓰는 사실 하한 계수기. 상한을 넘으면 남은 사건을 펼치지 않는다 */
   readonly budget: NodeFactBudget;
+  /** 지금 펼치는 자리 위의 조건부 mount 수 */
+  conditionalDepth: number;
 }
 
 /** 요청을 받는 앱 기준의 경로 규칙이다. */
@@ -347,7 +349,7 @@ interface AppPolicy {
 export function flattenHono(project: NodeProject, instances: readonly RouterInstance[], events: readonly RouterEvent[], budget: NodeFactBudget): FrameworkRoutes {
   const hono = instances.filter((instance) => instance.framework === 'hono');
   const honoEvents = events.filter((event) => event.target.instance.framework === 'hono');
-  const context: FlattenContext = { project, byInstance: eventsByInstance(honoEvents), routes: [], provided: [], middlewareCount: 0, active: new Set(), budget };
+  const context: FlattenContext = { project, byInstance: eventsByInstance(honoEvents), routes: [], provided: [], middlewareCount: 0, active: new Set(), budget, conditionalDepth: 0 };
   const mounted = new Set(honoEvents.flatMap((event) => (event.kind === 'mount' ? event.children.map((child) => child.instance) : [])));
   for (const root of hono.filter((instance) => !mounted.has(instance))) {
     const policy: AppPolicy = { trailingSlash: trailingSlashOf(root) };
@@ -409,7 +411,7 @@ function walkInstance(
  * @param isOrdered 순서를 증명했는지
  */
 function handleEvent(context: FlattenContext, event: RouterEvent, prefixes: readonly PathValue[], policy: AppPolicy, counter: OrderCounter, isOrdered: boolean): void {
-  if (context.budget.isExceeded) return;
+  if (!context.budget.visit()) return;
   const pieces = [...prefixes, ...event.target.basePaths.map((entry) => entry.value)];
   if (event.kind === 'route') return routeEvent(context, event, pieces, policy, counter, isOrdered);
   if (event.kind === 'mount') return mountEvent(context, event, pieces, policy, counter, isOrdered);
@@ -430,7 +432,8 @@ function handleEvent(context: FlattenContext, event: RouterEvent, prefixes: read
 function routeEvent(context: FlattenContext, event: RouteEvent, pieces: readonly PathValue[], policy: AppPolicy, counter: OrderCounter, isOrdered: boolean): void {
   for (const [element, path] of event.paths.entries()) {
     const compiled = compileJoined([...pieces, path.value]);
-    const order = takeOrder(counter, isOrdered && !event.handler.mayCallNext && !event.methodDynamic && !event.site.conditional, { node: event.registrationNode, element });
+    const conditional = event.site.conditional || context.conditionalDepth > 0;
+    const order = takeOrder(counter, isOrdered && !event.handler.mayCallNext && !event.methodDynamic && !conditional, { node: event.registrationNode, element });
     const route: FlatRoute = {
       handler: event.handler,
       unsupportedMethods: event.unsupportedMethods,
@@ -443,7 +446,7 @@ function routeEvent(context: FlattenContext, event: RouteEvent, pieces: readonly
       trailingSlash: policy.trailingSlash,
       caseInsensitive: false,
       narrowed: false,
-      conditional: event.site.conditional,
+      conditional,
     };
     context.routes.push(route);
     context.budget.add(route);
@@ -451,7 +454,7 @@ function routeEvent(context: FlattenContext, event: RouteEvent, pieces: readonly
 }
 
 /**
- * mount 사건을 펼친다. 자식의 라우트는 mount 시점까지 등록한 것만 이어진다.
+ * mount 사건을 펼친다. 자식의 라우트는 mount 시점까지 등록한 것만 이어진다. 조건부 mount 아래의 라우트는 이 경로에서 조건부다.
  *
  * @param context 펼치기 문맥
  * @param event 사건
@@ -468,7 +471,8 @@ function mountEvent(context: FlattenContext, event: MountEvent, pieces: readonly
   }
   const cutoff: CopyCutoff = { root: event.site.frame.root, position: event.site.position };
   for (const child of event.children) {
-    walkInstance(context, child.instance, [...pieces, prefix], policy, counter, cutoff, isOrdered && !event.site.conditional);
+    const conditional = isConditionalMount(event.site, child);
+    walkMounted(context, conditional, () => walkInstance(context, child.instance, [...pieces, prefix], policy, counter, cutoff, isOrdered && !conditional));
   }
 }
 

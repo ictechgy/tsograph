@@ -533,6 +533,10 @@ export class TargetResolver {
    */
   private resolveBinding(element: ts.BindingElement, depth: number): Resolution {
     if (bindingRoot(element) === 'parameter') return unresolved('parameter');
+    // 구조 분해로 만든 지역 바인딩 자체를 다시 대입하면(`let { go } = handlers; go = replacement`) 원래 속성의 본문이
+    // 호출 대상이라고 증명하지 못한다. 직접 간선으로 끝내지 않고 값 흐름(초기값 + 모든 대입)에 맡긴다.
+    const local = ts.isIdentifier(element.name) ? this.checker.getSymbolAtLocation(element.name) : undefined;
+    if (local !== undefined && this.hasSymbolWrite(local)) return unresolved('indirect');
     const source = bindingSourceExpression(element);
     const name = ts.isObjectBindingPattern(element.parent) ? bindingPropertyName(element) : undefined;
     if (source !== undefined && name !== undefined && isFollowable(source)

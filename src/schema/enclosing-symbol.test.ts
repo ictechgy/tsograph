@@ -3,7 +3,8 @@ import { test } from 'node:test';
 
 import ts from 'typescript';
 
-import { enclosingSymbol } from './enclosing-symbol.ts';
+import { isSafeIdentifier } from '../exchange/bridge-facts.ts';
+import { enclosingSymbol, symbolSegment } from './enclosing-symbol.ts';
 import { isInlineCallback } from './inline-callback.ts';
 
 /**
@@ -179,4 +180,27 @@ test('인라인 콜백 id는 묻는 순서와 무관하고, 무관한 수정(선
   assert.deepEqual(symbolsAt(base), expected);
   assert.deepEqual(symbolsAskedBackwards(base), expected);
   assert.deepEqual(symbolsAt(edited), expected);
+});
+
+test('문자열 리터럴 멤버 이름의 제어 문자는 유니코드 이스케이프로 바꿔 써 교환 계약이 받는 심볼을 만든다', () => {
+  // 예전에는 `'a\nb'`의 줄바꿈이 `qualifiedName`·`usr`에 그대로 들어가 소비자가 문서 전체를 거부했다.
+  const symbols = symbolsAt([
+    "class Api { 'a\\nb'() { HERE; } 'a\\\\u000ab'() { HERE; } 'c\\u2028d' = () => HERE; '\\ud800'() { HERE; } plain() { HERE; } }",
+    "const handlers = { 'x\\ty': () => HERE };",
+    "function outer() { return { 'k\\u0085': () => HERE }; }",
+    '',
+  ].join('\n'));
+  assert.deepEqual(symbols, [
+    'src/a.ts#Api.a\\u000ab',
+    // 원래 그 글자열(역슬래시 + u000A)을 가진 이름은 역슬래시를 겹쳐 써서 위 이름과 겹치지 않는다.
+    'src/a.ts#Api.a\\\\u000ab',
+    'src/a.ts#Api.c\\u2028d',
+    'src/a.ts#Api.\\ud800',
+    'src/a.ts#Api.plain',
+    'src/a.ts#handlers.x\\u0009y',
+    'src/a.ts#outer.k\\u0085',
+  ]);
+  for (const symbol of symbols) assert.equal(isSafeIdentifier(symbol!), true, symbol);
+  // 식별자·한글·이모지 이름은 그대로다.
+  for (const name of ['listJobs', '화면', '#private', '😀', 'a.b']) assert.equal(symbolSegment(name), name);
 });

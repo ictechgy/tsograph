@@ -60,6 +60,8 @@ test('help routes는 명령 사용법을 내고 routes는 명령으로 분배된
   assert.equal(help.exitCode, 0);
   assert.match(help.standardOutput, /^Usage: tsograph routes/);
   assert.match(rootHelp, /routes {7}Extract server route-decl or web\/React Native client route-call facts/);
+  // schema 한 줄만 봐도 ORM 프로젝트가 지원 대상인지 알 수 있어야 한다(예전에는 Prisma/SQL만 적었다).
+  assert.match(rootHelp, /schema {7}Extract Prisma, ORM \(Drizzle\/TypeORM\/Sequelize\), query-builder, and SQL relation-use facts/);
   const missingRole = await runCli(['routes', '--project', '.'], environment);
   assert.equal(missingRole.exitCode, 64);
   assert.match(missingRole.standardError, /--role server\|client is required/);

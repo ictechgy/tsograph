@@ -59,7 +59,28 @@ axios 1.20.0·ky 1.10.0(`prefixUrl`)·ky 2.1.0(`prefix`/`baseUrl`) 결합을 ist
 넘으면 URL 전체를 모르는 값으로 본다(`channel: null`, `pathAnchor: "base"`).
 
 미상 전개, 변경되거나 외부로 넘겨진 설정, interceptor·hook·adapter 및 미확정 동사는 `dynamic`·
-`methodDynamic`·`pathAnchor: "base"`·limitation으로 보존한다. 추가 문장·인자 변환·default/rest가 있는
+`methodDynamic`·`pathAnchor: "base"`·limitation으로 보존한다. 패키지 전역 클라이언트의 변경
+(`axios.defaults.baseURL = …`, `axios.interceptors.request.use(…)`)은 패키지 이름으로 맞추므로, 패키지를
+설치했든 안 했든 모든 파일의 axios 호출과 `axios.create()` 인스턴스에 전해진다(TypeScript 파일의
+`const local = require('axios')`로 한 변경 포함). 요청 interceptor는 다른 config를 돌려줄 수 있으므로, 분석하는
+소스가 `interceptors`를 읽으면(`interceptors.response`만 쓰는 접근 제외; 구조 분해 대입과 상수 키·값을 모르는
+대괄호 키도 읽기로 센다) 변경·유출된 클라이언트의 axios 호출은 `methodDynamic`이기도 하다. `defaults.method`는
+method를 쓰지 않은 호출에 적용되므로, 소스가 `defaults`를 `method`가 아닌 이름 있는 속성(`defaults.baseURL`)으로
+이어지지 않게 읽으면 변경·유출된 클라이언트의 그런 호출(`axios('/users')`, `axios({ url })`)은 `methodDynamic`이다.
+`defaults`를 통째로 꺼내면(`const d = axios.defaults`, `axios['defaults']`, `const { defaults: d } = axios`) 그
+클라이언트의 변경으로 센다. 키가 상수면 타입 표기로 넓혀도 초기값을 읽고(`const key: string = 'defaults'; axios[key]`), 값을
+모르는 키로 꺼낸 것(`axios[key]`, 바로 부르는 `axios[method]('/x')`는 제외)도 `defaults`일 수 있다고 본다. 초기값을 읽지 못한 키는
+타입으로 판정하고(`const key: 'defaults' = JSON.parse(…)`), 문자열 색인 타입으로 넓힌 수신 객체(`const bag: Record<string, any> = axios;
+bag[key]`)는 그런 키 어느 것으로도 `defaults`를 내줄 수 있다고 본다(`Record<string, string>`처럼 원시값만 담는 사전은 그럴 수
+없어 세지 않는다). `any` 값 위에 적은 타입 표기·단언은 컴파일러가 검사하지 않으므로 `const key: 'get' = JSON.parse(…)`는 모르는
+키이고, `declare const key: 'get'`과 타입이 정해진 초기값은 표기를 믿는다. `axios.create()`에 준 `method`도 인스턴스의 기본값이라, `api.defaults.method = 'post'`가
+있으면 `api('/users')`도 `methodDynamic`이다. `axios(arg)`·
+`axios.request(arg)`의 인자가 문자열 URL임을 증명하지 못하면 설정 객체일 수 있어 `methodDynamic`이고,
+`__proto__: 값`이 있는 옵션 객체는 `method`를 물려받을 수 있어 역시 모르는 설정이다. 다시 대입한 함수 선언
+(`request = other`)은 래퍼로 따라가지 않고, `require('axios')`는 `require`가 매개변수·반복문 변수·지역 선언이
+아닌 자리에서만 패키지 가져오기다(`const require = createRequire(…)`는 `createRequire`가 `module`·`node:module`에서
+온 것일 때만 로더다. 함수 본문의 `var require`는 그 함수의 매개변수 기본값 식에 있는 `require`를 가리지 않는다 —
+기본값은 본문과 다른 스코프에서 평가된다). 추가 문장·인자 변환·default/rest가 있는
 래퍼, 클래스 메서드, URL/Request 객체, 계산된 메서드,
 런타임 설정, ky prefix+baseUrl 동시 사용, 전역 fetch 교체는 증명 범위 밖이다. 0건이어도 coverage 한계가 남는다.
 건너뛴 프로젝트 소스, 해석하지 못한 `tsconfig.json`/`jsconfig.json`(기본 compiler 옵션을 써서 경로 별칭이 풀리지
@@ -361,14 +382,21 @@ Next.js route 파일은 TypeScript 파서로 읽기만 하고, Node 백엔드는
 ### 설정과 limitation
 
 `next.config.*`는 정적으로 읽는다: `export default`·`module.exports`·`export =`를 `const` 바인딩,
-`satisfies`/`as`, 따라갈 수 있는 전개까지 따라간다. 재할당·속성 변경·`Object.assign` 대상이 된 이름은
-따라가지 않는다.
+`satisfies`/`as`, 따라갈 수 있는 전개까지 따라간다. 재할당·속성 변경(파일 어디서든 — 중첩 블록·함수 안 포함 — 선언한
+별칭이나 `const { images } = config`처럼 꺼낸 일부, `const { config: alias } = { config }`처럼 객체·배열 리터럴에 담았다가
+꺼낸 별칭, `const { alias = config } = {}`처럼 구조 분해 원소·매개변수의 기본값으로 받은 별칭을 거친 변경,
+`({ basePath: alias.basePath } = …)` 같은 구조 분해 대입의 대상, `delete`, 반복문이 값을 넣는 대상 포함)·`Object.assign`
+대상이 된 이름은 따라가지 않고, 내보낸 뒤에 쓴 키(`module.exports.basePath = …`, `module['exports'].basePath = …`,
+`exports.basePath = …`, `const cfg = module.exports; cfg.basePath = …` 같은 별칭을 거친 쓰기)는 모르는 값이다.
+내보낸 객체 자체를 다른 코드에 넘기면(`tweak(module.exports)`, `let cfg = module.exports`, `const m = module`) 경로
+설정을 모두 모른다.
 
 | 상황 | 결과 |
 |---|---|
 | 설정이 함수·비객체를 내보내거나, 내보내기가 없거나, 구문 오류이거나, 구문 중첩이 400단을 넘음(또는 파싱이 호출 스택을 넘김) | `pathAnchor: "base"` + `unresolved-route-prefix:` |
 | `basePath`가 문자열 리터럴이 아니거나 Next.js가 거부하는 값 | `pathAnchor: "base"` + `unresolved-route-prefix:` |
-| 설정을 감싼 호출(`withX(config)`) | 안쪽 리터럴 값을 쓰고 `root`, 그리고 `unresolved-route-prefix:`(감싼 함수가 값을 바꾸거나 라우트를 더할 수 있다) |
+| 설정을 `@next/bundle-analyzer`·`@next/mdx`·`@sentry/nextjs`·`next-intl/plugin`·`next-pwa`의 래퍼로 감쌈(`basePath`·`trailingSlash`·`pageExtensions`를 그대로 둔다) | 안쪽 리터럴 값을 쓰고 `root`, 그리고 `unresolved-route-prefix:`(감싼 함수가 라우트를 더할 수 있다) |
+| 설정을 그 밖의 호출로 감쌈(프로젝트 함수, 목록에 없는 패키지) | `basePath`·`trailingSlash`·`pageExtensions`를 모른다: `pathAnchor: "base"` + `unresolved-route-prefix:` |
 | `pageExtensions`가 리터럴 문자열 배열이 아님 | 기본 확장자 + `route-coverage:` |
 | `rewrites`·`redirects`·`i18n`, 또는 열거할 수 없는 키 | `framework-provided-routes:` |
 | `proxy`/`middleware` 파일, 메타데이터 파일, 비어 있지 않은 `public/`·구 규칙 `static/` | `framework-provided-routes:`(합성 decl 없음) |
@@ -389,7 +417,9 @@ Next.js route 파일은 TypeScript 파서로 읽기만 하고, Node 백엔드는
 
 **limitation 스코프.** 스코프 없는 한계는 문서의 모든 호출에 적용된다. framework 제공 경로가 받을 수 있는
 요청의 상한을 증명할 수 있으면 `limitationScopes` 항목(isthmus "http limitation 스코프")을 더해, 그 안의
-호출만 `-unverified`가 되게 한다.
+호출만 `-unverified`가 되게 한다. 문서 하나는 스코프 항목 1,000개와 스코프 경로 원소(`templates` +
+`templatePrefixes` + `templateSuffixes`) 10,000개까지만 싣는다(isthmus가 받는 상한). 넘기게 되는 스코프는 빼고 그 한계는
+문서 전체에 적용한다.
 
 | 한계 | 스코프 | 조건 |
 |---|---|---|
@@ -412,9 +442,9 @@ Next.js route 파일은 TypeScript 파서로 읽기만 하고, Node 백엔드는
 - **optional catch-all 접두사와 usr.** isthmus는 `catchAllPrefix` decl에 `symbol.usr`를 요구한다. usr가 없는
   CommonJS 핸들러의 접두사 decl은 일반 decl로 낸다. Next.js는 같은 자리의 명시 라우트를 빌드 오류(E458)로
   막으므로 명시 decl과 충돌하지 않는다. 대신 `route-decl-without-call`·드리프트 경고에 나타날 수 있다.
-- **감싼 설정은 `root`를 유지한다.** `withX(config)`를 모두 basePath 미상으로 보면 실제 프로젝트 대부분이
-  `base`가 된다. 안쪽 리터럴을 쓰고 불확실성은 `unresolved-route-prefix:`로 알린다. 이 limitation이 이미
-  거짓 error를 막는다.
+- **아는 래퍼만 `root`를 유지한다.** `withX(config)`를 모두 basePath 미상으로 보면 실제 프로젝트 대부분이
+  `base`가 되므로, 위 목록 패키지의 래퍼는 안쪽 리터럴을 쓴다. 그 밖의 래퍼는 다른 `basePath`를 돌려줄 수
+  있고(프로젝트 함수가 흔히 그렇다) 틀린 `root` 경로가 `base` 경로보다 나쁘므로 설정을 모르는 값으로 둔다.
 - **설정은 프로젝트 루트에서만 찾는다.** Next.js는 부모 디렉터리도 찾는다(`find-up`). `next.config.*`가 있는
   디렉터리를 넘긴다.
 
@@ -454,7 +484,8 @@ find-my-way 8.2.2·9.9.0, @koa/router 15.7.0·13.1.1, NestJS 12.1.2)에서 읽�
   핸들러(`missing-route-usrs:`), 확인하지 않은 주 버전(`route-framework-version-unknown:`), 모델링하지 않는 서버
   프레임워크·symlink·크기 초과·구문 오류 파일(`route-coverage:`). `next`를 부르는 미들웨어와 잘 알려진 패키지(cors·helmet·
   본문 파서·Hono 내장·Fastify 공식 플러그인 대부분)는 요청을 넘긴다고 본다. `next`를 받지 않는 `use()` 함수는 끝이 열린
-  `ANY` 라우트다(끝의 404 처리기는 제외).
+  `ANY` 라우트다. 404 처리기는 예외다. 응답 매개변수의 상태가 모든 종료 경로에서 404인 함수는 라우트가 아니고, 404를 쓰지만
+  모든 경로가 그런지 증명하지 못한 함수는 끝이 열린 선언 대신 그 접두사의 `route-coverage:`로 알린다.
 
 **오라클.** `experiments/node-routes-oracle/run-oracle.mjs <스크래치>`가 fixture마다 스크래치 사본에 npm 레지스트리로 설치하고
 실제 프레임워크로 불러와(Hono `app.request`, Express·Koa·NestJS는 127.0.0.1 임시 포트, Fastify `inject`) 요청이 닿는 핸들러와
@@ -576,7 +607,46 @@ package.json이 있는 패키지마다:
 3. package.json `"prisma": { "schema" }`는 설치된 Prisma가 6.x 이하일 때만 쓴다(7.x는 읽지 않는다).
 
 리터럴이 아닌 설정 값(`path.join(...)`, 환경 변수)은 추측하지 않는다: `unresolved-prisma-config:`.
-설정한 경로가 없으면 `missing-prisma-schemas:`.
+`prisma/config`(또는 `@prisma/config`)에서 가져온 `defineConfig`가 아닌 호출을 거친 설정과, 선언 뒤에
+바뀌거나(`c.schema = …`, `Object.assign(c, …)`, `({ schema: c.schema } = …)` 같은 구조 분해 대입) 다른 코드로
+넘어간 설정 객체도 마찬가지다. CommonJS 설정에서는 모듈 최상위의 `module.exports = …`와 멤버를 읽기만 하는 자리가
+아닌 `module`·`exports` 사용(`const cfg = module.exports; cfg.schema = …`, `module['exports'].schema = …`)이 모두 그런
+변경이다. 대상을 괄호나 타입 단언으로 감싸도 쓰기다(`delete (module.exports.schema)`, `(c.schema)++`). 설정 객체의 메서드를
+부르면(`module.exports.configure()`) 어느 필드든 바뀔 수 있다고 보고, 설정 리터럴의 메서드·접근자·함수 멤버가 `this`로 쓰는
+필드(`configure() { this.schema = …; this.typedSql.path = …; }`)는 어디서 부르든 바뀐 것으로 센다.
+객체인 멤버를 다른 곳에 넘기거나 별칭에 담는 것도 그렇다(`Object.assign((module.exports).typedSql, { path: 'live' })`,
+`const t = config.typedSql; t.path = 'live'`): 문자열 같은 원시 값인 멤버와 판정에만 쓰는 자리(`if (config.typedSql)`)만 읽기다.
+변경은 최상위 필드별로 센다: `typedSql`을 바꾸거나 별칭에 담아도 `schema`는 그대로 읽고(스키마는 읽고 TypedSQL 파일만
+`unresolved-typed-sql:`로 빼 둔다), `schema`를 바꿔도 `typedSql.path`는 그대로 읽는다. 어느 필드인지 모르는 변경(객체 전체를 넘기거나
+별칭에 담기, 계산한 키로 쓰기)만 둘 다 버린다. 계산한 속성 키는 문자열 리터럴이거나 문자열로 초기화한 최상위 `const`일 때 읽는다
+(`const k = 'path'; … typedSql: { path: 'old', [k]: 'live' }`는 `live`). 그 밖의 계산한 키는 그 객체의 어느 속성이든 덮었을 수 있다.
+`require('prisma/config')`는 파일이 `require`를 따로 선언하지 않았을 때만
+인정한다(`module`·`node:module`의 `createRequire`로 만든 `require`는 그대로 로더다).
+설정한 경로가 없으면 `missing-prisma-schemas:`. 제 스키마를 가리켰지만 읽지 못한 패키지(읽지 못한 설정, 없는 경로, `--project` 밖의
+스키마)도 패키지 경계는 남는다: 그 패키지의 파일과, 그 파일에 import로 이어진 파일의 Prisma 클라이언트 호출은 다른 패키지의 스키마로
+정하지 않고 `dynamic`으로 낸다.
+
+스키마 루트마다 따로 판정한다. 한 패키지의 `mongodb` 스키마가 다른 패키지의 SQL 스키마 사실을 지우지 않고,
+한 스키마의 `previewFeatures = ["typedSql"]`이 다른 스키마의 `sql/` 폴더를 읽게 하지 않는다.
+
+두 패키지의 스키마가 같은 모델 이름을 쓰면(PostgreSQL 패키지와 MongoDB 패키지의 `Order`) `prisma.order`는 파일이
+속한 패키지의 스키마로 정한다. 속한 패키지는 스키마를 찾은 디렉터리 중 그 파일을 품는 가장 깊은 디렉터리다. 다른
+패키지 밖의 소스가 그 패키지 안을 가져오지 않고(상대·`paths` import, `package.json` 이름, generator `output`),
+다른 스키마의 generator `output`이 모두 문자열 리터럴일 때만 그렇게 한다. 그 파일과 import로 이어진 파일 묶음
+(가져오는 쪽·가져온 쪽 모두)도 그 패키지 하나 안에 있어야 한다: 클라이언트는 가져온 모듈이 돌려주는 값으로도,
+부르는 쪽이 넘기는 인자로도 건너오므로, 다른 패키지가 가져다 제 클라이언트로 부르는 `list(db)`의 `db.order`는
+`dynamic`으로 남는다. 워크스페이스 패키지 이름에 하위 경로를 붙인 import(`@fixture/sql/src/list`)는 그 패키지
+디렉터리 안의 파일로 풀어 따라가므로(그 패키지의 `package.json`에 `exports`가 있으면 그 표를 먼저 읽어 `"./list": "./src/list.js"`가
+가리키는 파일로 풀고 — 적힌 파일이 디스크에 있으면 그 파일이다(Node는 옆에 `list.ts`가 있어도 `list.js`를 연다). 없을 때만 같은 이름의
+TypeScript 소스로 푼다 — 표가 한 파일로 정하지 못하는 하위 경로 — 없는 키, 패턴, 조건마다 다른 대상 — 는 풀지 않는다), 그 패키지가 패키지 밖 파일(`tools/list.ts`)에서 다시 내보내기만 하는 함수도
+부르는 쪽과 이어진다. 그래도 파일로 풀리지 않는 그 패키지 소스 import는 그 패키지의 모든 파일과, 그 소스와 import로
+이어진 모든 파일에 그렇게 센다. 어느 패키지에도 속하지 않는 파일은 그 묶음이 가리키는 범위가 하나일 때 그 스키마를 쓴다
+(`import { PrismaClient } from './packages/sql/generated/client'`). 단 그런 파일이 지정자만으로는 스키마를 알 수
+없는 기본 위치 클라이언트(`@prisma/client`)도 가져오면 정하지 않는다. 아니면 이름만으로 스키마를 고르지 않고
+`dynamic`으로 둔다. `mongodb` 패키지 안의 사용은 사실로 내지 않는다. 다른 패키지의 스키마를 읽지 못했으면, 읽은 스키마가 모두
+`mongodb`여도 그 패키지의 사용은 `dynamic` 사실로 낸다(`unresolved-prisma-config:`·`missing-prisma-schemas:`와 함께).
+`.js`·`.cjs`·`.mjs`로 끝나는 상대 import·`require`는 적힌 파일에 잇고, 같은 이름의 TypeScript 소스가 함께 있으면 그쪽에도
+잇는다(`bridge.js`와 `bridge.ts`가 나란히 있는 `require('./bridge.js')`): 둘 중 어느 쪽이 도는지는 실행 방식에 달렸다.
 
 ### Prisma 이름 규칙
 
@@ -595,7 +665,7 @@ package.json이 있는 패키지마다:
   스키마는 모델 `A`의 스키마다. 63자를 넘는 이름은 잘림 규칙을 추측하지 않고 dynamic으로 낸다.
   Prisma 8 네이티브 PSL에는 암시적 다대다가 없다.
 - **내지 않는 것**: 관계 필드, `@ignore` 필드, `@@ignore` 모델(클라이언트에 없다), composite `type`,
-  datasource provider가 `mongodb`인 모든 모델(`non-relational-stores:`). `Unsupported("…")` 필드는
+  datasource provider가 `mongodb`인 스키마의 모든 모델(`non-relational-stores:`). `Unsupported("…")` 필드는
   컬럼이라 낸다.
 - **클라이언트 delegate**: 모델 이름의 첫 글자만 소문자(`uncapitalize`). 런타임이 모델 이름 그대로의
   키도 받으므로 그것도 인정한다.
@@ -683,6 +753,12 @@ SQL은 가족 공유 어휘 추출기(dartograph `sql_relations.dart`·cartograp
   쓴다. 아무것도 실행하지 않고 추론한 타입도 쓰지 않는다. 패키지 값은 import 지정자와 이름으로 식별한다. 수신자는
   출처(초기값, 반환 값, 타입 표기와 그 멤버, 데코레이터, 콜백 매개변수, import·CommonJS `require`·`module.exports`)를
   증명했을 때만 인정한다. 지원 패키지를 import하거나 `D1Database`를 언급하는 소스가 없으면 이 단계를 건너뛴다.
+- **값이 하나일 때만 확정한다.** 이름은 모든 갈래가 같은 값일 때만 정적이다: 조건식의 두 갈래, 모든 `return`, `let`의
+  초기값과 모든 대입(`a ? 'x_archive' : 'x_live'`, `let t = 'one'; t = 'two'`는 dynamic, `sql += ' JOIN …'`이 있으면
+  호출 인자가 dynamic). 선언 뒤에 바꾼 객체의 속성(`T.u = 'b'`, `Object.assign(T, …)`)은 리터럴에서 읽지 않는다.
+  `env.TABLE ?? 'defaults'`는 왼쪽을 몰라 dynamic이다. TypeORM·Sequelize의 이름 옵션이 있지만 읽지 못하면
+  (`{ name: process.env.COL }`, `{ tableName: process.env.T }`, 바뀐 옵션 객체) 기본 이름으로 대체하지 않는다: 테이블은
+  dynamic, 컬럼은 생략하고 `orm-naming-unverified:`·`unreadable-orm-declarations:`로 알린다.
 - **Drizzle**(drizzle-orm 0.45.3): 테이블은 쓴 그대로(`pgTable`·`sqliteTable`·`mysqlTable`·뷰·`pgSchema().table`·
   정적으로 계산되는 `pgTableCreator`). 컬럼은 빌더 이름, 없으면 객체 키 — 모든 `drizzle()` 호출과 `drizzle.config.*`의
   `casing`(`snake_case`·`camelCase`)이 같을 때만 변환한다. 사용: 테이블 인자의 `from`·`insert`·`update`·`delete`·조인·
@@ -793,6 +869,10 @@ host에서는 무제한 읽기로 대체하지 않고 실패한다. 캡처된 pr
 보관하고, 큰 경로는 bounded record 한 개와 검증된 그래프를 보관한다. 순회 색인은 별도이므로 streaming을
 전체 메모리 보장으로 보지 않는다. 실제 EOF·개수·graphRevision 검증 전에는 순회 결과를 반환하지 않는다.
 코드 변경 뒤에는 다시 캡처한다.
+`graph`는 쓰기 전에 읽기 쪽의 노드·id·limitation 검사를 그대로 돌린다. 그래서 종료 코드 `0`으로 쓴 스냅샷은 (위 크기 상한 안에서)
+`--graph-file`이 받는다. 노드 id는 8,192자 이하이고, 파일 경계는 노드의 `location.path` 바로 뒤의 `#`다. 경로에 `#`가 든
+파일(`#entry.ts`)도 왕복한다. id가 더 길거나 소스 경로에 역슬래시·제어 문자가 든 그래프는 쓰지 않고, 그 이름을 담지 않은 문구와
+종료 코드 `2`로 끝낸다.
 
 - `graph`는 `tsograph-graph` v1 스냅샷(tsograph 자체 형식, isthmus 입력 아님)을 낸다: `nodes`(`id`·`kind`·
   `location`·선택 `entries`·선택 `unresolvedCalls`), `edges`(`from`·`to`·`kinds`·`evidence`), `statistics`,
@@ -838,7 +918,7 @@ host에서는 무제한 읽기로 대체하지 않고 실패한다. 캡처된 pr
 | `new` | `new C()` → 본문 있는 생성자, 없으면 클래스 노드 |
 | `callback` | 함수 값을 인자로 넘김(`items.map(format)`, `withAuth(handler)`) |
 | `reference` | 그 밖의 함수 값 참조(`export default handler`, `{ onClick: h }`, `action={fn}`) |
-| `jsx` | JSX 컴포넌트(`<JobList />`) |
+| `jsx` | JSX 컴포넌트(`<JobList />`, `<화면 />`): TypeScript 규칙으로 내장 태그(ASCII 소문자로 시작하거나 이름에 `-`가 있음)가 아닌 모든 태그 |
 | `alias` | export 노드 → 해석한 선언 |
 | `initializer` | 생성자·클래스 → 인스턴스 필드 초기값, 생성자 없는 파생 클래스 → 기반 생성, 모듈 스코프 → 최상위 변수 초기값·static 필드 |
 | `contains` | 인라인 콜백을 어휘적으로 담은 노드 → 콜백 노드(`<경로>#<module>` → `<경로>#<module>.app.get("/users")`). 콜백을 부르는 쪽(`app.get`, `items.map`)은 대개 외부라, 이 간선이 담은 노드에서의 도달과 콜백 안에서의 역방향 영향을 잇는다. 콜백이 실제로 실행되는지는 증명하지 않는다. 인라인 콜백에 노드가 없던 때는 그 코드가 담은 노드에 귀속했으므로 도달 집합은 같다 |
@@ -1198,8 +1278,12 @@ isthmus-cli 0.11.0은 `symbol.entries`를 거부하므로 소비자를 먼저 �
   초과도 `rootsTruncated`로 알린다.
 - `graphRevision`은 노드 id·종류·진입점·모드별 미해석 호출 수와 간선(근거 포함)의 `sha256:` 해시다(위치 제외).
   같은 그래프의 `graph`·`reach`·`impact`는 `--dispatch` 모드와 관계없이 같은 값을 싣는다. `revision`은 `.git`에서 읽은 프로젝트 루트의 git `HEAD` 커밋이다
-  (작업 트리 변경은 반영하지 않는다). git 메타데이터는 symlink여도 따라가지만(옛 symlink `HEAD`) 1 MiB 안의 일반 파일일 때만
-  읽고, FIFO·장치면 `revision`을 싣지 않는다.
+  (작업 트리 변경은 반영하지 않는다). 분석 대상 저장소는 믿지 않는다. git 메타데이터는 1 MiB 안의 symlink가 아닌 일반 파일일 때만
+  읽는다(`.git`·ref·`packed-refs`·중간 `refs/…` 디렉터리가 symlink거나 FIFO·장치면 `revision`을 싣지 않는다. 옛 symlink `HEAD`는
+  따라가지 않고 링크 글자를 ref 이름으로만 읽는다). symbolic ref는 정상 `refs/…` 이름이어야 하고(`..`·`.`·빈 세그먼트·역슬래시·제어 문자
+  거부), 프로젝트 밖 `gitdir:`는 그 디렉터리가 이 프로젝트를 되가리킬 때만(worktree의 `gitdir` 파일, submodule의 `core.worktree`),
+  `commondir`는 `<common>/worktrees/<name>` 구조의 `<common>`일 때만 쓴다. `--separate-git-dir`로 만든 저장소는 되가리킴이 없어
+  `revision`을 싣지 않는다.
 - `limitations`는 모드의 그래프 limitation과 이 문서 범위의 `non-http-entries:`다. `unresolved-calls:`·
   `partial-dispatch:` 계수는 모드가 이은 인터페이스 호출을 빼고, `bound-dispatch:`·`candidate-dispatch:`는 모드의
   디스패치 간선이 이은 호출 수를 알린다. 스냅샷은 `unresolved-calls:`를 `direct` 기준으로 세고 두 디스패치 줄을
@@ -1305,6 +1389,10 @@ tsograph reach --project fixtures/graph/di-dispatch 'src/app/api/items/route.ts#
   `src/auth.ts#handlers.GET`, `src/app/api/items/[id]/route.ts#GET`, `pages/api/hello.ts#handler`.
 - 이름 있는 선언 밖의 코드(최상위 문장, 계산된 이름 멤버와 그 안의 콜백)는 모듈 스코프 `<경로>#<module>`에 속한다.
 - 인라인 콜백은 자기 id를 갖는다: [인라인 콜백 id](#인라인-콜백-id).
+- 문자열 리터럴로 이름 붙인 멤버는 그 글자를 그대로 쓴다. 다만 교환 계약이 식별자에 금지하는 글자는 이스케이프로 쓴다. 제어 문자·U+2028·
+  U+2029·짝 없는 서로게이트는 `\uxxxx`(소문자 16진수 네 자리)로, 역슬래시는 `\\`로 쓴다. 그래서 `Api` 안의 `'a\nb'() {}`는
+  `#Api.a\u000ab`이고, 서로 다른 이름이 같은 id가 되지 않는다. 문자열 리터럴 내보내기 이름과 ORM 선언 심볼(문자열 모델 이름으로 만든 `#model:` id)도 같다. 이런 글자가 없는 이름의 id는
+  그대로다.
 - 이름 없는 기본 내보내기는 `<경로>#default`다(`export default <식>` 포함).
 - 그 자체가 이름 있는 선언이 아닌 내보내기(`export { a as GET }`, `export { GET } from './impl'`,
   `export const { GET } = handlers`, `export let x;`)는 `<경로>#<내보낸 이름>` export 노드가 되고, 해석한

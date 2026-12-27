@@ -84,6 +84,10 @@ test('잘못된 호출은 64, 읽을 수 없는 프로젝트·과대 출력은 2
   const help = await runSchemaCommand(['--help'], environment());
   assert.equal(help.exitCode, 0);
   assert.match(help.standardOutput, /^Usage: tsograph schema/u);
+  // 도움말만 보는 사용자도 ORM·드라이버 지원과 규칙 문서를 알 수 있어야 한다(예전에는 Prisma와 SQL만 적었다).
+  for (const name of ['Drizzle', 'TypeORM', 'Sequelize 6', 'knex', 'Cloudflare D1', 'docs/PERSISTENCE.md']) {
+    assert.ok(help.standardOutput.includes(name), name);
+  }
   const missing = await runSchemaCommand(['--project', '/nonexistent/tsograph-project'], environment());
   assert.equal(missing.exitCode, 2);
   assert.doesNotMatch(missing.standardError, /nonexistent/u);

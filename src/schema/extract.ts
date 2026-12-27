@@ -24,6 +24,7 @@ import { commitUsage, recordUsage, type UsageCounts, type UsageRecord } from './
 import { formatBreakdown, modulePackages, observeDbPackages, type PackageObservations } from './db-packages.ts';
 import { ModuleResolver, isWithinDirectory } from './module-resolver.ts';
 import type { PrismaCatalog } from './prisma-catalog.ts';
+import { ScopeIsolation } from './prisma-scope.ts';
 import {
   extractOrmFacts, likelyOrmText, type OrmExtractionInput, ormModulePackages, type OrmModulePackages, projectPackages,
 } from './orm/orm-extract.ts';
@@ -71,14 +72,17 @@ export function extractPersistenceFacts(root: string): ExtractionResult {
     dynamicRelations: 0, skippedSqlLiterals: 0, unresolvedReceivers: 0, unknownDelegates: 0,
     parseErrorFiles: [], deeplyNestedFiles: [],
   };
-  const relational = isRelational(project.catalog);
-  if (relational && project.catalog !== undefined) emitSchemaFacts(project.catalog, sink);
+  const relational = isRelational(project);
+  const catalog = relational ? sqlCatalog(project.catalog) : 'non-relational';
+  if (catalog !== undefined && catalog !== 'non-relational') emitSchemaFacts(catalog, sink);
   const candidates = readSources(root, project, reader);
   const ownership = sourceConfigPlan(root, candidates.map(source => source.absolutePath));
   const resolver = new ModuleResolver(root, new Set(candidates.map((source) => source.absolutePath)), ownership);
   const sources = persistenceSourceClosure(candidates, ownership.entries, resolver);
   const provenance = new ClientProvenance(resolver, new PrismaModuleMatcher(project.outputDirectories, resolver));
-  const usage: UsageStage = { provenance, catalog: relational ? project.catalog : 'non-relational' };
+  const usage: UsageStage = {
+    provenance, catalog, ownCatalogOf: ownCatalogResolver(project, candidates, resolver),
+  };
   const entries = parseSources(sources, usage, counts);
   const orm = ormStage(entries, { resolver, sink, declarationFiles: () => declarationFiles(root, project, reader) });
   counts.dynamicRelations += orm.counts.dynamicRelations;
@@ -98,6 +102,36 @@ export function extractPersistenceFacts(root: string): ExtractionResult {
   return { facts, limitations: [...limitations, ...scopeLimits.map(line => 'persistence-config: ' + line)], sourceModifiedAt: reader.newestModifiedAt };
 }
 
+/**
+ * 파일이 속한 패키지의 스키마 이름 표를 돌려주는 함수를 만든다.
+ *
+ * 스키마가 둘 이상이고 합친 표에 정해지지 않은 delegate 이름이 있을 때만 import를 훑는다(그 밖에는 좁힐 것이 없다).
+ * 스캔에서 빠진 소스의 import도 본다: 다른 패키지의 클라이언트가 건너올 길이 하나라도 있으면 좁히지 않기 위해서다.
+ * 제 스키마를 가리켰지만 읽지 못한 패키지가 있을 때도 훑는다: 그 패키지의 파일(과 import로 이어진 파일)은 `'unread'`를 받아
+ * 다른 패키지의 스키마 이름을 빌리지 않는다.
+ *
+ * @param project Prisma 입력
+ * @param candidates 읽은 소스 전체
+ * @param resolver 지정자 해석기
+ * @returns 절대 경로 → 스키마 이름 표(읽지 못한 스키마에 닿으면 `'unread'`, 좁힐 근거가 없으면 undefined)
+ */
+function ownCatalogResolver(
+  project: PrismaProject,
+  candidates: readonly SourceInput[],
+  resolver: ModuleResolver,
+): (absolutePath: string) => PrismaCatalog | 'unread' | undefined {
+  // 읽은 스키마가 하나도 없으면 빌릴 이름도 없다(모든 delegate가 이미 dynamic이다).
+  if (project.catalog === undefined) return () => undefined;
+  const ambiguous = [...project.catalog.delegates.values()].includes(undefined);
+  const unread = project.scopes.some((scope) => scope.catalog === undefined);
+  if (!unread && (!ambiguous || project.scopes.length < 2)) return () => undefined;
+  const isolation = new ScopeIsolation(project.scopes, project.packages, resolver);
+  for (const source of candidates) {
+    for (const imported of ts.preProcessFile(source.text, true, true).importedFiles) isolation.observe(source.absolutePath, imported.fileName);
+  }
+  return (absolutePath) => isolation.ownCatalog(absolutePath);
+}
+
 /** 진입점과 정적 import/require 의존성만 고른다. 제외된 파일을 실행하거나 디스크에서 다시 읽지 않는다. */
 function persistenceSourceClosure(candidates: readonly SourceInput[], entries: ReadonlySet<string>, resolver: ModuleResolver): SourceInput[] {
   const byPath = new Map(candidates.map(source => [source.absolutePath, source]));
@@ -110,8 +144,10 @@ function persistenceSourceClosure(candidates: readonly SourceInput[], entries: R
     if (source === undefined) continue;
     selected.add(path);
     for (const imported of ts.preProcessFile(source.text, true, true).importedFiles) {
-      const dependency = resolver.resolve(imported.fileName, path);
-      if (dependency !== undefined && !selected.has(dependency)) pending.push(dependency);
+      // 런타임이 글자 그대로 여는 `.js`와 TypeScript가 바꿔 찾는 `.ts`가 함께 있으면 둘 다 따라간다(재검토 6차 H11).
+      for (const dependency of resolver.resolveCandidates(imported.fileName, path)) {
+        if (!selected.has(dependency)) pending.push(dependency);
+      }
     }
   }
   return candidates.filter(source => selected.has(source.absolutePath));
@@ -132,6 +168,8 @@ interface UsageStage {
   readonly provenance: ClientProvenance;
   /** 스키마 이름 표. `'non-relational'`이면 delegate 접근을 사실로 내지 않는다. */
   readonly catalog: PrismaCatalog | undefined | 'non-relational';
+  /** 파일(절대 경로)이 속한 패키지의 스키마 이름 표다. 좁힐 근거가 없으면 undefined다. */
+  readonly ownCatalogOf: (absolutePath: string) => PrismaCatalog | 'unread' | undefined;
 }
 
 /** 사용 스캔 결과를 넣는 곳이다. */
@@ -252,7 +290,7 @@ function parseSources(sources: readonly SourceInput[], usage: UsageStage, counts
     gated ||= entry.orm.isOrmModule;
     usage.provenance.observe(module);
     if (gated) entry.retain(module);
-    else entry.usage = recordUsage(module, usage.provenance, usage.catalog, { knowledge: usage.provenance.guesses });
+    else entry.usage = recordUsage(module, usage.provenance, usage.catalog, { knowledge: usage.provenance.guesses, ownCatalog: usage.ownCatalogOf(source.absolutePath) });
     entries[index] = entry;
   }
   return entries.filter((entry) => entry !== undefined);
@@ -341,7 +379,7 @@ function scanEntries(entries: readonly SourceEntry[], usage: UsageStage, consume
     const recorded = entry.usage;
     const record = recorded !== undefined && nodes === undefined && usage.provenance.knowledge.unchanged(recorded.reads)
       ? recorded
-      : recordUsage(entry.load(), usage.provenance, usage.catalog, { preconsumed: nodes });
+      : recordUsage(entry.load(), usage.provenance, usage.catalog, { preconsumed: nodes, ownCatalog: usage.ownCatalogOf(entry.absolutePath) });
     commitUsage(record, output.sink, output.counts);
     consumed.delete(entry.absolutePath);
     entry.release();
@@ -349,13 +387,34 @@ function scanEntries(entries: readonly SourceEntry[], usage: UsageStage, consume
 }
 
 /**
- * datasource가 관계형인지 본다. MongoDB 스키마는 SQL 관계가 아니다.
+ * 관계형 Prisma 스키마가 하나라도 있을 수 있는지 본다. MongoDB 스키마는 SQL 관계가 아니다. 판정은 스키마(루트)마다 한다:
+ * 관계형과 MongoDB 스키마가 함께 있으면 관계형 스키마의 사실은 그대로 내고 MongoDB 쪽만 뺀다.
  *
- * @param catalog 이름 표
+ * 제 스키마를 가리켰지만 읽지 못한 패키지가 있으면 그 스키마가 SQL일 수 있다. 예전에는 읽은 스키마가 모두 MongoDB이면 프로젝트
+ * 전체의 delegate 접근을 건너뛰어, 설정을 풀지 못한 PostgreSQL 패키지의 `db.order.findMany()`가 사실 없이 사라졌다(재검토 6차
+ * H10). 읽은 MongoDB 스키마의 모델은 이름 표가 따로 걸러 여전히 내지 않는다.
+ *
+ * @param project Prisma 입력
  * @returns 관계형이면 true(스키마가 없으면 true — 원시 SQL은 여전히 읽는다)
  */
-function isRelational(catalog: PrismaCatalog | undefined): boolean {
-  return catalog === undefined || !catalog.providers.includes('mongodb');
+function isRelational(project: PrismaProject): boolean {
+  const { catalog } = project;
+  if (catalog === undefined || catalog.schemas.relational > 0 || catalog.schemas.nonRelational === 0) return true;
+  return project.scopes.some((scope) => scope.catalog === undefined);
+}
+
+/**
+ * 이름 표에서 SQL 관계만 남긴다. 스키마를 하나만 읽었으면 합친 표는 그 스키마의 표 그대로라서, 그 하나가 MongoDB이면 모델이
+ * 관계형처럼 들어 있다. 읽지 못한 패키지 때문에 delegate 접근을 계속 볼 때(재검토 6차 H10) 그 모델을 SQL 사실로 내지 않도록
+ * 모델을 비우고 delegate 이름을 비관계형 쪽으로 옮긴다. 관계형 스키마가 하나라도 있으면 이미 그렇게 합쳐져 있어 그대로 돌려준다.
+ *
+ * @param catalog 합친 이름 표
+ * @returns SQL 관계만 담은 이름 표
+ */
+function sqlCatalog(catalog: PrismaCatalog | undefined): PrismaCatalog | undefined {
+  if (catalog === undefined || catalog.schemas.relational > 0 || catalog.schemas.nonRelational === 0) return catalog;
+  const nonRelationalDelegates = new Set([...catalog.nonRelationalDelegates, ...catalog.delegates.keys()]);
+  return { ...catalog, models: [], joinTables: [], delegates: new Map(), nonRelationalDelegates };
 }
 
 /**
@@ -479,7 +538,7 @@ function prismaLimitations({ project, relational }: LimitationInput): string[] {
     result.push('prisma-schema-not-found: Prisma is a dependency but no schema was found at the configured or default locations; Prisma models are not emitted');
   }
   if (location.unresolvedConfigs > 0) {
-    result.push(`unresolved-prisma-config: ${location.unresolvedConfigs} prisma.config file(s) set schema to a value that is not a string literal; their schemas were not read`);
+    result.push(`unresolved-prisma-config: ${location.unresolvedConfigs} prisma.config file(s) do not give schema as a string literal tsograph can prove (a computed value, a wrapper other than defineConfig from prisma/config, or a config object changed after it is declared); their schemas were not read`);
   }
   if (location.missingSchemas > 0) {
     result.push(`missing-prisma-schemas: ${location.missingSchemas} configured Prisma schema path(s) do not exist`);
@@ -489,6 +548,8 @@ function prismaLimitations({ project, relational }: LimitationInput): string[] {
   }
   if (!relational) {
     result.push('non-relational-stores: the Prisma datasource provider is mongodb; collections are outside the relation join and are not emitted');
+  } else if (catalog !== undefined && catalog.schemas.nonRelational > 0) {
+    result.push(`non-relational-stores: ${catalog.schemas.nonRelational} of ${catalog.schemas.relational + catalog.schemas.nonRelational} Prisma schema(s) use the mongodb datasource provider; their collections are outside the relation join and are not emitted`);
   }
   if (catalog !== undefined && naming.unverifiedReason !== undefined) {
     const dynamic = catalog.counts.dynamicTables + catalog.counts.dynamicJoinTables;
@@ -505,7 +566,7 @@ function prismaLimitations({ project, relational }: LimitationInput): string[] {
     result.push(`unresolved-generator-outputs: ${counts.generatorOutputsContainingProject} Prisma generator output(s) resolve to the project root or one of its ancestors; they were not excluded from the source scan and imports of those clients are not traced`);
   }
   if (counts.unresolvedTypedSql > 0) {
-    result.push(`unresolved-typed-sql: ${counts.unresolvedTypedSql} prisma.config typedSql path(s) are not string literals; TypedSQL files there were not read`);
+    result.push(`unresolved-typed-sql: ${counts.unresolvedTypedSql} prisma.config typedSql path(s) are not string literals tsograph can prove (a computed value, or a typedSql object changed after it is declared); TypedSQL files there were not read`);
   }
   return result;
 }

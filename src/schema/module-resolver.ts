@@ -48,6 +48,9 @@ type RealLocation = 'inside' | 'outside' | 'unknown';
  */
 const keepFileName = (fileName: string): string => fileName;
 
+/** Node가 적힌 파일을 그대로 여는 상대 지정자(`./x.js`·`../x.cjs`·`./x.mjs`)다. */
+const RUNTIME_SCRIPT_SPECIFIER = /^\.\.?\/.*\.[cm]?js$/;
+
 /** 프로젝트 안 모듈 해석기다. */
 export class ModuleResolver {
   private readonly ownership: ReturnType<typeof sourceConfigPlan> | undefined;
@@ -114,6 +117,41 @@ export class ModuleResolver {
     const resolved = this.resolveUncached(specifier, importer);
     this.resolutionCache.set(key, resolved);
     return resolved;
+  }
+
+  /**
+   * 지정자가 가리킬 수 있는 스캔한 소스를 모두 준다. 첫 항목은 {@link resolve}의 결과(TypeScript 해석)다.
+   *
+   * `.js`·`.cjs`·`.mjs`로 끝나는 상대 지정자는 Node가 적힌 파일을 그대로 열지만, TypeScript 해석은 옆의 `.ts`를 먼저 고른다.
+   * 두 파일이 함께 있으면 어느 쪽이 도는지는 실행 방식에 달렸으므로 둘 다 후보다. 예전에는 `require('./bridge.js')`를 옆의
+   * `bridge.ts`에만 이어, 실제로 도는 `bridge.js`가 다시 내보내는 파일이 import 그래프에서 빠졌다(재검토 6차 H11).
+   *
+   * @param specifier import 지정자
+   * @param importer 가져오는 파일 절대 경로
+   * @returns 소스 파일 절대 경로 목록(프로젝트 소스가 아니면 비어 있다)
+   */
+  resolveCandidates(specifier: string, importer: string): string[] {
+    const resolved = this.resolve(specifier, importer);
+    const candidates = resolved === undefined ? [] : [resolved];
+    if (!RUNTIME_SCRIPT_SPECIFIER.test(specifier)) return candidates;
+    const literal = this.literalFile(resolve(dirname(importer), specifier), importer);
+    if (literal !== undefined && literal !== 'unscanned' && literal !== resolved) candidates.push(literal);
+    return candidates;
+  }
+
+  /**
+   * 런타임이 글자 그대로 여는 경로(패키지 `exports`의 대상)에 있는 파일을 본다. TypeScript 해석은 `./src/list.js`를 옆의
+   * `list.ts`로 바꿔 찾지만 Node는 적힌 파일을 그대로 연다. 그래서 적힌 파일이 디스크에 있으면 확장자를 바꾼 이웃이 아니라 그
+   * 파일이 진입점이다(재검토 5차 H11).
+   *
+   * @param path 절대 경로
+   * @param importer 가져오는 파일 절대 경로
+   * @returns 스캔한 소스면 그 경로, 디스크에 있지만 따라갈 수 없는 파일이면 `'unscanned'`, 그 경로에 파일이 없으면 undefined
+   */
+  literalFile(path: string, importer: string): string | 'unscanned' | undefined {
+    if (this.kindOf(path) !== 'file') return undefined;
+    if (!this.sourceFiles.has(path) || this.ownership?.blocked(importer) === true) return 'unscanned';
+    return this.ownership !== undefined && (this.ownership.blocked(path) || !this.ownership.compatible(importer, path)) ? 'unscanned' : path;
   }
 
   /**
