@@ -363,4 +363,56 @@ test('동적 모듈의 module이 가리키는 클래스는 const 별칭까지 �
     assert.deepEqual(factLines(document), [], body);
     assert.equal(limitationsWith(document, unresolved).length, 1, body);
   }
+  // 재검토 3차 H6: return이 여럿이어도 모두 같은 `module`이면 그 모듈이다(실제 Nest 11: `/b/x`). 예전에는 return이 둘 이상이면 읽지 않고
+  // `Feature`의 `/a/x`를 냈다.
+  for (const body of [
+    'if (flag) return { module: Actual }; return { module: Actual };',
+    'const target = Actual; if (flag) { return { module: target }; } return { module: Actual };',
+    'switch (String(flag)) { case "true": return { module: Actual }; default: return { module: Actual }; }',
+  ]) assert.deepEqual(factLines(await scanNest(project(body, 'declare const flag: boolean;'))), ['GET root /b/x optional #0 ci'], body);
+  assert.deepEqual(factLines(await scanNest(project('if (flag) return { module: Feature }; return { module: Feature };', 'declare const flag: boolean;'))), ['GET root /a/x optional #0 ci']);
+  // 갈래마다 메타데이터가 다르면 바탕 모듈의 컨트롤러만 내고 그 모듈의 목록은 불완전하다고 알린다.
+  const differing = await scanNest(project('if (flag) return { module: Actual, controllers: [] }; return { module: Actual };', 'declare const flag: boolean;'));
+  assert.deepEqual(factLines(differing), ['GET root /b/x optional #0 ci']);
+  assert.equal(limitationsWith(differing, 'route-coverage: ').length > 0, true);
+  // 갈래가 서로 다른 모듈을 가리키거나 하나라도 풀지 못하면, 또는 return이 없으면 어느 쪽도 확정하지 않는다.
+  for (const body of [
+    'if (flag) return { module: Feature }; return { module: Actual };',
+    'if (flag) return { module: Actual }; return build();',
+    'if (flag) return; return { module: Actual };',
+    "throw new Error('unsupported');",
+  ]) {
+    const document = await scanNest(project(body, 'declare const flag: boolean;\ndeclare function build(): any;'));
+    assert.deepEqual(factLines(document), [], body);
+    assert.equal(limitationsWith(document, unresolved).length, 1, body);
+  }
+});
+
+test('조건부로만 불리는 클로저가 도우미에 넘긴 앱의 Nest 설정은 여러 단계를 거쳐도 확정하지 않는다', async () => {
+  // PR #64 재검토 3차 H5: `function apply(a) { a.setGlobalPrefix('api'); } const cfg = () => apply(app); if (false) cfg();`는 실제
+  // `/a/x`인데, 앱을 넘기는 자리의 문장만 보고 `/api/a/x`를 확정했다.
+  const controllers = {
+    'src/a.controller.ts': "import { Controller, Get } from '@nestjs/common';\n@Controller('a')\nexport class AController {\n  @Get('x')\n  x() { return 'a'; }\n}\n",
+    'src/modules.ts': "import { Module } from '@nestjs/common';\nimport { AController } from './a.controller.js';\n@Module({ controllers: [AController] })\nexport class First {}\n",
+  };
+  const helpers = ['type App = { setGlobalPrefix(prefix: string): void };', "function apply(a: App) { a.setGlobalPrefix('api'); }", 'function relay(a: App) { apply(a); }'];
+  const main = (lines: readonly string[]): string => ["import { NestFactory } from '@nestjs/core';", "import { First } from './modules.js';", 'declare const flag: boolean;', ...helpers, ...lines.filter((line) => line.startsWith('let held')), 'export async function bootstrap() {', '  const app = await NestFactory.create(First);', ...lines.filter((line) => !line.startsWith('let held')).map((line) => `  ${line}`), '}', ''].join('\n');
+  const unproven = 'NestJS setGlobalPrefix()/enableVersioning() call(s) could not be tied';
+  for (const lines of [
+    ['const cfg = () => apply(app);', 'if (false) cfg();'],
+    ['const cfg = () => apply(app);', 'if (flag) cfg();'],
+    ['const cfg = () => relay(app);', 'if (flag) cfg();'],
+    ['const cfg = () => apply(app);'],
+    ['const cfg = () => { const alias = app; relay(alias); };', 'flag && cfg();'],
+    ['let held: App;', 'const cfg = () => { held = app; };', 'if (flag) cfg();', "held.setGlobalPrefix('api');"],
+    ['let held: App;', 'const cfg = () => { held = app; relay(held); };', 'if (flag) cfg();'],
+  ]) {
+    const document = await scanNest({ ...controllers, 'src/main.ts': main(lines) });
+    assert.deepEqual(factLines(document), ['GET base /a/x optional #0 ci'], lines.join(' '));
+    assert.equal(limitationsWith(document, 'unresolved-route-prefix: ').filter((entry) => entry.text.includes(unproven)).length, 1, lines.join(' '));
+  }
+  // 조건 없이 한 번 부르는 클로저와 직접 부르는 도우미는 여러 단계를 거쳐도 그대로 읽는다.
+  for (const lines of [['const cfg = () => apply(app);', 'cfg();'], ['const cfg = () => relay(app);', 'cfg();'], ['relay(app);'], ['let held: App;', 'held = app;', 'relay(held);']]) {
+    assert.deepEqual(factLines(await scanNest({ ...controllers, 'src/main.ts': main(lines) })), ['GET root /api/a/x optional #0 ci'], lines.join(' '));
+  }
 });

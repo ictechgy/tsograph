@@ -297,15 +297,17 @@ function dynamicModule(scan: NestScan, call: ts.CallExpression, registry: Module
   const key: ModuleKey = method ?? call;
   if (registry.get(key) !== undefined) return key;
   const returned = method === undefined ? undefined : returnedExpressions(method);
-  const metadata = returned?.length === 1 ? returned[0] : undefined;
-  const base = metadata === undefined ? owner : dynamicModuleBase(scan, metadata, owner);
   // `module`이 가리키는 클래스를 정하지 못하면 어느 모듈의 컨트롤러가 붙는지 모른다. 예전에는 정적 메서드를 가진 클래스로 대신해,
   // `const target = Actual; return { module: target };`에서 실제 `/b/x` 대신 `Feature`의 `/a/x`를 냈다(재검토 2차 H6).
+  // 메서드를 이 클래스에서 찾지 못하면(상속한 `forRoot()` 등) 관례대로 그 클래스의 동적 모듈로 보고 목록만 불완전하다고 센다.
+  // 메서드가 있는데 값 없는 return이 섞였거나 본문이 없으면 무엇을 돌려주는지 모른다.
+  const base = method === undefined ? owner : returned === undefined ? undefined : commonModuleBase(scan, returned, owner);
   if (base === undefined) return 'unknown';
   const module = registry.create(key, base);
   // 순환 import(`forwardRef`)는 위에서 등록한 모듈을 다시 만나 멈춘다.
   const decorator = moduleDecoratorArgument(scan, base);
   if (decorator !== undefined) readMetadata(scan, module, decorator.expression, registry, depth + 1);
+  const metadata = returned === undefined ? undefined : sameMetadata(returned);
   if (metadata === undefined) {
     module.unresolvedControllerLists += 1;
     module.unresolvedImportLists += 1;
@@ -313,6 +315,37 @@ function dynamicModule(scan: NestScan, call: ts.CallExpression, registry: Module
     readMetadata(scan, module, metadata, registry, depth + 1);
   }
   return key;
+}
+
+/**
+ * 메서드의 모든 return이 가리키는 바탕 클래스가 하나면 그 클래스다. return이 여럿이어도 모두 같은 `module`이면 그 모듈이다
+ * (`if (flag) return { module: Actual }; return { module: Actual };`). 예전에는 return이 둘 이상이면 읽지 않고 정적 메서드를 가진
+ * 클래스로 대신해, 실제 `/b/x` 대신 `Feature`의 `/a/x`를 냈다(재검토 3차 H6). return이 없거나, 하나라도 풀지 못하거나, 서로 다른
+ * 클래스를 가리키면 추측하지 않는다.
+ *
+ * @param scan 문맥
+ * @param returned 반환 식 목록
+ * @param owner 정적 메서드를 가진 클래스
+ * @returns 바탕 클래스, 하나로 정하지 못하면 undefined
+ */
+function commonModuleBase(scan: NestScan, returned: readonly ts.Expression[], owner: ts.ClassDeclaration): ts.ClassDeclaration | undefined {
+  const bases = new Set(returned.map((expression) => dynamicModuleBase(scan, expression, owner)));
+  const [only] = bases;
+  return bases.size === 1 ? only : undefined;
+}
+
+/**
+ * 모든 return이 같은 메타데이터를 돌려주면 그 식이다(return 하나, 또는 글자가 같은 식 여럿). 갈래마다 다른 메타데이터는 어느 쪽이
+ * 실행되는지 몰라 읽지 않는다 — 호출자가 그 모듈의 컨트롤러·import 목록을 불완전하다고 센다.
+ *
+ * @param returned 반환 식 목록
+ * @returns 메타데이터 식, 하나로 정하지 못하면 undefined
+ */
+function sameMetadata(returned: readonly ts.Expression[]): ts.Expression | undefined {
+  const [first, ...rest] = returned;
+  if (first === undefined) return undefined;
+  const text = first.getText();
+  return rest.every((expression) => expression.getText() === text) ? first : undefined;
 }
 
 /**

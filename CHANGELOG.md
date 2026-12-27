@@ -66,6 +66,15 @@
   `a.register(p, { prefix: '/v1' }); await a.ready()`를 하면 실제 경로는 `/v1/x`인데 `/x`를 냈다. `fp()`는 인자를 다 평가한 뒤에
   쓰므로 늦은 쓰기의 때를 쓰는 식의 끝으로 잡는다: 그 식 안의 등록·`mount(app, routes)`·`await`는 모두 쓰기보다 앞이고, 쓰는 식이
   직접 받는 대상(`fp(routes)`의 `routes`, `routes[key] = true`의 `routes`)만 넘긴 것이 아니다.
+- routes(NestJS): 조건부로만 불리는 클로저가 도우미에 넘긴 앱의 설정을 확정하던 문제를 고쳤다(재검토 3차 H5).
+  `function apply(a) { a.setGlobalPrefix('api'); } const cfg = () => apply(app); if (false) cfg();`는 실제 `/a/x`인데 `/api/a/x`를
+  냈다. 앱을 넘기는 자리(호출 인자, 바깥 변수 대입, `.then()` 콜백)가 그 앱을 만든 실행에서 조건 없이 실행되는지를 설정 호출과 같은
+  규칙으로 따져, 아니면 그 뒤의 흐름 전체를 조건부로 둔다(`pathAnchor: "base"`와 `unresolved-route-prefix:`).
+- routes(NestJS): `return`이 둘 이상인 동적 모듈 메서드를 읽지 않고 정적 메서드를 가진 클래스로 대신하던 문제를 고쳤다(재검토 3차
+  H6). `static register() { if (flag) return { module: Actual }; return { module: Actual }; }`는 실제 `/b/x`인데 `Feature`의
+  `/a/x`를 냈다. 모든 `return`의 `module`이 같은 클래스면 그 클래스를 바탕으로 삼고, 갈래가 서로 다른 클래스를 가리키거나 하나라도
+  풀지 못하거나 값 없는 `return`이 섞이면 어느 쪽도 내지 않고 `route-coverage:`로 알린다. 갈래마다 메타데이터가 다르면 바탕 모듈의
+  컨트롤러만 내고 목록이 불완전하다고 센다.
 - routes(Fastify): 뒤늦은 skip-override 쓰기의 순서를 두 군데에서 잘못 확정하던 문제를 고쳤다(재검토 2차 H4).
   `app.register(routes, { prefix: '/v1' }); fp(routes, { name: (await app.ready(), 'late') })`는 `fp()`가 인자를 다 평가한 뒤에
   쓰므로 실제 경로가 `/v1/x`인데, `await`가 쓰는 식 안에 있어 늦은 쓰기로 보지 않고 `/x`를 냈다. 다른 모듈의 도우미에

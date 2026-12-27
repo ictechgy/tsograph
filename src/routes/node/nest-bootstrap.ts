@@ -329,7 +329,10 @@ function appFlows(scan: NestScan, records: readonly AppRecord[], identifiers: Re
     flows.set(symbol, flow);
     pending.push(symbol);
   };
-  const context: FlowContext = { scan, identifiers, add };
+  // 앱을 넘기는 자리(호출 인자, 바깥 변수 대입)가 조건부로만 불리는 클로저 안이면 그 뒤의 흐름도 조건부다. 예전에는 넘기는 자리의
+  // 문장만 보고 `const cfg = () => apply(app); if (false) cfg();`의 `apply` 안 설정을 확정했다(재검토 3차 H5).
+  const runs = (site: ts.Node, value: ts.Expression, index: number): boolean => runsWithApp(scan, identifiers, site, value, records[index]!.create, 0);
+  const context: FlowContext = { scan, identifiers, add, runs };
   records.forEach((record, index) => flowFromExpression(context, record.create, index, false, 0));
   // 한 변수가 서로 다른 앱 생성 결과를 직접 담으면(`app = create(A); … app = create(B)`) 어느 앱의 설정인지 가릴 수 없다.
   for (const flow of flows.values()) {
@@ -347,6 +350,8 @@ interface FlowContext {
   readonly identifiers: ReadonlyMap<string, readonly ts.Identifier[]>;
   /** 심볼이 앱을 담을 수 있다고 기록한다(uncertain이면 그 흐름은 조건부·모호하다) */
   readonly add: (symbol: ts.Symbol | undefined, index: number, uncertain: boolean) => void;
+  /** 앱 값을 넘기는 자리가 그 앱을 만든 실행에서 조건 없이 실행된다고 증명되는지 본다({@link runsWithApp}) */
+  readonly runs: (site: ts.Node, value: ts.Expression, index: number) => boolean;
 }
 
 /**
@@ -369,11 +374,11 @@ function flowFromExpression(context: FlowContext, expression: ts.Expression, ind
   if (ts.isVariableDeclaration(parent) && parent.initializer === child && ts.isIdentifier(parent.name)) {
     context.add(variableSymbol(context.scan, parent.name), index, uncertain);
   } else if (ts.isBinaryExpression(parent) && parent.operatorToken.kind === ts.SyntaxKind.EqualsToken && parent.right === child && ts.isIdentifier(unwrap(parent.left))) {
-    context.add(variableSymbol(context.scan, unwrap(parent.left) as ts.Identifier), index, uncertain || isConditionalSite(parent));
+    context.add(variableSymbol(context.scan, unwrap(parent.left) as ts.Identifier), index, uncertain || isConditionalSite(parent) || !context.runs(parent, expression, index));
   } else if (ts.isCallExpression(parent) && parent.arguments.includes(child as ts.Expression)) {
-    flowIntoParameter(context, parent, parent.arguments.indexOf(child as ts.Expression), index, uncertain);
+    flowIntoParameter(context, parent, parent.arguments.indexOf(child as ts.Expression), index, uncertain || !context.runs(parent, expression, index));
   } else if (ts.isPropertyAccessExpression(parent) && parent.expression === child && parent.name.text === 'then' && ts.isCallExpression(parent.parent) && parent.parent.expression === parent) {
-    flowIntoCallback(context, parent.parent.arguments[0], index, uncertain);
+    flowIntoCallback(context, parent.parent.arguments[0], index, uncertain || isConditionalSite(parent.parent) || !context.runs(parent.parent, expression, index));
   } else if (ts.isReturnStatement(parent) || (ts.isArrowFunction(parent) && parent.body === child)) {
     flowFromFunctionResult(context, enclosingFunctionOf(parent), index, uncertain, depth);
   }
