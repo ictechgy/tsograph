@@ -74,7 +74,8 @@ method를 쓰지 않은 호출에 적용되므로, 소스가 `defaults`를 `meth
 `__proto__: 값`이 있는 옵션 객체는 `method`를 물려받을 수 있어 역시 모르는 설정이다. 다시 대입한 함수 선언
 (`request = other`)은 래퍼로 따라가지 않고, `require('axios')`는 `require`가 매개변수·반복문 변수·지역 선언이
 아닌 자리에서만 패키지 가져오기다(`const require = createRequire(…)`는 `createRequire`가 `module`·`node:module`에서
-온 것일 때만 로더다). 추가 문장·인자 변환·default/rest가 있는
+온 것일 때만 로더다. 함수 본문의 `var require`는 그 함수의 매개변수 기본값 식에 있는 `require`를 가리지 않는다 —
+기본값은 본문과 다른 스코프에서 평가된다). 추가 문장·인자 변환·default/rest가 있는
 래퍼, 클래스 메서드, URL/Request 객체, 계산된 메서드,
 런타임 설정, ky prefix+baseUrl 동시 사용, 전역 fetch 교체는 증명 범위 밖이다. 0건이어도 coverage 한계가 남는다.
 건너뛴 프로젝트 소스, 해석하지 못한 `tsconfig.json`/`jsconfig.json`(기본 compiler 옵션을 써서 경로 별칭이 풀리지
@@ -376,7 +377,8 @@ Next.js route 파일은 TypeScript 파서로 읽기만 하고, Node 백엔드는
 ### 설정과 limitation
 
 `next.config.*`는 정적으로 읽는다: `export default`·`module.exports`·`export =`를 `const` 바인딩,
-`satisfies`/`as`, 따라갈 수 있는 전개까지 따라간다. 재할당·속성 변경(`const` 별칭을 거친 변경,
+`satisfies`/`as`, 따라갈 수 있는 전개까지 따라간다. 재할당·속성 변경(파일 어디서든 — 중첩 블록·함수 안 포함 — 선언한
+별칭이나 `const { images } = config`처럼 꺼낸 일부를 거친 변경,
 `({ basePath: alias.basePath } = …)` 같은 구조 분해 대입의 대상, `delete`, 반복문이 값을 넣는 대상 포함)·`Object.assign`
 대상이 된 이름은 따라가지 않고, 내보낸 뒤에 쓴 키(`module.exports.basePath = …`, `module['exports'].basePath = …`,
 `exports.basePath = …`, `const cfg = module.exports; cfg.basePath = …` 같은 별칭을 거친 쓰기)는 모르는 값이다.

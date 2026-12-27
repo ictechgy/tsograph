@@ -37,7 +37,7 @@ export function indexModuleBindings(sourceFile: ts.SourceFile): ModuleBindings {
       }
     }
   }
-  return { sourceFile, constants, mutated: withAliasedMutations(collectMutatedNames(sourceFile), constants) };
+  return { sourceFile, constants, mutated: withAliasedMutations(collectMutatedNames(sourceFile), collectAliasEdges(sourceFile)) };
 }
 
 /**
@@ -45,20 +45,58 @@ export function indexModuleBindings(sourceFile: ts.SourceFile): ModuleBindings {
  * 변경된 이름이어서 `c`의 초기값을 그대로 읽었다.
  *
  * @param mutated 변경된 이름(갱신된다)
- * @param constants 최상위 const 초기값
+ * @param aliases 별칭 이름 → 그 별칭이 가리키는 객체의 뿌리 이름
  * @returns 별칭의 원래 이름까지 더한 집합
  */
-function withAliasedMutations(mutated: Set<string>, constants: ReadonlyMap<string, ts.Expression>): Set<string> {
+function withAliasedMutations(mutated: Set<string>, aliases: readonly (readonly [string, string])[]): Set<string> {
   for (let grew = true; grew; ) {
     grew = false;
-    for (const [name, initializer] of constants) {
-      const target = unwrapExpression(initializer);
-      if (!mutated.has(name) || !ts.isIdentifier(target) || mutated.has(target.text)) continue;
-      mutated.add(target.text);
+    for (const [name, target] of aliases) {
+      if (!mutated.has(name) || mutated.has(target)) continue;
+      mutated.add(target);
       grew = true;
     }
   }
   return mutated;
+}
+
+/**
+ * 파일 어디서든(중첩 블록·함수 안 포함) 다른 이름의 객체를 옮겨 담는 자리를 모은다: 변수 선언(`const alias = config`,
+ * `const part = config.images`, `const { images } = config`)과 단순 대입(`alias = config`)이다. 스코프를 따지지 않고 이름으로만
+ * 잇는다 — 같은 이름의 다른 변수까지 이어져도 "바뀔 수 있음"이 늘 뿐이다. 예전에는 최상위 `const`만 보아
+ * `if (true) { const alias = config; ({ basePath: alias.basePath } = …) }`의 쓰기가 `config`에 닿지 않았다(재검토 3차 M2).
+ *
+ * @param sourceFile 파싱한 파일
+ * @returns (별칭 이름, 원본 뿌리 이름) 목록
+ */
+function collectAliasEdges(sourceFile: ts.SourceFile): [string, string][] {
+  const edges: [string, string][] = [];
+  const add = (names: readonly string[], source: ts.Expression | undefined): void => {
+    const root = source === undefined ? undefined : rootName(unwrapExpression(source));
+    if (root !== undefined) for (const name of names) if (name !== root) edges.push([name, root]);
+  };
+  const visit = (node: ts.Node): void => {
+    if (ts.isVariableDeclaration(node)) add(boundNames(node.name), node.initializer);
+    else if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
+      // 이름에 담는 대입만 별칭이다. `module.exports = config` 같은 속성 대입은 내보낸 뒤의 키별 쓰기 규칙이 따로 본다.
+      const left = unwrapExpression(node.left);
+      if (ts.isIdentifier(left)) add([left.text], node.right);
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sourceFile);
+  return edges;
+}
+
+/**
+ * 바인딩 이름(식별자 또는 구조 분해 패턴)이 선언하는 이름들이다.
+ *
+ * @param name 바인딩 이름
+ * @returns 선언하는 이름 목록
+ */
+function boundNames(name: ts.BindingName): string[] {
+  if (ts.isIdentifier(name)) return [name.text];
+  return name.elements.flatMap((element) => (ts.isOmittedExpression(element) ? [] : boundNames(element.name)));
 }
 
 /**

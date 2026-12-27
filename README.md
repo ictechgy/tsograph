@@ -81,7 +81,8 @@ string URL may carry a config object, so its method is `methodDynamic`; an optio
 reassigned (`request = other`) is not followed as a wrapper, and `require('axios')` is a package
 import only where `require` is not a parameter, loop variable or local declaration
 (`const require = createRequire(…)` counts as the loader only when `createRequire` comes from
-`module`/`node:module`). Wrappers with additional
+`module`/`node:module`; a `var require` in a function body does not shadow `require` in that function's
+parameter default expressions, which are evaluated in their own scope). Wrappers with additional
 statements, rewritten/default/rest arguments, class methods, URL/Request
 objects, computed method access, runtime configuration, ky prefix+baseUrl combinations and global
 fetch replacement are outside the proven scope. The coverage limitation remains even for zero calls.
@@ -503,7 +504,8 @@ bundled docs under `dist/docs/`), not guessed.
 
 `next.config.*` is read statically: `export default`, `module.exports`, or `export =`,
 followed through `const` bindings, `satisfies`/`as`, and resolvable spreads. Names that are
-reassigned, mutated (also through a `const` alias, as a target of a destructuring assignment such as
+reassigned, mutated (also through an alias declared anywhere in the file — a nested block or function
+included — or a part taken out of it such as `const { images } = config`, as a target of a destructuring assignment such as
 `({ basePath: alias.basePath } = …)`, by `delete`, or as a loop target), or passed to `Object.assign`
 are not followed, and a key written after the export (`module.exports.basePath = …`,
 `module['exports'].basePath = …`, `exports.basePath = …`, or through an alias such as

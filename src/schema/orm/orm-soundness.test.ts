@@ -407,6 +407,17 @@ test('TypeORM·Sequelize: 다시 대입해 읽지 못한 옵션 변수로 entity
     ['const first = process.env.DATABASE_URL!;', 'const uri = first;', 'const sequelize = new Sequelize(uri);'],
     ['function connect(uri: string) { return new Sequelize(uri); }', 'const sequelize = connect(process.env.DATABASE_URL!);'],
   ]) assert.deepEqual(sequelize(construct), ['Pets'], construct.join(' '));
+  // 재검토 3차 M6: `: string` 변수도 `any` 값을 다시 대입하면 옵션 객체일 수 있다(실제 Sequelize 6: `Pet`). 예전에는 표기만 보고
+  // 연결 URI로 읽어 기본 복수형 `Pets`를 냈다.
+  for (const construct of [
+    ["let uri: string = process.env.DATABASE_URL ?? 'sqlite::memory:';", `const opts: any = { dialect: 'postgres', define: { freezeTableName: true } };`, 'uri = opts;', 'const sequelize = new Sequelize(uri);'],
+    ["let uri: string = 'sqlite::memory:';", 'declare function load(): any;', 'uri = load();', 'const sequelize = new Sequelize(uri);'],
+    ["let uri: string = 'sqlite::memory:';", `[uri] = [${frozen} as any];`, 'const sequelize = new Sequelize(uri);'],
+    [`function connect(uri: string) { uri = ${frozen} as any; return new Sequelize(uri); }`, "const sequelize = connect('sqlite::memory:');"],
+  ]) assert.deepEqual(sequelize(construct), ['sequelize model Pet dyn'], construct.join(' '));
+  // 문자열로 보이는 값만 다시 대입한 `: string` 변수는 그대로 연결 URI다.
+  assert.deepEqual(sequelize(["let uri: string = 'sqlite::memory:';", 'uri = process.env.DATABASE_URL as string;', 'const sequelize = new Sequelize(uri);']), ['Pets']);
+  assert.deepEqual(sequelize(["let uri: string = 'postgres://localhost';", "uri = uri + '/app';", 'const sequelize = new Sequelize(uri);']), ['Pets']);
   // 다시 쓰는 변수와 타입을 모르는 변수는 옵션 객체일 수 있어 그대로 모름이다.
   assert.deepEqual(sequelize(['let uri: any = process.env.DATABASE_URL as string;', `uri = ${frozen};`, 'const sequelize = new Sequelize(uri);']), ['sequelize model Pet dyn']);
   assert.deepEqual(sequelize(['declare function load(): any;', 'const uri = load();', 'const sequelize = new Sequelize(uri);']), ['sequelize model Pet dyn']);

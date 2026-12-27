@@ -216,6 +216,19 @@ test('구조 분해 대입·delete·반복문 대상으로 바꾼 설정 객체�
     'delete alias.basePath;',
     "({ basePath: config.basePath } = { basePath: '/new' });",
   ]) assert.equal(read(`${config}${write}\nexport default config;`, 'next.config.mjs').unresolvedReason, 'non-literal-export', write);
+  // 재검토 3차 M2: 중첩 블록·함수 안에서 선언한 별칭, 속성·구조 분해로 꺼낸 일부, 대입으로 만든 별칭을 거친 쓰기도 같다.
+  const base = "const config = { basePath: '/old', images: { path: '/img' } };\n";
+  for (const write of [
+    "if (true) { const alias = config; ({ basePath: alias.basePath } = { basePath: '/new' }); }",
+    "{ const alias = config; alias.basePath = '/new'; }",
+    "function tweak() { const alias = config; alias.basePath = '/new'; }\ntweak();",
+    "if (true) { const first = config; { const second = first; delete second.basePath; } }",
+    "let alias;\nalias = config;\nalias.basePath = '/new';",
+    "if (true) { const { images } = config; images.path = '/new'; }",
+    "if (true) { const images = config.images; images.path = '/new'; }",
+  ]) assert.equal(read(`${base}${write}\nexport default config;`, 'next.config.mjs').unresolvedReason, 'non-literal-export', write);
+  // 중첩 블록의 별칭으로 읽기만 하면 그대로 확정한다.
+  assert.equal(valueOf(read(`${base}if (true) { const alias = config; console.log(alias.basePath); }\nexport default config;`, 'next.config.mjs').basePath), '/old');
   // 대입의 오른쪽에서 읽기만 하거나 다른 객체에 쓰는 구조 분해는 설정을 바꾸지 않는다.
   const reads = `${config}const copy = {};\n({ basePath: copy.basePath } = { basePath: alias.basePath });\nexport default config;`;
   assert.equal(valueOf(read(reads, 'next.config.mjs').basePath), '/old');

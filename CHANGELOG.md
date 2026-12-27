@@ -90,6 +90,16 @@
   `opts.schema = { row: actual }; const schema = opts.schema; drizzle(client, { schema })`와, 다시 대입한 하나뿐인 옵션을 옮겨 담은
   `const cfg = opts; drizzle(cfg)`는 실제 `live`인데 export 이름 `row`의 `decoy`를 냈다. 바뀌지 않는 지역 변수는 초기값과 구조
   분해의 원본(`const { schema } = opts`)을 따라가 다시 따지고, 읽지 못하면 dynamic 사실과 `orm-naming-unverified:`로 낸다.
+- routes(client): 함수 본문의 `var require`가 매개변수 기본값 식의 `require`까지 가린다고 보던 문제를 고쳤다(재검토 3차 M1).
+  `function run(p = require('axios').get('/real')) { if (true) { var require = () => ({}); } } run()`은 실제 GET `/real`인데 호출을
+  놓쳤다. 매개변수 기본값은 본문과 다른 스코프에서 평가되므로 끌어올린 `var`는 본문 안의 식별자에만 적용한다.
+- routes(Next.js): `next.config.*`에서 중첩 블록·함수 안에 선언한 별칭을 거친 쓰기를 놓치던 문제를 고쳤다(재검토 3차 M2).
+  `const config = { basePath: '/old' }; if (true) { const alias = config; ({ basePath: alias.basePath } = { basePath: '/new' }); }`는
+  Next가 `/new`를 읽는데 `/old`를 확정했다. 별칭은 파일 어디서든(변수 선언, 이름에 담는 대입, `const { images } = config`·
+  `const images = config.images`처럼 꺼낸 일부) 이름으로 잇는다.
+- schema(Sequelize): `: string`으로 선언한 변수에 `any` 값을 다시 대입해도 연결 URI로 보던 문제를 고쳤다(재검토 3차 M6).
+  `let uri: string = …; const opts: any = { dialect: 'postgres', define: { freezeTableName: true } }; uri = opts; new Sequelize(uri)`는
+  실제 `Pet`인데 기본 복수형 `Pets`를 냈다. `: string` 표기는 다시 대입한 값이 모두 문자열로 보일 때만 믿는다.
 - routes(Fastify): 뒤늦은 skip-override 쓰기의 순서를 두 군데에서 잘못 확정하던 문제를 고쳤다(재검토 2차 H4).
   `app.register(routes, { prefix: '/v1' }); fp(routes, { name: (await app.ready(), 'late') })`는 `fp()`가 인자를 다 평가한 뒤에
   쓰므로 실제 경로가 `/v1/x`인데, `await`가 쓰는 식 안에 있어 늦은 쓰기로 보지 않고 `/x`를 냈다. 다른 모듈의 도우미에

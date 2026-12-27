@@ -169,6 +169,17 @@ test('매개변수·지역 선언으로 가린 require는 패키지 로더로 �
     "if (true) { let require = () => ({ get: (p) => p }); } const a = require('axios'); a.get('/real');",
     "if (true) { var a = require('axios'); } a.get('/real');",
   ]) assert.deepEqual(await scanCalls({ 'src/a.js': `function run() { ${body} }\nrun();\n` }), [['/real', 'GET', 'root']], body);
+  // 매개변수 기본값은 본문과 다른 스코프에서 평가되어 본문의 `var require`를 보지 못한다(재검토 3차 M1: 실제 GET `/real`).
+  // 본문 안의 호출은 그대로 가려진다.
+  const shadow = "if (true) { var require = () => ({ get: (p) => p }); } require('axios').get('/shadowed');";
+  for (const source of [
+    `function run(p = require('axios').get('/real')) { ${shadow} }\nrun();\n`,
+    `const run = (p = require('axios').get('/real')) => { ${shadow} };\nrun();\n`,
+    `class K { run(p = require('axios').get('/real')) { ${shadow} } }\nnew K().run();\n`,
+    `function run({ p = require('axios').get('/real') } = {}) { ${shadow} }\nrun();\n`,
+  ]) assert.deepEqual(await scanCalls({ 'src/a.js': source }), [['/real', 'GET', 'root']], source);
+  // 매개변수 이름이 가린 `require`는 기본값에서도 지역 바인딩이다.
+  assert.deepEqual(await scanCalls({ 'src/a.js': "function run(require, p = require('axios').get('/local')) {}\nrun(() => ({ get: (p) => p }));\n" }), []);
   // `createRequire`는 `module`·`node:module`에서 온 것만 로더를 만든다. 이름만 같은 프로젝트 함수가 만든 `require`는 지역 바인딩이다.
   const fake = ['export {};', 'function createRequire() { return () => ({ get: (p) => p }); }', 'const require = createRequire();', "const a = require('axios');", "a.get('/local');"].join('\n');
   assert.deepEqual(await scanCalls({ 'src/a.js': fake }), []);

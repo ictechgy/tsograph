@@ -768,7 +768,9 @@ function looksLikeString(expression: ts.Expression, evaluator: OrmEvaluator, dep
 }
 
 /**
- * 식별자가 가리키는 변수·매개변수가 문자열임이 선언에서 보이는지 본다. 다시 쓰는 변수는 초기값을 믿지 않는다.
+ * 식별자가 가리키는 변수·매개변수가 문자열임이 선언에서 보이는지 본다. 다시 쓰는 변수는 초기값을 믿지 않는다. `: string` 표기도
+ * 다시 대입한 값이 모두 문자열로 보일 때만 믿는다 — `any` 값은 표기를 거스르지 않고 들어간다:
+ * `let uri: string = …; const opts: any = { … }; uri = opts; new Sequelize(uri)`의 `uri`는 옵션 객체다(재검토 3차 M6).
  *
  * @param identifier 식별자
  * @param evaluator 평가기
@@ -779,10 +781,16 @@ function bindingLooksLikeString(identifier: ts.Identifier, evaluator: OrmEvaluat
   const origin = evaluator.binder.originOf(identifier);
   const declaration = origin.kind === 'declaration' ? origin.declaration : undefined;
   if (declaration === undefined || (!ts.isVariableDeclaration(declaration) && !ts.isParameter(declaration))) return false;
-  if (declaration.type !== undefined) return declaration.type.kind === ts.SyntaxKind.StringKeyword;
-  if (!ts.isVariableDeclaration(declaration) || declaration.initializer === undefined) return false;
   const symbol = evaluator.binder.declaredSymbol(declaration);
-  if (symbol === undefined || evaluator.binder.writes.isReassigned(symbol)) return false;
+  const reassigned = symbol !== undefined && evaluator.binder.writes.isReassigned(symbol);
+  if (declaration.type !== undefined) {
+    if (declaration.type.kind !== ts.SyntaxKind.StringKeyword) return false;
+    if (!reassigned) return true;
+    const writes = evaluator.binder.writes.writes(symbol);
+    return writes !== undefined && writes.plain && writes.assignments.every((assignment) => looksLikeString(assignment.right, evaluator, depth + 1));
+  }
+  if (!ts.isVariableDeclaration(declaration) || declaration.initializer === undefined) return false;
+  if (symbol === undefined || reassigned) return false;
   return looksLikeString(declaration.initializer, evaluator, depth + 1);
 }
 

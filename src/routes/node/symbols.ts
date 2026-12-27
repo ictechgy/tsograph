@@ -241,7 +241,8 @@ type LexicalBinding =
  * @returns 바인딩, 프로젝트가 선언하지 않았으면 undefined
  */
 function nearestBinding(identifier: ts.Node, name: string): LexicalBinding | undefined {
-  for (let node = identifier.parent as ts.Node | undefined; node !== undefined; node = node.parent) {
+  let inner: ts.Node = identifier;
+  for (let node = identifier.parent as ts.Node | undefined; node !== undefined; inner = node, node = node.parent) {
     if (ts.isFunctionLike(node) && node.parameters.some((parameter) => bindsName(parameter.name, name))) return { kind: 'other' };
     if ((ts.isFunctionExpression(node) || ts.isClassExpression(node)) && node.name?.text === name) return { kind: 'other' };
     if (ts.isCatchClause(node) && node.variableDeclaration !== undefined && bindsName(node.variableDeclaration.name, name)) return { kind: 'other' };
@@ -256,7 +257,10 @@ function nearestBinding(identifier: ts.Node, name: string): LexicalBinding | und
     }
     // `var`는 중첩 블록에 있어도 감싼 함수(또는 파일) 전체에서 보인다. 예전에는 블록의 직접 문장만 보아
     // `function run() { if (true) { var require = …; } require('axios'); }`의 `require`를 Node의 로더로 읽었다(재검토 2차 M1).
-    if (ts.isFunctionLike(node) || ts.isSourceFile(node) || ts.isModuleBlock(node) || ts.isClassStaticBlockDeclaration(node)) {
+    // 다만 매개변수 기본값 식은 본문과 다른 스코프에서 평가되어 본문의 `var`를 보지 못한다:
+    // `function run(p = require('axios').get('/real')) { var require = …; }`의 기본값 속 `require`는 바깥의 로더다(재검토 3차 M1).
+    const inParameters = ts.isFunctionLike(node) && inner !== (node as { body?: ts.Node }).body;
+    if (!inParameters && (ts.isFunctionLike(node) || ts.isSourceFile(node) || ts.isModuleBlock(node) || ts.isClassStaticBlockDeclaration(node))) {
       const hoisted = hoistedVarBinding(node, name);
       if (hoisted !== undefined) return hoisted;
     }
