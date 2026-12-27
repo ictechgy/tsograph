@@ -25,7 +25,7 @@
 import ts from 'typescript';
 
 import { createBoundedResolutionHost, resolveProgramModule } from '../../graph/program.ts';
-import { createWriteIndex, initializerReaches, isThisParameter, type WriteIndex } from '../../scan/write-index.ts';
+import { createWriteIndex, isThisParameter, type WriteIndex } from '../../scan/write-index.ts';
 import { resolveHandler } from './handler-ref.ts';
 import type { NodeProject } from './node-project.ts';
 import {
@@ -532,7 +532,7 @@ class RouterInterpreter implements InterpreterContext {
    * @returns 조건부 대상 목록(해당하지 않으면 빈 목록)
    */
   private unreachedInitialTargets(declaration: ts.Declaration, frame: Frame, read: ts.Node): readonly RouterTarget[] {
-    if (!ts.isVariableDeclaration(declaration) || declaration.initializer === undefined || initializerReaches(declaration, read)) return [];
+    if (!ts.isVariableDeclaration(declaration) || declaration.initializer === undefined || this.writes.initializerReaches(declaration, read)) return [];
     const evaluation = frameForDeclaration(this, declaration, frame);
     return evaluation === undefined ? [] : conditionalTargets(this.resolveTargets(declaration.initializer, evaluation));
   }

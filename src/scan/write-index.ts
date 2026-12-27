@@ -49,6 +49,15 @@ export interface WriteIndex {
    */
   soleAssignment(symbol: ts.Symbol, read: ts.Node | undefined): ts.Expression | undefined;
   /**
+   * `var` 선언의 초기값이 읽는 자리에서 이미 실행됐다고 볼 수 있는지 본다. `var`는 함수 전체에서 보이므로 조건 아래 블록의
+   * 초기값(`if (flag) { var s = 'v2'; }`)이나 읽기보다 뒤에 있는 초기값, 초기값보다 먼저 불릴 수 있는 함수(같은 파일에서
+   * 먼저 부르거나, 순환 import로 다른 모듈이 먼저 부르는 내보낸 함수)의 읽기는 읽는 값이 아닐 수 있다. `let`·`const`는 언제나 닿는다.
+   *
+   * @param declaration 초기값이 있는 변수 선언
+   * @param read 읽는 자리(모르면 undefined)
+   */
+  initializerReaches(declaration: ts.VariableDeclaration, read: ts.Node | undefined): boolean;
+  /**
    * 심볼이 가리키는 객체의 자기 속성이 바뀔 수 있는지 본다.
    *
    * @param symbol 객체를 담은 바인딩
@@ -155,10 +164,12 @@ export function createWriteIndex(checker: ts.TypeChecker, sourceFiles: () => Ite
     const key = keyOf(symbol);
     return key === undefined ? undefined : state().mutations.get(key);
   };
+  const order = createModuleOrder(checker);
   return {
     writes,
     isReassigned: (symbol) => writes(symbol) !== undefined || isRedeclared(checker, symbol),
-    soleAssignment: (symbol, read) => soleAssignmentOf(checker, symbol, writes(symbol), read),
+    soleAssignment: (symbol, read) => soleAssignmentOf(checker, symbol, writes(symbol), read, order),
+    initializerReaches: (declaration, read) => initializerReaches(declaration, read, order),
     isMutated: (symbol, property) => {
       const found = mutation(symbol);
       if (found === undefined) return false;
@@ -266,9 +277,10 @@ function isRedeclared(checker: ts.TypeChecker, symbol: ts.Symbol): boolean {
  * @param symbol 심볼
  * @param writes 쓰기 기록
  * @param read 값을 읽는 자리(모르면 undefined)
+ * @param order 모듈 평가 순서
  * @returns 우변 또는 undefined
  */
-function soleAssignmentOf(checker: ts.TypeChecker, symbol: ts.Symbol, writes: SymbolWrites | undefined, read: ts.Node | undefined): ts.Expression | undefined {
+function soleAssignmentOf(checker: ts.TypeChecker, symbol: ts.Symbol, writes: SymbolWrites | undefined, read: ts.Node | undefined, order: ModuleOrder): ts.Expression | undefined {
   if (writes === undefined || writes.count !== 1 || !writes.plain || writes.assignments.length !== 1) return undefined;
   const declaration = symbolKey(checker, symbol);
   if (declaration === undefined || !ts.isVariableDeclaration(declaration) || declaration.initializer !== undefined) return undefined;
@@ -277,7 +289,7 @@ function soleAssignmentOf(checker: ts.TypeChecker, symbol: ts.Symbol, writes: Sy
   if (!ts.isVariableStatement(statement) || !ts.isExpressionStatement(assignment.parent)) return undefined;
   if (assignment.parent.parent !== statement.parent) return undefined;
   if (read !== undefined && !dominatesRead(unconditionalHolder(statement), read)) return undefined;
-  return read === undefined || runsBefore(assignment, read) ? assignment.right : undefined;
+  return read === undefined || runsBefore(assignment, read, order) ? assignment.right : undefined;
 }
 
 /**
@@ -288,9 +300,10 @@ function soleAssignmentOf(checker: ts.TypeChecker, symbol: ts.Symbol, writes: Sy
  *
  * @param declaration 초기값이 있는 변수 선언
  * @param read 읽는 자리(모르면 undefined)
+ * @param order 모듈 평가 순서
  * @returns 초기값을 거쳤다고 볼 수 있으면 true
  */
-export function initializerReaches(declaration: ts.VariableDeclaration, read: ts.Node | undefined): boolean {
+function initializerReaches(declaration: ts.VariableDeclaration, read: ts.Node | undefined, order: ModuleOrder): boolean {
   const list = declaration.parent;
   if (!ts.isVariableDeclarationList(list) || (list.flags & ts.NodeFlags.BlockScoped) !== 0) return true;
   // `for (var i = 0; …)`의 초기값은 그 반복문에 닿으면 실행된다.
@@ -299,7 +312,7 @@ export function initializerReaches(declaration: ts.VariableDeclaration, read: ts
   if (!dominatesRead(block, read)) return false;
   // 읽기가 안쪽 함수에 있어도 그 함수가 초기값보다 먼저 불릴 수 있다(`mount(app); { var part = 'old'; } function mount(a) { … part … }`).
   // 예전에는 다른 함수의 읽기면 초기값을 거쳤다고 보아, 실제 `undefined`인 값을 초기값으로 확정했다(재검토 5차 H2·H9).
-  return runsBefore(declaration, read);
+  return runsBefore(declaration, read, order);
 }
 
 /**
@@ -403,17 +416,19 @@ function dominatesRead(block: ts.Node, read: ts.Node): boolean {
 /**
  * 문장 수준 대입이 읽는 자리보다 먼저 실행된다고 볼 수 있는지 본다.
  *
- * - 다른 파일에서 읽으면 그 모듈의 최상위 문장이 끝난 뒤라고 본다.
+ * - 다른 파일에서 읽으면 그 모듈의 최상위 문장이 끝난 뒤라고 본다. 다만 그 모듈이 대입보다 먼저 불러오는 모듈이 순환 import로
+ *   되돌아오면({@link ModuleOrder.reentersBefore}) 그쪽은 대입 전의 값을 읽을 수 있다.
  * - 같은 함수(또는 모듈 최상위) 안이면 대입이 읽기보다 앞에 있어야 한다.
  * - 읽기가 안쪽 함수에 있으면 그 함수가 대입이 끝나기 전에 불릴 수 없어야 한다({@link mayRunBefore}):
  *   `f(); s = 'v2'; function f() { use(s); }`의 `f`는 대입보다 먼저 불린다.
  *
  * @param assignment 대입 식
  * @param read 읽는 자리
+ * @param order 모듈 평가 순서
  * @returns 먼저 실행되면 true
  */
-function runsBefore(assignment: ts.Node, read: ts.Node): boolean {
-  if (read.getSourceFile() !== assignment.getSourceFile()) return true;
+function runsBefore(assignment: ts.Node, read: ts.Node, order: ModuleOrder): boolean {
+  if (read.getSourceFile() !== assignment.getSourceFile()) return !order.reentersBefore(assignment.getSourceFile(), assignment.end);
   const home = functionContainer(assignment);
   let outermost: ts.Node | undefined;
   for (let container = functionContainer(read); container !== home; container = functionContainer(container)) {
@@ -424,7 +439,7 @@ function runsBefore(assignment: ts.Node, read: ts.Node): boolean {
   let known = earlyRuns.get(outermost);
   if (known === undefined) earlyRuns.set(outermost, known = new Map());
   let early = known.get(assignment.end);
-  if (early === undefined) known.set(assignment.end, early = mayRunBefore(home, outermost, assignment.end, new Set()));
+  if (early === undefined) known.set(assignment.end, early = mayRunBefore(home, outermost, assignment.end, new Set(), order));
   return !early;
 }
 
@@ -440,17 +455,26 @@ const earlyRuns = new WeakMap<ts.Node, Map<number, boolean>>();
  *   (`setup(); var s = 'v'; function setup() { f(); } function f() { use(s); }`). 함수 선언은 끌어올려지므로 자리와 상관없다.
  *   `const mount = (a) => use(s); var s = 'v'; mount(app);`처럼 앞에서 만들고 뒤에서만 부르는 함수는 불릴 수 없다.
  * - 이름 없이 넘긴 함수(콜백 인자, 즉시 실행)는 그 위치보다 앞에서 만들어졌으면 불릴 수 있다고 본다.
+ * - 클래스의 멤버는 그 클래스의 `static {}` 블록이나 정적 필드 초기값이 클래스를 정의하는 자리에서 부를 수 있다
+ *   ({@link runsAtClassDefinition}): `class C { static { this.mount(); } static mount() { use(s); } } s = 'v'`.
+ * - 내보낸 이름으로 닿는 함수·클래스는 다른 모듈도 부를 수 있다. 이 모듈이 그 위치보다 먼저 불러오는 모듈이 순환 import로
+ *   되돌아오면 그 모듈의 본문이 이 함수를 먼저 부른다: `import './setup.js'; var s; export function mount() { use(s); } s = 'v';`
+ *   에서 `setup.js`가 `mount()`를 부를 때 `s`는 아직 `undefined`다. 예전에는 같은 파일 안에서 이름을 쓰는 자리만 보아 이 값을
+ *   `'v'`로 확정했다(재검토 6차 H2·H6).
  *
  * @param home 대입이 놓인 함수 또는 소스 파일
  * @param fn 따질 함수(home 바로 아래의 함수)
  * @param end 대입이 끝나는 위치
  * @param seen 이미 따진 함수(순환 방지)
+ * @param order 모듈 평가 순서
  * @returns 불릴 수 있으면 true
  */
-function mayRunBefore(home: ts.Node, fn: ts.Node, end: number, seen: Set<ts.Node>): boolean {
+function mayRunBefore(home: ts.Node, fn: ts.Node, end: number, seen: Set<ts.Node>, order: ModuleOrder): boolean {
   if (!ts.isFunctionDeclaration(fn) && fn.pos >= end) return false;
+  if (runsAtClassDefinition(fn)) return true;
   const holder = holderName(fn);
   if (holder === undefined) return true;
+  if (ts.isSourceFile(home) && isExportedName(holder, home) && order.reentersBefore(home, end)) return true;
   if (seen.has(fn)) return false;
   seen.add(fn);
   const name = holder.text;
@@ -459,7 +483,7 @@ function mayRunBefore(home: ts.Node, fn: ts.Node, end: number, seen: Set<ts.Node
     if (found) return;
     if (ts.isIdentifier(node) && node.text === name && node !== holder) {
       // 함수 밖(대입과 같은 층)에서 쓰면 위치로, 다른 함수 안에서 쓰면 그 함수가 먼저 불릴 수 있는지로 따진다.
-      found = owner === undefined ? node.pos < end : owner === fn ? false : mayRunBefore(home, owner, end, seen);
+      found = owner === undefined ? node.pos < end : owner === fn ? false : mayRunBefore(home, owner, end, seen, order);
       return;
     }
     const inner = owner === undefined && node !== home && ts.isFunctionLike(node) ? node : owner;
@@ -467,6 +491,225 @@ function mayRunBefore(home: ts.Node, fn: ts.Node, end: number, seen: Set<ts.Node
   };
   visit(home, undefined);
   return found;
+}
+
+/**
+ * 함수가 클래스의 멤버이고 그 클래스가 정의되는 자리에서 불릴 수 있는지 본다. `static {}` 블록과 정적 필드의 초기값은 클래스
+ * 본문을 위에서 아래로 평가하는 동안 실행되고, 그 안의 `this`·클래스 이름으로 어느 멤버든 부를 수 있다(`this.mount()`,
+ * `new this().run()`). 그런 코드가 있는 클래스의 멤버는 클래스 정의와 함께 실행될 수 있다고 본다.
+ *
+ * @param fn 함수
+ * @returns 클래스 정의 때 불릴 수 있으면 true
+ */
+function runsAtClassDefinition(fn: ts.Node): boolean {
+  const owner = ts.isClassLike(fn.parent) ? fn.parent
+    : ts.isPropertyDeclaration(fn.parent) && ts.isClassLike(fn.parent.parent) ? fn.parent.parent : undefined;
+  if (owner === undefined) return false;
+  const name = owner.name?.text;
+  return owner.members.some((member) => {
+    const eager = eagerClassCode(member);
+    return eager !== undefined && eager !== fn && refersToClass(eager, name);
+  });
+}
+
+/**
+ * 클래스 정적 필드의 초기값이 읽는 자리에서 이미 실행됐다고 볼 수 있는지 본다. 클래스 본문의 `static {}` 블록과 정적 필드
+ * 초기값은 적힌 순서대로 실행된다: `class C { static { this.mount(); } static part = 'old'; static mount() { use(this.part); } }`의
+ * `mount()`는 `part`가 아직 `undefined`일 때 불린다. 필드보다 앞에 클래스의 멤버를 부를 수 있는 코드(`this`·클래스 이름을 쓰는
+ * `static {}` 블록이나 정적 필드 초기값)가 있으면 함수 안의 읽기는 초기값을 거쳤는지 모른다. 그런 코드 안에서 직접 읽는
+ * 것(필드보다 앞자리)도 그렇다. 인스턴스 필드와, 앞에 그런 코드가 없는 정적 필드는 언제나 닿는다.
+ *
+ * @param declaration 초기값이 있는 클래스 필드
+ * @param read 읽는 자리(모르면 undefined: 순서를 따지지 않는다)
+ * @returns 초기값을 거쳤다고 볼 수 있으면 true
+ */
+export function staticInitializerReaches(declaration: ts.PropertyDeclaration, read: ts.Node | undefined): boolean {
+  const owner = declaration.parent;
+  if (read === undefined || !ts.isClassLike(owner) || !isStaticMember(declaration)) return true;
+  const inFunction = !ts.isSourceFile(functionContainer(read));
+  if (!inFunction) return !(read.pos >= owner.pos && read.end <= owner.end && read.pos < declaration.pos);
+  const name = owner.name?.text;
+  return !owner.members.slice(0, owner.members.indexOf(declaration)).some((member) => {
+    const eager = eagerClassCode(member);
+    return eager !== undefined && refersToClass(eager, name);
+  });
+}
+
+/**
+ * 클래스 멤버가 클래스를 정의하는 자리에서 실행하는 코드다: `static {}` 블록의 본문과 정적 필드의 초기값이다.
+ *
+ * @param member 클래스 멤버
+ * @returns 실행되는 노드, 없으면 undefined
+ */
+function eagerClassCode(member: ts.ClassElement): ts.Node | undefined {
+  if (ts.isClassStaticBlockDeclaration(member)) return member.body;
+  return ts.isPropertyDeclaration(member) && isStaticMember(member) ? member.initializer : undefined;
+}
+
+/**
+ * 클래스 멤버에 `static` 수식어가 있는지 본다.
+ *
+ * @param member 멤버
+ * @returns 정적 멤버면 true
+ */
+function isStaticMember(member: ts.ClassElement): boolean {
+  return ts.canHaveModifiers(member) && (ts.getModifiers(member) ?? []).some((modifier) => modifier.kind === ts.SyntaxKind.StaticKeyword);
+}
+
+/**
+ * 노드 안에 `this`나 주어진 클래스 이름이 쓰이는지 본다(그 값으로 클래스의 멤버를 부를 수 있다).
+ *
+ * @param node 살필 노드
+ * @param name 클래스 이름(없으면 `this`만 본다)
+ * @returns 쓰이면 true
+ */
+function refersToClass(node: ts.Node, name: string | undefined): boolean {
+  if (node.kind === ts.SyntaxKind.ThisKeyword || (name !== undefined && ts.isIdentifier(node) && node.text === name)) return true;
+  return ts.forEachChild(node, (child) => refersToClass(child, name)) === true;
+}
+
+/**
+ * 이름이 모듈 밖에서 보이는지 본다: 선언에 `export`가 붙었거나(`export function f`, `export class C`, `export const f = …`)
+ * `export { f }`로 내보낸 이름이다. 이런 내보내기는 모듈 본문이 실행되기 전에 묶이므로 자리와 상관없다. 값을 내보내는
+ * `export default f`·`module.exports = f`는 그 문장이 실행돼야 보이므로, 이름을 쓰는 자리로 따지는 쪽이 맡는다.
+ *
+ * @param name 선언의 이름
+ * @param file 소스 파일
+ * @returns 내보낸 이름이면 true
+ */
+function isExportedName(name: ts.Identifier, file: ts.SourceFile): boolean {
+  const declaration = name.parent;
+  const holder = ts.isVariableDeclaration(declaration) ? declaration.parent.parent : declaration;
+  if (ts.canHaveModifiers(holder) && (ts.getModifiers(holder) ?? []).some((modifier) => modifier.kind === ts.SyntaxKind.ExportKeyword)) return true;
+  return file.statements.some((statement) => ts.isExportDeclaration(statement) && statement.moduleSpecifier === undefined
+    && statement.exportClause !== undefined && ts.isNamedExports(statement.exportClause)
+    && statement.exportClause.elements.some((element) => (element.propertyName ?? element.name).text === name.text));
+}
+
+/** 모듈 평가 순서에 대한 질의다. */
+interface ModuleOrder {
+  /**
+   * 파일이 주어진 위치보다 먼저 불러오는 모듈 가운데 이 파일을 (다른 모듈을 거쳐서라도) 다시 불러오는 것이 있는지 본다. 그런
+   * 모듈은 이 파일의 본문이 그 위치에 이르기 전에 실행되어, 이 파일이 내보낸 함수를 부르거나 `var`를 읽을 수 있다.
+   *
+   * @param file 소스 파일
+   * @param end 위치(정적 import는 자리와 상관없이 본문보다 먼저다. `require()`·`import()`는 이 위치보다 앞에 있는 것만 본다)
+   */
+  reentersBefore(file: ts.SourceFile, end: number): boolean;
+}
+
+/** 파일이 불러오는 모듈 하나다. */
+interface ModuleLoad {
+  /** 가리키는 프로젝트 소스. 패키지·선언 파일이면 `'external'`, 풀지 못한 상대 경로면 `'unknown'`이다. */
+  readonly module: ts.SourceFile | 'external' | 'unknown';
+  /** 정적 import·export처럼 본문보다 먼저 평가되는지다. */
+  readonly hoisted: boolean;
+  /** 불러오는 자리다. */
+  readonly pos: number;
+}
+
+/**
+ * 모듈 평가 순서 질의를 만든다. 지정자는 checker로 풀고, 파일마다 한 번만 훑는다.
+ *
+ * @param checker TypeChecker
+ * @returns 질의
+ */
+function createModuleOrder(checker: ts.TypeChecker): ModuleOrder {
+  const loads = new Map<ts.SourceFile, readonly ModuleLoad[]>();
+  const loadsOf = (file: ts.SourceFile): readonly ModuleLoad[] => {
+    let found = loads.get(file);
+    if (found === undefined) loads.set(file, found = moduleLoads(checker, file));
+    return found;
+  };
+  /** 모듈에서 import를 따라 대상 파일에 닿는지 본다. 풀지 못한 상대 경로를 만나면 닿는다고 본다. */
+  const reaches = (from: ts.SourceFile, target: ts.SourceFile): boolean => {
+    const seen = new Set<ts.SourceFile>([from]);
+    const queue = [from];
+    while (queue.length > 0) {
+      for (const load of loadsOf(queue.pop()!)) {
+        if (load.module === 'unknown' || load.module === target) return true;
+        if (load.module === 'external' || seen.has(load.module)) continue;
+        seen.add(load.module);
+        queue.push(load.module);
+      }
+    }
+    return false;
+  };
+  const memo = new Map<ts.SourceFile, Map<number, boolean>>();
+  return {
+    reentersBefore: (file, end) => {
+      let known = memo.get(file);
+      if (known === undefined) memo.set(file, known = new Map());
+      let reenters = known.get(end);
+      if (reenters === undefined) {
+        reenters = loadsOf(file).some((load) => (load.hoisted || load.pos < end) && load.module !== 'external' && (load.module === 'unknown' || reaches(load.module, file)));
+        known.set(end, reenters);
+      }
+      return reenters;
+    },
+  };
+}
+
+/**
+ * 파일이 불러오는 모듈을 모은다: 정적 `import`·`export … from`(타입 전용 제외), `import x = require()`, 그리고 파일 어디든 있는
+ * `require('…')`·`import('…')` 호출이다.
+ *
+ * @param checker TypeChecker
+ * @param file 소스 파일
+ * @returns 불러오는 모듈 목록
+ */
+function moduleLoads(checker: ts.TypeChecker, file: ts.SourceFile): ModuleLoad[] {
+  const found: ModuleLoad[] = [];
+  const add = (specifier: ts.Expression | undefined, hoisted: boolean, pos: number): void => {
+    if (specifier !== undefined && ts.isStringLiteralLike(specifier)) found.push({ module: loadedModule(checker, specifier), hoisted, pos });
+  };
+  const visit = (node: ts.Node): void => {
+    if (ts.isImportDeclaration(node)) {
+      if (node.importClause?.isTypeOnly !== true) add(node.moduleSpecifier, true, node.pos);
+      return;
+    }
+    if (ts.isExportDeclaration(node)) {
+      if (!node.isTypeOnly) add(node.moduleSpecifier, true, node.pos);
+      return;
+    }
+    if (ts.isImportEqualsDeclaration(node)) {
+      if (!node.isTypeOnly && ts.isExternalModuleReference(node.moduleReference)) add(node.moduleReference.expression, true, node.pos);
+      return;
+    }
+    if (ts.isCallExpression(node) && node.arguments.length >= 1) {
+      const callee = node.expression;
+      if (callee.kind === ts.SyntaxKind.ImportKeyword || (ts.isIdentifier(callee) && callee.text === 'require')) add(node.arguments[0], false, node.pos);
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(file);
+  return found;
+}
+
+/** 코드가 아니라서 다른 모듈을 불러올 수 없는 파일의 확장자다(풀지 못해도 되돌아올 수 없다). */
+const INERT_EXTENSION = /\.(?:json|node|wasm|css|scss|sass|less|svg|png|jpe?g|gif|txt|html|md|ya?ml|graphql|gql|sql)$/iu;
+
+/**
+ * 모듈 지정자가 가리키는 프로젝트 소스를 찾는다.
+ *
+ * @param checker TypeChecker
+ * @param specifier 지정자
+ * @returns 프로젝트 소스, 패키지·선언 파일·코드가 아닌 파일이면 `'external'`, 풀지 못한 상대 경로면 `'unknown'`
+ */
+function loadedModule(checker: ts.TypeChecker, specifier: ts.StringLiteralLike): ts.SourceFile | 'external' | 'unknown' {
+  let declaration: ts.Declaration | undefined;
+  try {
+    declaration = checker.getSymbolAtLocation(specifier)?.valueDeclaration;
+  } catch {
+    // 구문 오류가 있는 파일에서 checker가 던지면 풀지 못한 것으로 둔다.
+    declaration = undefined;
+  }
+  if (declaration !== undefined && ts.isSourceFile(declaration)) {
+    return declaration.isDeclarationFile || /[\\/]node_modules[\\/]/u.test(declaration.fileName) ? 'external' : declaration;
+  }
+  // 패키지 이름(`express`, `@nestjs/common`, `node:fs`)은 프로젝트 파일을 되불러오지 않는다. 풀지 못한 상대 경로만 모른다.
+  if (!specifier.text.startsWith('.') || INERT_EXTENSION.test(specifier.text)) return 'external';
+  return 'unknown';
 }
 
 /**

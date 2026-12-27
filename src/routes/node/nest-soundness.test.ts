@@ -560,3 +560,42 @@ test('거쳤는지 모르는 var 초기값을 동적 모듈의 전개·목록으
     assert.deepEqual(limitationsWith(document, 'route-coverage: '), [], body);
   }
 });
+
+test('대입보다 먼저 불러온 모듈이 되돌아와 부르는 내보낸 클래스의 정적 메서드는 뒤의 대입값을 읽었다고 확정하지 않는다', async () => {
+  // PR #64 재검토 6차 H6. 실제 Nest 11.2.15(CommonJS): feature가 `let extra; @Module({}) export class Feature { static register()
+  // { return { module: Feature, controllers: [B], ...extra }; } } require('./modules.js'); extra = { controllers: [A] };`이고
+  // modules가 `@Module({ imports: [Feature.register()] })`를 평가하면 `extra`는 아직 undefined라 `/b/x`만 등록된다. 예전에는 같은
+  // 파일 안에서 클래스 이름을 쓰는 자리만 보아 뒤의 대입값 `A`를 읽고 없는 `/a/x`를 선언으로 냈다.
+  const controller = (name: string, path: string): string => `import { Controller, Get } from '@nestjs/common';\n@Controller('${path}')\nexport class ${name} {\n  @Get('x')\n  x() { return '${path}'; }\n}\n`;
+  const project = (tail: readonly string[], imports: readonly string[] = []): Record<string, string> => ({
+    'src/a.controller.ts': controller('AController', 'a'),
+    'src/b.controller.ts': controller('BController', 'b'),
+    'src/feature.ts': [
+      "import { Module } from '@nestjs/common';", "import { AController } from './a.controller.js';", "import { BController } from './b.controller.js';", ...imports,
+      'declare const require: (id: string) => unknown;',
+      'let extra: any;',
+      '@Module({})', 'export class Feature {', '  static register(): any { return { module: Feature, controllers: [BController], ...extra }; }', '}',
+      ...tail, '',
+    ].join('\n'),
+    'src/modules.ts': ["import { Module } from '@nestjs/common';", "import { Feature } from './feature.js';", '@Module({ imports: [Feature.register()] })', 'export class Root {}', ''].join('\n'),
+    'src/main.ts': "import { NestFactory } from '@nestjs/core';\nimport './feature.js';\nimport { Root } from './modules.js';\nexport async function bootstrap() {\n  const app = await NestFactory.create(Root);\n  await app.listen(3000);\n}\n",
+  });
+  for (const files of [
+    project(["require('./modules.js');", 'extra = { controllers: [AController] };']),
+    // ESM의 정적 import는 자리와 상관없이 본문보다 먼저 평가된다.
+    project(['extra = { controllers: [AController] };'], ["import './modules.js';"]),
+  ]) {
+    const document = await scanNest(files);
+    assert.ok(!factLines(document).some((line) => line.includes('/a/x')), files['src/feature.ts']);
+    assert.ok(limitationsWith(document, 'route-coverage: ').some((entry) => entry.text.includes('could not be fully read')), files['src/feature.ts']);
+  }
+  // 대입 뒤에 불러오거나 되돌아오는 import가 없으면 그 값을 읽는다(과잉 보수 방지).
+  for (const files of [
+    project(['extra = { controllers: [AController] };', "require('./modules.js');"]),
+    project(['extra = { controllers: [AController] };']),
+  ]) {
+    const document = await scanNest(files);
+    assert.deepEqual(factLines(document), ['GET root /a/x optional #0 ci'], files['src/feature.ts']);
+    assert.deepEqual(limitationsWith(document, 'route-coverage: '), [], files['src/feature.ts']);
+  }
+});

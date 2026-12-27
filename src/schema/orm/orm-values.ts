@@ -9,7 +9,7 @@
 
 import ts from 'typescript';
 
-import { initializerReaches, type SymbolWrites } from '../../scan/write-index.ts';
+import type { SymbolWrites } from '../../scan/write-index.ts';
 import { type BindingOrigin, type OrmBinder } from './orm-binder.ts';
 import type { DrizzleTable, SequelizeModel, TypeormEntity } from './orm-model.ts';
 
@@ -482,7 +482,7 @@ export class OrmEvaluator {
    * @returns 대신 쓸 값, 초기값을 믿어도 되면 undefined
    */
   private unreachedInitializer(declaration: ts.Declaration, read: ts.Node): OrmValue | undefined {
-    if (!ts.isVariableDeclaration(declaration) || declaration.initializer === undefined || initializerReaches(declaration, read)) return undefined;
+    if (!ts.isVariableDeclaration(declaration) || declaration.initializer === undefined || this.binder.writes.initializerReaches(declaration, read)) return undefined;
     return declaration.type === undefined ? UNKNOWN : this.typeValue(declaration.type);
   }
 

@@ -17,7 +17,6 @@ import { basename } from 'node:path';
 import ts from 'typescript';
 
 import type { SourceModule } from '../source-module.ts';
-import { initializerReaches } from '../../scan/write-index.ts';
 import { bump, type OrmCounts, unwrap, walk } from './orm-facts.ts';
 import { type DrizzleTable, type OrmColumn, qualifiedChannel, type TableName } from './orm-model.ts';
 import { type DrizzleSchemaSource, isNullish, objectMember, type OrmEvaluator, type OrmValue, type OrmValueRules, propertyNameText, UNKNOWN } from './orm-values.ts';
@@ -174,7 +173,7 @@ export class DrizzleCatalog {
     if (symbol === undefined) return false;
     const writes = this.evaluator.binder.writes;
     if (writes.isReassigned(symbol) || writes.isMutated(symbol) || writes.isDeeplyMutated(symbol)) return true;
-    if (declaration !== undefined && ts.isVariableDeclaration(declaration) && declaration.initializer !== undefined && !initializerReaches(declaration, node)) return true;
+    if (declaration !== undefined && ts.isVariableDeclaration(declaration) && declaration.initializer !== undefined && !this.evaluator.binder.writes.initializerReaches(declaration, node)) return true;
     if (depth > MAX_ALIAS_DEPTH) return true;
     const source = declaration === undefined ? undefined : bindingSource(declaration);
     return source !== undefined && this.isRewrittenBinding(source, depth + 1);

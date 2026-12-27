@@ -16,7 +16,7 @@
 
 import ts from 'typescript';
 
-import { initializerReaches, rootAccess, type WriteIndex } from '../../scan/write-index.ts';
+import { rootAccess, staticInitializerReaches, type WriteIndex } from '../../scan/write-index.ts';
 import type { Binding, Frame, PathValue } from './router-model.ts';
 import { enclosingFunction, resolveAlias, symbolAt, unwrap, valueSymbolAt } from './symbols.ts';
 
@@ -264,13 +264,16 @@ export function declarationValue(environment: ValueEnvironment, declaration: ts.
       return assigned === undefined ? undefined : { expression: assigned, frame: evaluation };
     }
     if (symbol !== undefined && environment.writes.isReassigned(symbol)) return undefined;
-    if (!initializerReaches(declaration, read)) return undefined;
+    if (!environment.writes.initializerReaches(declaration, read)) return undefined;
     return { expression: declaration.initializer, frame: evaluation };
   }
   if (ts.isExportAssignment(declaration)) return { expression: declaration.expression, frame: evaluation };
   if (isRewrittenMember(environment, declaration)) return undefined;
   if (ts.isPropertyAssignment(declaration)) return { expression: declaration.initializer, frame: evaluation };
-  if (ts.isPropertyDeclaration(declaration) && declaration.initializer !== undefined) return { expression: declaration.initializer, frame: evaluation };
+  if (ts.isPropertyDeclaration(declaration) && declaration.initializer !== undefined) {
+    // 정적 필드보다 앞에서 실행되는 `static {}` 블록이 부른 메서드는 아직 `undefined`인 필드를 읽는다(재검토 6차 H2).
+    return staticInitializerReaches(declaration, read) ? { expression: declaration.initializer, frame: evaluation } : undefined;
+  }
   if (ts.isShorthandPropertyAssignment(declaration)) return { expression: declaration.name, frame: evaluation };
   if (ts.isEnumMember(declaration) && declaration.initializer !== undefined) return { expression: declaration.initializer, frame: evaluation };
   if (ts.isBinaryExpression(declaration)) return { expression: declaration.right, frame: evaluation };

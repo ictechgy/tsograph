@@ -842,6 +842,47 @@ test('초기값보다 먼저 불릴 수 있는 함수가 읽는 var는 초기값
   assert.deepEqual(limitationsWith(late, 'route-coverage: '), []);
 });
 
+test('순환 import로 다른 모듈이 먼저 부르는 내보낸 함수와 static 블록이 먼저 부르는 메서드의 읽기는 뒤의 대입값으로 확정하지 않는다', async () => {
+  // PR #64 재검토 6차 H2. 실제 Express 5.2.1(ESM): `entry.js`가 `import './setup.js'; var part; export function mount(a) {
+  // a.get('/api/' + part, h); } part = 'old';`이고 `setup.js`가 `entry.js`에서 `mount`를 가져와 최상위에서 부르면, import는
+  // 본문보다 먼저 평가되므로 `part`가 undefined일 때 등록한다(`/api/undefined`). 예전에는 같은 파일 안에서 이름을 쓰는 자리만
+  // 보아 `/api/old`를 확정했다.
+  const manifest = JSON.stringify({ type: 'module', dependencies: { express: '4.21.2' } });
+  const setup = "import express from 'express';\nimport { mount } from './entry.js';\nexport const app = express();\nmount(app);\n";
+  const scan = (entry: string, setupSource = setup): Promise<NodeDocumentView> => scanNodeProject({ 'package.json': manifest, 'tsconfig.json': ambientTypesFreeConfig, 'src/entry.js': entry, 'src/setup.js': setupSource });
+  const route = "a.get('/api/' + part, (q, r) => r.end());";
+  for (const entry of [
+    `import './setup.js';\nvar part;\nexport function mount(a) { ${route} }\npart = 'old';\n`,
+    `import './setup.js';\nexport function mount(a) { ${route} }\nvar part = 'old';\n`,
+    `var part;\nfunction mount(a) { ${route} }\npart = 'old';\nexport { mount };\nimport './setup.js';\n`,
+  ]) {
+    const document = await scan(entry);
+    assert.deepEqual(factLines(document).map((line) => line.split(' ').slice(0, 3).join(' ')), ['GET root /api/{dynamic}'], entry);
+  }
+  // 되돌아오는 import가 없으면 다른 모듈은 이 모듈이 끝난 뒤에야 함수를 받는다: 그대로 읽는다(과잉 보수 방지).
+  const acyclic = await scan(`import { app } from './setup.js';\nvar part;\nexport function mount(a) { ${route} }\npart = 'old';\nmount(app);\n`, "import express from 'express';\nexport const app = express();\n");
+  assert.deepEqual(factLines(acyclic).map((line) => line.split(' ').slice(0, 3).join(' ')), ['GET root /api/old']);
+  // 내보내지 않은 함수는 순환 import가 있어도 다른 모듈이 부르지 못한다.
+  const hidden = await scan(`import { app } from './setup.js';\nvar part;\nfunction mount(a) { ${route} }\npart = 'old';\nmount(app);\n`, "import express from 'express';\nimport './entry.js';\nexport const app = express();\n");
+  assert.deepEqual(factLines(hidden).map((line) => line.split(' ').slice(0, 3).join(' ')), ['GET root /api/old']);
+
+  // 클래스 본문은 위에서 아래로 실행된다: `static { this.mount(); }`는 뒤의 대입·뒤의 정적 필드 초기값보다 먼저 메서드를 부른다.
+  const head = "import express from 'express';\nconst app = express();\nconst h = (q, r) => r.end();\n";
+  const single = (body: string): Promise<NodeDocumentView> => scanNodeProject({ 'package.json': manifest, 'tsconfig.json': ambientTypesFreeConfig, 'src/entry.js': head + body });
+  for (const body of [
+    "var part;\nclass C { static { this.mount(); } static mount() { app.get('/c/' + part, h); } }\npart = 'old';\n",
+    "var part;\nclass C { static done = C.mount(); static mount() { app.get('/c/' + part, h); } }\npart = 'old';\n",
+    "class C { static { this.mount(); } static part = 'old'; static mount() { app.get('/c/' + this.part, h); } }\n",
+    "class C { static { C.mount(); } static part = 'old'; static mount() { app.get('/c/' + C.part, h); } }\n",
+  ]) assert.deepEqual(factLines(await single(body)).map((line) => line.split(' ').slice(0, 3).join(' ')), ['GET root /c/{dynamic}'], body);
+  // 클래스를 정의할 때 실행되는 코드가 없거나 필드보다 뒤에 있으면 그대로 읽는다.
+  for (const body of [
+    "var part;\nclass C { static mount(a) { a.get('/c/' + part, h); } }\npart = 'old';\nC.mount(app);\n",
+    "class C { static part = 'old'; static { this.mount(); } static mount() { app.get('/c/' + this.part, h); } }\n",
+    "class C { static part = 'old'; static mount(a) { a.get('/c/' + C.part, h); } }\nC.mount(app);\n",
+  ]) assert.deepEqual(factLines(await single(body)).map((line) => line.split(' ').slice(0, 3).join(' ')), ['GET root /c/old'], body);
+});
+
 test('갈래로 고른 객체를 구조 분해한 라우터는 갈래마다의 값과 기본값을 모두 후보로 남긴다', async () => {
   // PR #64 재검토 5차 H3: `let { r = a } = false ? {} : { r: b }; if (false) r = a; r.get('/ping', h)`는 실제 `/b/ping`인데
   // 갈래로 고른 원본을 읽지 못하고 기본값 `a`만 후보로 삼아 범위가 `/a/ping`뿐이었다.

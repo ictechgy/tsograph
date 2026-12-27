@@ -9,7 +9,7 @@
 
 import ts from 'typescript';
 
-import { initializerReaches, type WriteIndex } from '../../scan/write-index.ts';
+import type { WriteIndex } from '../../scan/write-index.ts';
 import type { NodeProject } from './node-project.ts';
 import { declarationOf, resolveAlias, unwrap, valueSymbolAt } from './symbols.ts';
 
@@ -60,7 +60,7 @@ export function stableValue(scan: NestScan, identifier: ts.Identifier): { readon
   // 읽는 자리에서 초기값을 거쳤는지 모르는 `var`는 아직 `undefined`일 수 있다. 예전에는 초기값이 있기만 하면 읽어서,
   // `if (flag) { var extra = { controllers: [A] }; return …; } return { controllers: [B], ...extra };`의 둘째 return이 `A`를 실었다
   // (재검토 5차 H6).
-  if (scan.writes.isReassigned(symbol) || !initializerReaches(declaration, identifier)) return undefined;
+  if (scan.writes.isReassigned(symbol) || !scan.writes.initializerReaches(declaration, identifier)) return undefined;
   return { expression: declaration.initializer, symbol };
 }
 
