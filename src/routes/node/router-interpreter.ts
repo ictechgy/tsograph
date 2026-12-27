@@ -545,6 +545,10 @@ class RouterInterpreter implements InterpreterContext {
    * 값과 기본값이 모두 **조건부** 후보다. 예전에는 기본값을 보지 않아 `let { r = a } = { r: false ? b : undefined }`의 실제 라우터
    * `a`가 후보에서 빠졌다(재검토 4차 H3).
    *
+   * 원본이 갈래로 고른 값이면(`false ? {} : { r: b }`, `box ?? { r: b }`) 갈래마다 따로 읽어 후보를 합친다: 어느 갈래가 값인지
+   * 정하지 않으므로 모두 조건부다. 예전에는 갈래로 고른 원본을 읽지 못한 것으로만 보고 기본값 `a` 하나를 후보로 삼아, 실제 라우터
+   * `b`의 경로가 범위에서 빠졌다(재검토 5차 H3).
+   *
    * @param element 구조 분해 원소
    * @param frame 프레임
    * @returns 대상 목록
@@ -557,9 +561,29 @@ class RouterInterpreter implements InterpreterContext {
     if (element.dotDotDotToken !== undefined || !(ts.isIdentifier(key) || ts.isStringLiteralLike(key))) return [];
     const evaluation = frameForDeclaration(this, declaration, frame);
     if (evaluation === undefined) return [];
-    const lookup = lookupProperty(this, declaration.initializer, key.text, evaluation);
     const fallback = element.initializer === undefined ? [] : this.resolveTargets(element.initializer, evaluation);
+    const branches = choiceBranches(declaration.initializer, 0);
+    if (branches.length === 1) return this.propertyTargets(declaration.initializer, key.text, fallback, evaluation);
+    const candidates = new Set<RouterTarget>();
+    for (const branch of branches) for (const target of this.propertyTargets(branch, key.text, fallback, evaluation)) candidates.add(target);
+    return conditionalTargets([...candidates]);
+  }
+
+  /**
+   * 원본 객체 하나에서 구조 분해 원소가 받는 대상이다({@link destructuredTargets}의 한 갈래).
+   *
+   * @param source 원본 객체 식
+   * @param name 속성 이름
+   * @param fallback 원소 기본값의 대상(없으면 빈 목록)
+   * @param frame 원본을 평가할 프레임
+   * @returns 대상 목록
+   */
+  private propertyTargets(source: ts.Expression, name: string, fallback: readonly RouterTarget[], frame: Frame): readonly RouterTarget[] {
+    const lookup = lookupProperty(this, source, name, frame);
     if (lookup.kind === 'absent') return fallback;
+    // 원본의 속성을 읽지 못했으면 기본값만으로는 후보가 모자란다. 기본값을 후보로 돌려주더라도 "정하지 못함"은 따로 남겨야 그 위의
+    // 등록이 범위 없는 한계가 된다(재검토 5차 H3). 기본값이 없을 때도 같다: 후보가 없다고 등록을 조용히 버리지 않는다.
+    if (lookup.kind === 'unknown') this.unknownTarget = true;
     const found = lookup.kind === 'found' ? this.resolveTargets(lookup.expression, lookup.frame) : [];
     // 속성의 값이 조건 없이 라우터면 `undefined`가 아니므로 기본값은 쓰이지 않는다.
     if (fallback.length === 0 || (found.length > 0 && found.every((target) => target.conditional !== true))) return found;
@@ -1512,4 +1536,23 @@ function isWalkableFunction(node: ts.Node): node is ts.SignatureDeclaration {
  */
 export function isModuleLevel(node: ts.Node): boolean {
   return enclosingFunction(node) === undefined;
+}
+
+/**
+ * 갈래로 고른 식(`c ? x : y`, `x ?? y`, `x || y`)을 값이 될 수 있는 갈래들로 푼다. 괄호·타입 단언은 벗긴다. 갈래가 아니면 식
+ * 하나를 그대로 돌려준다.
+ *
+ * @param expression 식
+ * @param depth 따라간 깊이(순환·폭주 방지)
+ * @returns 값이 될 수 있는 식 목록
+ */
+function choiceBranches(expression: ts.Expression, depth: number): ts.Expression[] {
+  let inner = expression;
+  while (ts.isParenthesizedExpression(inner) || ts.isAsExpression(inner) || ts.isSatisfiesExpression(inner) || ts.isNonNullExpression(inner)) inner = inner.expression;
+  if (depth >= 8) return [expression];
+  if (ts.isConditionalExpression(inner)) return [...choiceBranches(inner.whenTrue, depth + 1), ...choiceBranches(inner.whenFalse, depth + 1)];
+  if (!ts.isBinaryExpression(inner)) return [expression];
+  const operator = inner.operatorToken.kind;
+  if (operator !== ts.SyntaxKind.QuestionQuestionToken && operator !== ts.SyntaxKind.BarBarToken) return [expression];
+  return [...choiceBranches(inner.left, depth + 1), ...choiceBranches(inner.right, depth + 1)];
 }

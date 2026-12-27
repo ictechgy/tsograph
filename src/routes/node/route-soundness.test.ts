@@ -841,3 +841,27 @@ test('초기값보다 먼저 불릴 수 있는 함수가 읽는 var는 초기값
   ]);
   assert.deepEqual(limitationsWith(late, 'route-coverage: '), []);
 });
+
+test('갈래로 고른 객체를 구조 분해한 라우터는 갈래마다의 값과 기본값을 모두 후보로 남긴다', async () => {
+  // PR #64 재검토 5차 H3: `let { r = a } = false ? {} : { r: b }; if (false) r = a; r.get('/ping', h)`는 실제 `/b/ping`인데
+  // 갈래로 고른 원본을 읽지 못하고 기본값 `a`만 후보로 삼아 범위가 `/a/ping`뿐이었다.
+  const routers = ['const h = (req, res) => res.end();', 'const a = express.Router();', 'const b = express.Router();', "app.use('/a', a);", "app.use('/b', b);"];
+  for (const lines of [
+    ["let { r = a } = false ? {} : { r: b }; if (false) r = a; r.get('/ping', h);"],
+    ["const { r = a } = false ? {} : { r: b }; r.get('/ping', h);"],
+    ["const { r } = process.env.X ? { r: a } : { r: b }; r.get('/ping', h);"],
+    ["const { r = a } = (process.env.X ? undefined : { r: b }) ?? {}; r.get('/ping', h);"],
+    ["const first = {}; const { r = a } = process.env.X ? first : { r: b }; r.get('/ping', h);"],
+  ]) {
+    const document = await scanNodeProject(expressApp([...routers, ...lines]));
+    assert.deepEqual(factLines(document), [], lines.join(' '));
+    assert.deepEqual(limitationsWith(document, 'route-coverage: ').filter((entry) => entry.text.includes('run only under a condition')).map((entry) => entry.scope), [{ methods: ['GET'], templates: ['/a/ping', '/b/ping'] }], lines.join(' '));
+  }
+  // 읽지 못한 갈래가 있으면 후보 목록이 모자란다: 읽은 후보의 범위와 함께 "정하지 못함"을 범위 없는 한계로 남긴다.
+  const unread = await scanNodeProject(expressApp([...routers, "const { r = a } = process.env.X ? load() : { r: b }; r.get('/ping', h);"]));
+  assert.deepEqual(factLines(unread), []);
+  assert.equal(limitationsWith(unread, 'route-coverage: ').some((entry) => entry.text.includes('router reference(s) go through a variable or property') && entry.scope === undefined), true);
+  // 갈래가 아닌 원본은 그대로다(과잉 보수 방지).
+  const plain = await scanNodeProject(expressApp([...routers, "const { r = a } = {}; r.get('/ping', h);", "const { s = a } = { s: b }; s.get('/pong', h);"]));
+  assert.deepEqual(factLines(plain).map((line) => line.split(' ').slice(0, 3).join(' ')), ['GET root /a/ping', 'GET root /b/pong']);
+});
