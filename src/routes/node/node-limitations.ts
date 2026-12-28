@@ -54,6 +54,7 @@ export function nodeProjectLimitations(result: NodeRoutesResult): LimitationEntr
     [analysis.unboundRouterArguments, `route-coverage: ${analysis.unboundRouterArguments} call(s) pass a router through an argument tsograph could not bind to the function's parameters (a spread argument, a rest parameter, or destructuring it could not resolve); routes registered on it inside that function may be missing`],
     [analysis.unresolvedParameterRoutes, `route-coverage: ${analysis.unresolvedParameterRoutes} route registration call(s) are made on a function parameter whose argument tsograph could not resolve to a router; those routes are missing`],
     [analysis.unfollowedWriteRouters, `route-coverage: ${analysis.unfollowedWriteRouters} router reference(s) go through a variable or property written in a way tsograph does not follow (a destructuring assignment, a loop target, a compound assignment, or a property write through an alias); the router held there is not known, so routes registered or mounted through it may be missing or attached elsewhere`],
+    [analysis.unfollowedRegistrations, `route-coverage: ${analysis.unfollowedRegistrations} registration call(s) are made on a value that comes from a router but that tsograph could not follow (the result of a router method it does not know, or a router local to another function used in a callback); those routes are missing`],
   ];
   entries.push(...candidates.filter(([count]) => count > 0).map(([, text]) => ({ text })));
   // 설정 해석 실패면 paths 별칭으로 붙인 라우터를 놓치거나 패키지로 볼 수 있어 문서 전체(스코프 없음)에 건다.

@@ -945,3 +945,72 @@ test('후보 가운데 일부만 라우터로 풀었으면 푼 후보의 경로�
     assert.equal(limitationsWith(document, 'route-coverage: ').some((entry) => entry.text.includes(unfollowed)), false, lines.join(' '));
   }
 });
+
+/** 프레임워크 하나의 앱 소스를 훑는다. */
+const scanApp = (dependencies: Record<string, string>, source: string): ReturnType<typeof scanNodeProject> => scanNodeProject({ 'package.json': packageJson(dependencies), 'src/app.ts': source });
+
+/** Express 앱 소스의 앞부분이다. */
+const EXPRESS_HEAD = "import express from 'express';\nconst h = (req: any, res: any) => { res.end(); };\nconst app = express();\n";
+
+test('인스턴스를 돌려주는 체인 메서드 뒤의 등록을 잃지 않고, 모르는 멤버 뒤의 등록은 센다', async () => {
+  const cases: [Record<string, string>, string, string][] = [
+    [{ fastify: '5.2.0' }, "import Fastify from 'fastify';\nconst app = Fastify().withTypeProvider<any>();\napp.get('/a', async () => 1);", '/a'],
+    [{ fastify: '5.2.0' }, "import Fastify from 'fastify';\nconst app = Fastify();\napp.setErrorHandler(() => {}).get('/a', async () => 1);", '/a'],
+    [{ hono: '4.6.0' }, "import { Hono } from 'hono';\nconst app = new Hono().onError((e, c) => c.text('e'));\napp.get('/a', (c) => c.text('a'));", '/a'],
+    [{ express: '5.1.0' }, `${EXPRESS_HEAD}app.param('id', (req: any, res: any, next: any) => next()).get('/a', h);`, '/a'],
+  ];
+  for (const [dependencies, source, path] of cases) {
+    const document = await scanApp(dependencies, source);
+    assert.equal(factLines(document).filter((line) => line.startsWith(`GET root ${path} `)).length, 1, source);
+    assert.equal(limitationsWith(document, 'route-coverage:').length, 0, source);
+  }
+  const unknown = await scanApp({ express: '5.1.0' }, `${EXPRESS_HEAD}(app as any).decorated().get('/a', h);`);
+  assert.deepEqual(factLines(unknown), []);
+  assert.equal(limitationsWith(unknown, 'route-coverage: 1 registration call(s) are made on a value that comes from a router').length, 1);
+  // 대조군: 서버 객체에 부르는 get은 등록이 아니다.
+  const server = await scanApp({ express: '5.1.0' }, `${EXPRESS_HEAD}app.get('/a', h);\n(app.listen(3) as any).get('/b', h);`);
+  assert.equal(factLines(server).length, 1);
+  assert.equal(limitationsWith(server, 'route-coverage:').length, 0);
+});
+
+test('계산된 멤버 등록은 상수면 사실이고 아니면 route-coverage다', async () => {
+  const constant = await scanApp({ express: '5.1.0' }, `${EXPRESS_HEAD}const M = 'post';\napp[M]('/a', h);\napp['get']('/b', h);`);
+  assert.deepEqual(factLines(constant), ['GET root /b optional #1 ci', 'POST root /a optional #0 ci']);
+  assert.equal(limitationsWith(constant, 'route-coverage:').length, 0);
+  const dynamic = await scanApp({ express: '5.1.0' }, `${EXPRESS_HEAD}declare const m: 'get' | 'post';\napp[m]('/a', h);`);
+  assert.deepEqual(factLines(dynamic), []);
+  const [note, ...rest] = limitationsWith(dynamic, 'route-coverage:');
+  assert.equal(rest.length, 0);
+  assert.match(note!.text, /method name is computed/u);
+  assert.deepEqual(note!.scope, { templatePrefixes: ['/a'] });
+});
+
+test('여러 객체를 도는 등록은 첫 원소의 경로로 확정하지 않는다', async () => {
+  const many = await scanApp({ express: '5.1.0' }, `${EXPRESS_HEAD}[{ p: '/z' }, { p: '/y' }].forEach((r) => app.get(r.p, h));`);
+  assert.equal(factLines(many).some((line) => line.includes(' /z ') || line.includes(' /y ')), false);
+  assert.equal(many.limitations.length > 0, true);
+});
+
+test('기다리지 않은 async 등록의 await 뒤에는 순서를 싣지 않고, 기다린 등록에는 싣는다', async () => {
+  const boot = "async function boot() {\n  app.get('/early', h);\n  await Promise.resolve();\n  app.get('/late', h);\n}\n";
+  const floating = await scanApp({ express: '5.1.0' }, `${EXPRESS_HEAD}${boot}boot();\napp.get('/:any', h);`);
+  assert.deepEqual(factLines(floating), ['GET root /early optional #0 ci', 'GET root /late optional ci', 'GET root /{} optional #1 ci']);
+  const awaited = await scanApp({ express: '5.1.0' }, `${EXPRESS_HEAD}${boot}await boot();\napp.get('/:any', h);`);
+  assert.deepEqual(factLines(awaited), ['GET root /early optional #0 ci', 'GET root /late optional #1 ci', 'GET root /{} optional #2 ci']);
+  const contained = await scanApp({ express: '5.1.0' }, `${EXPRESS_HEAD}${boot}boot();`);
+  assert.deepEqual(factLines(contained), ['GET root /early optional #0 ci', 'GET root /late optional #1 ci']);
+});
+
+test('응답을 다른 함수에 맡기거나 던지기만 하는 use()는 ANY로 확정하지 않는다', async () => {
+  for (const fn of [
+    "(req: any, res: any) => { throw new Error('nope'); }",
+    '(req: any, res: any) => { send404(res); }',
+  ]) {
+    const document = await scanApp({ express: '5.1.0' }, `${EXPRESS_HEAD}declare function send404(res: any): void;\napp.get('/a', h);\napp.use(${fn});`);
+    assert.deepEqual(factLines(document), ['GET root /a optional #0 ci'], fn);
+    assert.equal(limitationsWith(document, 'route-coverage: ').filter((entry) => entry.text.includes('a use() function')).length, 1, fn);
+  }
+  // 대조군: 직접 200으로 답하는 함수는 그대로 끝이 열린 라우트다.
+  const responds = await scanApp({ express: '5.1.0' }, `${EXPRESS_HEAD}app.use((req: any, res: any) => { res.send('ok'); });`);
+  assert.equal(factLines(responds).some((line) => line.startsWith('ANY root /{**}')), true);
+});

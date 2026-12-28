@@ -255,3 +255,90 @@ test('지원 표면 밖 DB 패키지는 파일 수로만 센다', () => {
   assert.ok(result.limitations.includes('unsupported-db-packages: 2 source file(s) use SQL packages outside the supported surface: kysely (1), objection (1), slonik (1)'));
   assert.ok(result.limitations.includes('non-relational-stores: 1 source file(s) import non-SQL persistence packages outside the relation join: mongoose (1)'));
 });
+
+/** 관계 종류를 고루 담은 스키마다: 일대다, 암시적 다대다, `@@map`, 무시한 모델, 관계 없는 모델. */
+const relationSchema = [
+  'generator client {', '  provider = "prisma-client-js"', '}',
+  'datasource db {', '  provider = "postgresql"', '}',
+  'model User {', '  id Int @id', '  name String', '  audits Audit[]', '  posts Post[]', '  profile Profile?', '  secrets Secret[]', '  @@map("users")', '}',
+  'model Audit {', '  id Int @id', '  userId Int', '  user User @relation(fields: [userId], references: [id])', '}',
+  'model Post {', '  id Int @id', '  title String', '  authorId Int', '  author User @relation(fields: [authorId], references: [id])', '  tags Tag[]', '}',
+  'model Tag {', '  id Int @id', '  posts Post[]', '}',
+  'model Profile {', '  id Int @id', '  bio String', '  userId Int @unique', '  user User @relation(fields: [userId], references: [id])', '}',
+  'model Secret {', '  id Int @id', '  userId Int', '  user User @relation(fields: [userId], references: [id])', '  @@ignore', '}',
+  'model Plain {', '  id Int @id', '}', '',
+].join('\n');
+
+/**
+ * 식 하나가 쓰는 테이블(컬럼 제외, 이름순)과 읽지 못한 관계 값 limitation을 돌려준다.
+ *
+ * @param expression `prisma`를 쓰는 식
+ * @returns 테이블과 limitation의 개수 부분
+ */
+function relationTables(expression: string): { tables: string[]; unresolved: string | undefined } {
+  const result = extractProject({
+    ...prismaBase,
+    'prisma/schema.prisma': relationSchema,
+    'src/q.ts': [
+      "import { PrismaClient, Prisma } from '@prisma/client';", 'const prisma = new PrismaClient();',
+      'declare const v: any; declare const flag: boolean;', `export const q = () => ${expression};`, '',
+    ].join('\n'),
+  });
+  const facts = result.facts.filter((fact) => fact.location.path === 'src/q.ts' && fact.method === undefined);
+  return {
+    tables: [...new Set(facts.map((fact) => `${fact.channel}${fact.dynamic ? ' dyn' : ''}`))].sort(),
+    unresolved: result.limitations.find((entry) => entry.startsWith('unresolved-prisma-relations: '))?.split(' ')[1],
+  };
+}
+
+test('delegate 인자의 관계 필드는 가리키는 모델의 테이블과 조인 테이블을 낸다', () => {
+  // 예전에는 delegate 자신의 테이블만 내고 관계로 읽고 쓰는 테이블은 한계도 없이 빠졌다(리뷰 H-4).
+  const cases: [string, string[]][] = [
+    ['prisma.user.create({ data: { id: 1, audits: { create: { id: 1 } } } })', ['Audit', 'users']],
+    ['prisma.user.findFirst({ where: { audits: { some: { id: 1 } } } })', ['Audit', 'users']],
+    ['prisma.user.findMany({ include: { posts: true } })', ['Post', 'users']],
+    ['prisma.user.update({ where: { id: 1 }, data: { posts: { deleteMany: {} } } })', ['Post', 'users']],
+    ['prisma.user.findMany({ select: { posts: { where: { tags: { none: {} } }, select: { id: true } } } })', ['Post', 'Tag', '_PostToTag', 'users']],
+    ['prisma.audit.findMany({ where: { OR: [{ user: { profile: { is: { bio: "x" } } } }, { NOT: { user: { posts: { every: { id: 1 } } } } }] } })', ['Audit', 'Post', 'Profile', 'users']],
+    ['prisma.audit.findMany({ orderBy: [{ user: { profile: { bio: "asc" } } }] })', ['Audit', 'Profile', 'users']],
+    ['prisma.user.findMany({ orderBy: { posts: { _count: "desc" } } })', ['Post', 'users']],
+    ['prisma.user.findMany({ include: { _count: { select: { audits: true } } } })', ['Audit', 'users']],
+    ['prisma.user.findMany({ include: { _count: true } })', ['Audit', 'Post', 'users']],
+    ['prisma.post.upsert({ where: { id: 1 }, create: { title: "a", tags: { connectOrCreate: { where: { id: 1 }, create: { id: 1 } } } }, update: { author: { update: { profile: { create: { bio: "b" } } } } } })', ['Post', 'Profile', 'Tag', '_PostToTag', 'users']],
+    ['prisma.user.update({ where: { id: 1 }, data: { posts: { update: { where: { id: 1 }, data: { tags: { set: [] } } } } } })', ['Post', 'Tag', '_PostToTag', 'users']],
+    ['prisma.user.update({ where: { id: 1 }, data: { posts: { create: [{ title: "a", tags: { connect: [{ id: 1 }] } }] } } })', ['Post', 'Tag', '_PostToTag', 'users']],
+    ['prisma.user.findMany({ include: flag ? { posts: true } : { audits: true } })', ['Audit', 'Post', 'users']],
+    ['prisma.user.findMany({ include: { ...(flag && { posts: true }), ["audits"]: true } })', ['Audit', 'Post', 'users']],
+    // 대조: 관계를 끄는 값·빈 객체·스칼라·무시한 모델·관계 이름과 같은 다른 모델의 키는 사용이 아니다.
+    ['prisma.user.findMany({ include: { posts: false, audits: undefined, profile: Prisma.skip } })', ['users']],
+    ['prisma.user.findMany({ where: { posts: {}, audits: { some: undefined }, name: "x" }, orderBy: { id: "asc" } })', ['users']],
+    ['prisma.user.findMany({ include: { secrets: true } })', ['users']],
+    ['prisma.plain.findMany({ where: { posts: { some: { id: 1 } } } })', ['Plain']],
+    ['prisma.user.findMany(undefined)', ['users']],
+  ];
+  for (const [expression, tables] of cases) {
+    assert.deepEqual(relationTables(expression), { tables, unresolved: undefined }, expression);
+  }
+});
+
+test('관계를 담았는지 읽지 못한 Prisma 인자 값은 개수로 센다', () => {
+  const deep = `${'{ user: { posts: { some: { author: { audits: { some: '.repeat(4)}{ id: 1 }${' } } } } } }'.repeat(4)}`;
+  const cases: [string, string[], string | undefined][] = [
+    ['prisma.user.findMany(v)', ['users'], '1'],
+    ['prisma.user.findMany({ where: v, ...v })', ['users'], '2'],
+    ['prisma.user.create({ data: { ...v, name: "x" } })', ['users'], '1'],
+    ['prisma.user.findMany({ include: { [v]: true } })', ['users'], '1'],
+    ['prisma.user.findMany({ include: { posts: flag || false } })', ['Post', 'users'], '1'],
+    ['prisma.audit.findMany({ where: { user: v } })', ['Audit', 'users'], '1'],
+    ['prisma.audit.update({ where: { id: 1 }, data: { user: { update: { ...v } } } })', ['Audit', 'users'], '1'],
+    ['prisma.user.findMany({ include() { return v; } })', ['users'], '1'],
+    ['prisma.user.findMany({ include: { posts() { return v; } }, where: { posts() { return v; } } })', ['Post', 'users'], '2'],
+    [`prisma.audit.findMany({ where: ${deep} })`, ['Audit', 'Post', 'users'], '1'],
+    // 대조: 관계가 없는 모델의 값과 스칼라 필드의 값은 다른 테이블을 쓸 수 없다.
+    ['prisma.plain.findMany({ where: v })', ['Plain'], undefined],
+    ['prisma.user.findMany({ where: { id: v }, take: v })', ['users'], undefined],
+  ];
+  for (const [expression, tables, unresolved] of cases) {
+    assert.deepEqual(relationTables(expression), { tables, unresolved }, expression);
+  }
+});

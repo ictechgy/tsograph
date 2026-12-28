@@ -90,7 +90,8 @@ function expressChain(target: RouterTarget, member: string, call: ts.CallExpress
     return [{ instance: target.instance, basePaths: [], routePath, routeNode: call, routeTimeline: frame.timeline }];
   }
   if (member === 'get' && call.arguments.length === 1) return [];
-  return expressAdapter.memberNames.has(member) ? [target] : [];
+  // `param(name, fn)`·`engine(ext, fn)`은 등록이 아니지만 같은 앱을 돌려준다.
+  return expressAdapter.memberNames.has(member) || member === 'param' || member === 'engine' ? [target] : [];
 }
 
 /**
@@ -337,7 +338,7 @@ function fallbackVerdict(fn: ts.Expression, frame: Frame, context: InterpreterCo
 }
 
 /** 404만 응답하는지 증명하지 못한 `use()` 함수의 한계 설명이다. */
-const UNCLEAR_FALLBACK = 'a use() function that writes a 404 status on some paths; tsograph could not prove whether every response is a 404';
+const UNCLEAR_FALLBACK = 'a use() function that writes a 404 status on some paths, or that only throws or hands the response to another function; tsograph could not prove whether every response is a 404';
 
 /**
  * `app.set('strict routing', true)`·`app.enable(...)`·`app.disable(...)`를 기록한다.

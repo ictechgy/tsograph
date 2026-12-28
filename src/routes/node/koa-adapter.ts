@@ -5,7 +5,9 @@
  * 재확인):
  * - `router.METHOD([name,] path, ...middleware)`: 둘째 인자가 문자열·정규식이면 첫 인자는 이름이다. 배열 경로는 레이어를
  *   여럿 만든다. GET 레이어는 HEAD도 받는다. `all`은 Node `http.METHODS` 전부다. 레이어 경로는 등록 시점에 라우터
- *   `prefix`를 붙인다(`/` 경로는 strict가 아니면 접두사만).
+ *   `prefix`를 붙인다(`/` 경로는 strict가 아니면 접두사만). `router.prefix(p)`를 뒤에 부르면 15.0.0까지는 이미 등록한 레이어
+ *   앞에 `p`를 덧붙이고(`/p/a` → `/pre/p/a`), 15.1.0부터는 접두사를 갈아 끼운다(`/pre/a`). {@link ownPrefixes}
+ * - `router.register(path, methods, middleware, opts)`는 method 배열로 레이어를 하나 만든다. 동사 메서드가 쓰는 공개 메서드다.
  * - `router.routes()` 미들웨어는 경로와 method가 맞는 레이어를 **스택 순서**로 합성한다. 핸들러가 `next`를 부르지 않으면
  *   뒤 레이어는 돌지 않는다 — 둘째 매개변수(`next`)가 있는 핸들러에는 `order`를 싣지 않는다. 맞는 route가 없으면 다음 앱
  *   미들웨어로 넘어가므로 앱의 `use` 순서가 라우터 사이 순서다.
@@ -47,7 +49,7 @@ const CONTRACT_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTI
 /** Koa 어댑터다. */
 export const koaAdapter: FrameworkAdapter = {
   framework: 'koa',
-  memberNames: new Set([...KOA_VERBS, 'all', 'use', 'prefix', 'routes', 'middleware', 'redirect']),
+  memberNames: new Set([...KOA_VERBS, 'all', 'use', 'prefix', 'routes', 'middleware', 'redirect', 'register']),
   creation: koaCreation,
   chain: koaChain,
   record: koaRecord,
@@ -83,7 +85,8 @@ function koaCreation(node: ts.CallExpression | ts.NewExpression, context: Interp
 }
 
 /**
- * 멤버 호출이 돌려주는 대상이다. `routes()`·`middleware()`는 라우터를 가리키는 디스패치 미들웨어다.
+ * 멤버 호출이 돌려주는 대상이다. `routes()`·`middleware()`는 라우터를 가리키는 디스패치 미들웨어다. `param()`은 라우터를
+ * 돌려주고, `register()`는 레이어를 돌려주므로 라우터가 아니다.
  *
  * @param target 대상
  * @param member 멤버 이름
@@ -91,7 +94,7 @@ function koaCreation(node: ts.CallExpression | ts.NewExpression, context: Interp
  */
 function koaChain(target: RouterTarget, member: string): readonly RouterTarget[] {
   if (target.instance.kind === 'app') return member === 'use' ? [target] : [];
-  return koaAdapter.memberNames.has(member) ? [target] : [];
+  return member === 'param' || (member !== 'register' && koaAdapter.memberNames.has(member)) ? [target] : [];
 }
 
 /**
@@ -107,6 +110,7 @@ function koaRecord(target: RouterTarget, member: string, call: ts.CallExpression
   if (member === 'use') return recordUse(target, call, site, context);
   if (target.instance.kind === 'app') return;
   if (KOA_VERBS.has(member) || member === 'all') return recordVerb(target, member, call, site, context);
+  if (member === 'register') return recordRegister(target, call, site, context);
   if (member === 'prefix' && call.arguments[0] !== undefined) {
     context.emit({ kind: 'setting', target, key: 'prefix', value: undefined, path: { value: context.resolvePath(call.arguments[0], site.frame), node: call.arguments[0] }, site });
     return;
@@ -147,6 +151,52 @@ function recordVerb(target: RouterTarget, member: string, call: ts.CallExpressio
     registrationNode: call,
   });
 }
+
+/**
+ * `router.register(path, methods, middleware, opts)`를 기록한다. 미들웨어는 함수 하나나 배열이다(배열이면 마지막이 핸들러).
+ * method를 읽지 못하면 method를 모르는 등록이고, 빈 method 배열은 `use()`와 같은 넘기는 레이어다. 인자가 펼침이거나 method를
+ * 배열로 주지 않았거나 레이어의 매칭을 바꾸는 옵션({@link LAYER_OPTIONS})이 있으면 경로를 확정하지 않고 `route-coverage:`로 알린다.
+ *
+ * @param target 대상
+ * @param call 호출
+ * @param site 위치
+ * @param context 문맥
+ */
+function recordRegister(target: RouterTarget, call: ts.CallExpression, site: EventSite, context: InterpreterContext): void {
+  const [path, methodList, middleware, options] = call.arguments;
+  if (path === undefined || methodList === undefined || middleware === undefined || call.arguments.some(ts.isSpreadElement)
+    || (context.checker.getTypeAtLocation(methodList).flags & ts.TypeFlags.StringLike) !== 0
+    || (options !== undefined && LAYER_OPTIONS.some((name) => context.lookupProperty(options, name, site.frame).kind !== 'absent'))) {
+    const unknownPath: PathArgument = { value: { kind: 'unknown' }, node: call };
+    context.emit({ kind: 'provided', target, prefix: unknownPath, methods: undefined, prefixKind: 'route-coverage', description: 'a @koa/router register() call whose arguments or layer options tsograph could not read', site });
+    return;
+  }
+  const list = unwrap(methodList);
+  if (ts.isArrayLiteralExpression(list) && list.elements.length === 0) {
+    context.emit({ kind: 'middleware', target, site });
+    return;
+  }
+  const verbs = context.resolvePaths(methodList, site.frame).map(({ value }) => (value.kind === 'literal' ? value.text.toUpperCase() : undefined));
+  const methodDynamic = verbs.length === 0 || verbs.includes(undefined);
+  const known = [...new Set(verbs.filter((verb): verb is string => verb !== undefined))];
+  const functions = unwrap(middleware);
+  const handler = ts.isArrayLiteralExpression(functions) ? functions.elements.at(-1) ?? middleware : middleware;
+  context.emit({
+    kind: 'route',
+    target,
+    methods: methodDynamic ? ['ANY'] : known.filter((verb) => CONTRACT_METHODS.has(verb)) as RouteDeclMethod[],
+    unsupportedMethods: methodDynamic ? [] : known.filter((verb) => !CONTRACT_METHODS.has(verb)),
+    paths: context.resolvePaths(path, site.frame),
+    handler: context.resolveHandler(handler, site.frame, 1, call),
+    narrowed: false,
+    methodDynamic,
+    site,
+    registrationNode: call,
+  });
+}
+
+/** `register()`의 옵션 중 레이어가 받는 요청을 바꾸는 것이다(`name` 같은 나머지는 매칭과 무관하다). */
+const LAYER_OPTIONS = ['prefix', 'end', 'strict', 'sensitive', 'pathAsRegExp'];
 
 /**
  * 앱·라우터의 `use()`를 기록한다: 라우터(`routes()`)는 mount, 정적 파일은 제공 경로, 패키지 미들웨어는 분류, `next`를
@@ -272,7 +322,7 @@ function fallbackVerdict(fn: ts.Expression, frame: Frame, context: InterpreterCo
 }
 
 /** 404만 응답하는지 증명하지 못한 `use()` 함수의 한계 설명이다. */
-const UNCLEAR_FALLBACK = 'a use() function that writes a 404 status on some paths; tsograph could not prove whether every response is a 404';
+const UNCLEAR_FALLBACK = 'a use() function that writes a 404 status on some paths, or that only throws or hands the response to another function; tsograph could not prove whether every response is a 404';
 
 /**
  * 타입 주석이 @koa/router `Router`인 매개변수면 붙는 위치를 모르는 라우터로 본다.
@@ -298,6 +348,8 @@ type KoaGrammar = 6 | 8 | undefined;
 interface FlattenContext {
   readonly byInstance: ReadonlyMap<RouterInstance, readonly RouterEvent[]>;
   readonly grammar: KoaGrammar;
+  /** `prefix()`가 이미 등록한 레이어의 접두사를 갈아 끼우는지(모르면 undefined) */
+  readonly prefixReplaces: () => boolean | undefined;
   readonly routes: FlatRoute[];
   readonly provided: FlatProvided[];
   middlewareCount: number;
@@ -311,7 +363,6 @@ interface FlattenContext {
 
 /** 라우터 경로 옵션이다. */
 interface RouterPolicy {
-  readonly prefix: PathValue;
   readonly strict: boolean | undefined;
   readonly sensitive: boolean | undefined;
   readonly exclusive: boolean | undefined;
@@ -332,14 +383,15 @@ interface OuterPrefix {
  * @param instances 인스턴스
  * @param events 사건
  * @param routerMajor 라우터 주 버전(모르면 undefined)
+ * @param prefixReplaces `prefix()`가 이미 등록한 레이어의 접두사를 갈아 끼우는지
  * @param budget 사실 하한 계수기(상한을 넘으면 펼치기를 멈춘다)
  * @returns Koa 추출 결과
  */
-export function flattenKoa(project: NodeProject, instances: readonly RouterInstance[], events: readonly RouterEvent[], routerMajor: number | undefined, budget: NodeFactBudget): FrameworkRoutes {
+export function flattenKoa(project: NodeProject, instances: readonly RouterInstance[], events: readonly RouterEvent[], routerMajor: number | undefined, prefixReplaces: () => boolean | undefined, budget: NodeFactBudget): FrameworkRoutes {
   const koa = instances.filter((instance) => instance.framework === 'koa');
   const koaEvents = events.filter((event) => event.target.instance.framework === 'koa');
   const grammar: KoaGrammar = routerMajor === undefined ? undefined : routerMajor >= 14 ? 8 : 6;
-  const context: FlattenContext = { byInstance: eventsByInstance(koaEvents), grammar, routes: [], provided: [], middlewareCount: 0, exclusiveRoutes: 0, active: new Set(), budget, conditionalDepth: 0 };
+  const context: FlattenContext = { byInstance: eventsByInstance(koaEvents), grammar, prefixReplaces, routes: [], provided: [], middlewareCount: 0, exclusiveRoutes: 0, active: new Set(), budget, conditionalDepth: 0 };
   const mounted = new Set(koaEvents.flatMap((event) => (event.kind === 'mount' ? event.children.map((child) => child.instance) : [])));
   for (const root of koa.filter((instance) => !mounted.has(instance))) {
     const counter: OrderCounter = { group: root.kind === 'opaque' ? undefined : instanceGroupName('koa', project, root), next: 0, assigned: new Map() };
@@ -350,25 +402,71 @@ export function flattenKoa(project: NodeProject, instances: readonly RouterInsta
 }
 
 /**
- * 라우터의 경로 옵션을 정한다. `prefix()` 호출이 있으면 순서를 증명한 마지막 값만 쓰고, 아니면 모른다.
+ * 라우터의 경로 옵션을 정한다.
  *
  * @param instance 인스턴스
- * @param events 그 인스턴스의 사건
  * @returns 옵션
  */
-function policyOf(instance: RouterInstance, events: readonly RouterEvent[]): RouterPolicy {
-  const settings = events.filter((event): event is SettingEvent => event.kind === 'setting' && event.key === 'prefix');
-  const constructorPrefix = (instance.options['prefix'] as PathValue | undefined) ?? { kind: 'literal', text: '' };
-  const { ordered } = partitionEvents(instance, settings, undefined);
-  const prefix = settings.length === 0 ? constructorPrefix : ordered.length === settings.length ? (ordered.at(-1) as SettingEvent).path!.value : { kind: 'unknown' as const };
-  const normalized = prefix.kind === 'literal' ? { kind: 'literal' as const, text: prefix.text.replace(/\/$/u, '') } : prefix;
+function policyOf(instance: RouterInstance): RouterPolicy {
   return {
-    prefix: normalized,
     strict: instance.options['strict'] as boolean | undefined,
     sensitive: instance.options['sensitive'] as boolean | undefined,
     exclusive: instance.options['exclusive'] as boolean | undefined,
     host: instance.options['host'] === true,
   };
+}
+
+/**
+ * 라우터 자신이 사건마다 붙이는 접두사 조각(안쪽부터)을 정하는 함수를 만든다. `prefix()` 호출이 없으면 생성자 접두사다. 15.1.0부터는
+ * 마지막 `prefix()`가 등록 시점과 무관하게 모든 레이어의 접두사를 갈아 끼우고, 그 전에는 레이어가 등록 시점의 접두사를 갖고
+ * 그 뒤의 `prefix()`마다 앞에 덧붙는다. `prefix()`나 등록의 순서를 증명하지 못했거나, 버전을 모르는데 두 규칙이 다르면 모른다.
+ *
+ * @param instance 인스턴스
+ * @param ordered 순서를 증명한 사건(위치 순)
+ * @param unordered 순서를 증명하지 못한 사건
+ * @param replaces `prefix()`가 갈아 끼우는지
+ * @returns 사건 → 접두사 조각
+ */
+function ownPrefixes(instance: RouterInstance, ordered: readonly RouterEvent[], unordered: readonly RouterEvent[], replaces: () => boolean | undefined): (event: RouterEvent) => readonly PathValue[] {
+  const unknown: readonly PathValue[] = [{ kind: 'unknown' }];
+  const initial = withoutEndSlash((instance.options['prefix'] as PathValue | undefined) ?? { kind: 'literal', text: '' });
+  if (unordered.some(isPrefixSetting)) return () => unknown;
+  const settings = ordered.filter(isPrefixSetting).map((event) => withoutEndSlash(event.path!.value));
+  if (settings.length === 0) return () => [initial];
+  const replaced = [settings.at(-1)!];
+  const accumulated = new Map<RouterEvent, readonly PathValue[]>();
+  let current = initial;
+  let passed = 0;
+  for (const event of ordered) {
+    if (isPrefixSetting(event)) current = settings[passed++]!;
+    else accumulated.set(event, [current, ...settings.slice(passed)].filter((piece) => piece.kind !== 'literal' || piece.text !== ''));
+  }
+  return (event) => {
+    const pieces = accumulated.get(event) ?? unknown;
+    if (JSON.stringify(pieces) === JSON.stringify(replaced)) return pieces;
+    const isReplaced = replaces();
+    return isReplaced === undefined ? unknown : isReplaced ? replaced : pieces;
+  };
+}
+
+/**
+ * `router.prefix()` 설정 사건인지 본다.
+ *
+ * @param event 사건
+ * @returns 맞으면 true
+ */
+function isPrefixSetting(event: RouterEvent): event is SettingEvent {
+  return event.kind === 'setting' && event.key === 'prefix';
+}
+
+/**
+ * 접두사의 끝 슬래시를 뗀다(`Router.prefix()`).
+ *
+ * @param prefix 접두사
+ * @returns 뗀 접두사
+ */
+function withoutEndSlash(prefix: PathValue): PathValue {
+  return prefix.kind === 'literal' ? { kind: 'literal', text: prefix.text.replace(/\/$/u, '') } : prefix;
 }
 
 /**
@@ -385,10 +483,12 @@ function walkInstance(context: FlattenContext, instance: RouterInstance, outer: 
   if (context.active.has(instance)) return;
   context.active.add(instance);
   const events = context.byInstance.get(instance) ?? [];
-  const policy = policyOf(instance, events);
+  const policy = policyOf(instance);
   const { ordered, unordered } = partitionEvents(instance, events, cutoff);
-  for (const event of ordered) handleEvent(context, event, outer, policy, counter, isOrdered);
-  for (const event of unordered) handleEvent(context, event, outer, policy, counter, false);
+  const own = ownPrefixes(instance, ordered, unordered, context.prefixReplaces);
+  const prefixed = (event: RouterEvent): OuterPrefix => ({ pieces: [...own(event), ...outer.pieces], anchor: outer.anchor });
+  for (const event of ordered) handleEvent(context, event, prefixed(event), policy, counter, isOrdered);
+  for (const event of unordered) handleEvent(context, event, prefixed(event), policy, counter, false);
   context.active.delete(instance);
 }
 
@@ -397,7 +497,7 @@ function walkInstance(context: FlattenContext, instance: RouterInstance, outer: 
  *
  * @param context 펼치기 문맥
  * @param event 사건
- * @param outer 바깥 접두사
+ * @param outer 이 사건에 붙는 접두사(라우터 자신의 것부터)
  * @param policy 라우터 옵션
  * @param counter 순서 계수기
  * @param isOrdered 순서를 증명했는지
@@ -405,8 +505,8 @@ function walkInstance(context: FlattenContext, instance: RouterInstance, outer: 
 function handleEvent(context: FlattenContext, event: RouterEvent, outer: OuterPrefix, policy: RouterPolicy, counter: OrderCounter, isOrdered: boolean): void {
   if (!context.budget.visit()) return;
   if (event.kind === 'route') return routeEvent(context, event, outer, policy, counter, isOrdered);
-  if (event.kind === 'mount') return mountEvent(context, event, outer, policy, counter, isOrdered);
-  if (event.kind === 'provided') return context.provided.push(providedOf(context, event, outer, policy)), undefined;
+  if (event.kind === 'mount') return mountEvent(context, event, outer, counter, isOrdered);
+  if (event.kind === 'provided') return context.provided.push(providedOf(context, event, outer)), undefined;
   if (event.kind === 'middleware') context.middlewareCount += 1;
 }
 
@@ -415,7 +515,7 @@ function handleEvent(context: FlattenContext, event: RouterEvent, outer: OuterPr
  *
  * @param context 펼치기 문맥
  * @param event 사건
- * @param outer 바깥 접두사
+ * @param outer 이 사건에 붙는 접두사(라우터 자신의 것부터)
  * @param policy 라우터 옵션
  * @param counter 순서 계수기
  * @param isOrdered 순서를 증명했는지
@@ -423,10 +523,10 @@ function handleEvent(context: FlattenContext, event: RouterEvent, outer: OuterPr
 function routeEvent(context: FlattenContext, event: RouteEvent, outer: OuterPrefix, policy: RouterPolicy, counter: OrderCounter, isOrdered: boolean): void {
   if (policy.exclusive === true) context.exclusiveRoutes += event.paths.length;
   for (const [element, path] of event.paths.entries()) {
-    const joined = joinKoa([path.value, policy.prefix, ...outer.pieces], policy.strict === true);
+    const joined = joinKoa([path.value, ...outer.pieces], policy.strict === true);
     const compiled = compileJoined(context, joined, event.openEnded === true);
     const conditional = event.site.conditional || context.conditionalDepth > 0;
-    const provable = isOrdered && policy.exclusive === false && !event.handler.mayCallNext && !conditional;
+    const provable = isOrdered && policy.exclusive === false && !event.methodDynamic && !event.handler.mayCallNext && !conditional;
     const route: FlatRoute = {
       handler: event.handler,
       unsupportedMethods: event.unsupportedMethods,
@@ -451,14 +551,13 @@ function routeEvent(context: FlattenContext, event: RouteEvent, outer: OuterPref
  *
  * @param context 펼치기 문맥
  * @param event 사건
- * @param outer 바깥 접두사
- * @param policy 부모 라우터 옵션
+ * @param outer 이 사건에 붙는 접두사(라우터 자신의 것부터)
  * @param counter 순서 계수기
  * @param isOrdered 순서를 증명했는지
  */
-function mountEvent(context: FlattenContext, event: MountEvent, outer: OuterPrefix, policy: RouterPolicy, counter: OrderCounter, isOrdered: boolean): void {
+function mountEvent(context: FlattenContext, event: MountEvent, outer: OuterPrefix, counter: OrderCounter, isOrdered: boolean): void {
   const cutoff: CopyCutoff | undefined = event.mode === 'copy' ? { root: event.site.frame.root, position: event.site.position } : undefined;
-  const pieces = event.target.instance.kind === 'app' ? outer.pieces : [...(event.prefix === undefined ? [] : [event.prefix.value]), policy.prefix, ...outer.pieces];
+  const pieces = event.prefix === undefined ? outer.pieces : [event.prefix.value, ...outer.pieces];
   for (const child of event.children) {
     const conditional = isConditionalMount(event.site, child);
     walkMounted(context, conditional, () => walkInstance(context, child.instance, { pieces, anchor: outer.anchor }, counter, cutoff, isOrdered && !conditional));
@@ -476,9 +575,10 @@ function joinKoa(pieces: readonly PathValue[], strict: boolean): PathValue {
   let current = pieces[0]!;
   for (const piece of pieces.slice(1)) {
     if (piece.kind === 'unknown' || current.kind === 'unknown') return { kind: 'unknown' };
-    if (piece.kind === 'partial') return { kind: 'partial', head: piece.head };
-    if (piece.text === '') continue;
-    if (current.kind === 'partial') current = { kind: 'partial', head: piece.text + current.head };
+    if (piece.kind === 'literal' && piece.text === '') continue;
+    // 앞부분만 아는 조각 안쪽은 모르지만, 그 바깥 접두사는 마저 붙인다.
+    if (piece.kind === 'partial') current = { kind: 'partial', head: piece.head };
+    else if (current.kind === 'partial') current = { kind: 'partial', head: piece.text + current.head };
     else current = { kind: 'literal', text: current.text === '/' && !strict ? piece.text : piece.text + current.text };
   }
   return current;
@@ -538,15 +638,13 @@ function compileKoaPath(grammar: KoaGrammar, path: string): CompiledPath {
  *
  * @param context 펼치기 문맥
  * @param event 제공 사건
- * @param outer 바깥 접두사
- * @param policy 라우터 옵션
+ * @param outer 이 사건에 붙는 접두사(라우터 자신의 것부터)
  * @returns 펼친 제공 경로
  */
-function providedOf(context: FlattenContext, event: ProvidedEvent, outer: OuterPrefix, policy: RouterPolicy): FlatProvided {
+function providedOf(context: FlattenContext, event: ProvidedEvent, outer: OuterPrefix): FlatProvided {
   const base = { prefixKind: event.prefixKind, description: event.description };
   if (outer.anchor !== 'root') return { ...base, scope: undefined };
-  const pieces = event.target.instance.kind === 'app' ? outer.pieces : [policy.prefix, ...outer.pieces];
-  const joined = joinKoa([event.prefix?.value ?? { kind: 'literal', text: '/' }, ...pieces], false);
+  const joined = joinKoa([event.prefix?.value ?? { kind: 'literal', text: '/' }, ...outer.pieces], false);
   const compiled = compileJoined(context, joined, false).path;
   const prefixes = prefixTemplates(compiled.kind === 'variants' ? compiled.variants : compiled.prefixes ?? []);
   if (prefixes.length === 0) return { ...base, scope: undefined };

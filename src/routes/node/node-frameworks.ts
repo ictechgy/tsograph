@@ -15,7 +15,8 @@ export interface DetectedFrameworks {
   readonly express?: { readonly major: number | undefined };
   /** `pluginEncapsulate`는 설치될 수 있는 `fastify-plugin`이 `encapsulate` 옵션을 읽는지 처음 물을 때 정하는 함수다({@link fastifyPluginEncapsulate}) */
   readonly fastify?: { readonly major: number | undefined; readonly pluginEncapsulate: FastifyPluginEncapsulateLookup };
-  readonly koa?: { readonly routerPackage: string | undefined; readonly routerMajor: number | undefined };
+  /** `prefixReplaces`는 {@link koaPrefixReplaces}를 처음 물을 때 정하는 함수다 */
+  readonly koa?: { readonly routerPackage: string | undefined; readonly routerMajor: number | undefined; readonly prefixReplaces: () => boolean | undefined };
   readonly nest?: { readonly major: number | undefined; readonly adapters: readonly ('express' | 'fastify')[]; readonly expressMajor: number | undefined };
   /** `next` 의존성 선언 */
   readonly next: boolean;
@@ -64,7 +65,7 @@ export function detectFrameworks(dependencies: ProjectDependencies): DetectedFra
     ...(has('hono') ? { hono: { major: verify('hono') } } : {}),
     ...(has('express') ? { express: { major: verify('express') } } : {}),
     ...(has('fastify') ? { fastify: { major: verify('fastify'), pluginEncapsulate: memoized(() => fastifyPluginEncapsulate(dependencies)) } } : {}),
-    ...(has('koa') || routerPackage !== undefined ? { koa: { routerPackage, routerMajor: routerPackage === undefined ? undefined : verify(routerPackage) } } : {}),
+    ...(has('koa') || routerPackage !== undefined ? { koa: { routerPackage, routerMajor: routerPackage === undefined ? undefined : verify(routerPackage), prefixReplaces: memoized(() => koaPrefixReplaces(dependencies, routerPackage)) } } : {}),
     ...(has('@nestjs/core') ? { nest: { major: nestMajor, adapters: nestAdapters.length === 0 ? ['express'] : nestAdapters, expressMajor: nestExpressMajor(nestMajor) } } : {}),
     next: has('next'),
     unsupported: UNSUPPORTED_SERVER_PACKAGES.filter(has),
@@ -101,6 +102,21 @@ function memoized<T>(compute: () => T): () => T {
     }
     return value;
   };
+}
+
+/**
+ * 라우터의 `prefix()`가 이미 등록한 레이어의 접두사를 갈아 끼우는지(true), 그 앞에 덧붙이는지(false) 정한다. 실제 실행으로 확인했다:
+ * @koa/router 12.0.2·13.1.1·14.0.0·15.0.0과 koa-router 12.0.1·13.0.1·14.0.0은 덧붙이고, @koa/router 15.1.0·15.7.0은 갈아 끼운다.
+ * 확인하지 않은 다음 주 버전(16 이상)과 구간을 정하지 못한 경우는 모른다.
+ *
+ * @param dependencies 프로젝트 의존성
+ * @param routerPackage 라우터 패키지 이름
+ * @returns 갈아 끼우면 true, 덧붙이면 false, 모르면 undefined
+ */
+function koaPrefixReplaces(dependencies: ProjectDependencies, routerPackage: string | undefined): boolean | undefined {
+  if (routerPackage === undefined) return undefined;
+  if (dependencies.versionWithin(routerPackage, '15.1.0', '16.0.0') === true) return true;
+  return dependencies.versionWithin(routerPackage, '0.0.0', '15.1.0') === true ? false : undefined;
 }
 
 /**

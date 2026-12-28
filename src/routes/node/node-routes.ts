@@ -45,6 +45,8 @@ export interface NodeRoutesResult {
     readonly unresolvedParameterRoutes: number;
     /** 따라가지 못하는 쓰기(구조 분해·반복문 대상·복합 대입·별칭을 통한 속성 쓰기)를 거친 라우터 참조 수 */
     readonly unfollowedWriteRouters: number;
+    /** 라우터에서 온 값인데 라우터로 풀지 못한 수신자에 대한 등록 모양의 호출 자리 수 */
+    readonly unfollowedRegistrations: number;
     /** 분석한(테스트 제외 등) 파일 중 구문 오류가 있는 파일 수 */
     readonly syntaxErrorFiles: number;
     /** 분석할(테스트 제외 등) 파일 중 구문 중첩이 상한을 넘거나 파싱이 호출 스택을 넘겨 Program에서 뺀 파일 수 */
@@ -96,14 +98,14 @@ function extractNodeContext(input: NodeRoutesInput, frameworks: DetectedFramewor
   const budget = new NodeFactBudget(MAX_ROUTE_FACTS);
   if (frameworks.hono !== undefined) results.push(flattenHono(project, interpretation.instances, interpretation.events, budget));
   if (frameworks.express !== undefined) results.push(flattenExpress(project, interpretation.instances, interpretation.events, frameworks.express.major, budget));
-  if (frameworks.koa !== undefined) results.push(flattenKoa(project, interpretation.instances, interpretation.events, frameworks.koa.routerMajor, budget));
+  if (frameworks.koa !== undefined) results.push(flattenKoa(project, interpretation.instances, interpretation.events, frameworks.koa.routerMajor, frameworks.koa.prefixReplaces, budget));
   if (frameworks.fastify !== undefined) results.push(flattenFastify(project, interpretation.instances, interpretation.events, frameworks.fastify.major));
   if (frameworks.nest !== undefined) results.push(...extractNestRoutes(project, frameworks.nest, includeFile));
   const syntaxErrorFiles = [...project.files].filter(([path, sourceFile]) => includeFile(path) && hasParseErrors(sourceFile)).length;
   const deeplyNestedFiles = project.deeplyNestedFiles.filter(includeFile).length;
   return { detected: frameworks, analysis: {
     project, frameworks: results, truncatedCalls: interpretation.truncatedCalls,
-    unfollowedRouterCalls: interpretation.unfollowedRouterCalls, unboundRouterArguments: interpretation.unboundRouterArguments, unresolvedParameterRoutes: interpretation.unresolvedParameterRoutes, unfollowedWriteRouters: interpretation.unfollowedWriteRouters, syntaxErrorFiles, deeplyNestedFiles, factLimitCause: budget.exceededCause,
+    unfollowedRouterCalls: interpretation.unfollowedRouterCalls, unboundRouterArguments: interpretation.unboundRouterArguments, unresolvedParameterRoutes: interpretation.unresolvedParameterRoutes, unfollowedWriteRouters: interpretation.unfollowedWriteRouters, unfollowedRegistrations: interpretation.unfollowedRegistrations, syntaxErrorFiles, deeplyNestedFiles, factLimitCause: budget.exceededCause,
   } };
 }
 

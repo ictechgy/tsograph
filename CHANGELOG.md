@@ -4,6 +4,34 @@
 
 ## [Unreleased]
 
+Opus 5.6 리뷰(2026-12-28, 0.12.0 기준)에서 확인된 High·Medium 결함을 고쳤다. 항목 끝의 괄호는 리뷰의 발견 번호다.
+
+### Fixed
+
+- routes: 인스턴스를 돌려주는 체인 메서드 뒤의 라우트가 한계도 없이 사라지던 문제를 고쳤다(H-1). Fastify `withTypeProvider`·
+  `setErrorHandler`·`addHook`·`decorate*` 등, Hono `onError`·`notFound`, Express `param`·`engine`, @koa/router `param` 뒤의 등록을
+  읽는다. 라우터에서 왔지만 모르는 메서드를 거친 값에 하는 등록은 `route-coverage:`로 센다.
+- routes: `throw`만 하거나 응답 객체를 다른 함수에 넘기기만 하는 `use()` 함수(`throw new NotFoundError()`, `sendNotFound(res)`)를
+  `ANY /{**}`로 확정하던 문제를 고쳤다(H-2). 404인지 모르므로 `route-coverage:`로 알린다. 그 한계의 문구가 바뀌었다.
+- schema: CTE 안과 CTE 뒤의 `UPDATE`가 쓰는 테이블이 빠지던 문제를 고쳤다(H-3).
+- schema: Prisma 인자의 관계 필드(`include`·`select`·관계 필터·중첩 쓰기·`orderBy`·`_count`)가 쓰는 테이블과 암시적 다대다 조인
+  테이블을 낸다(H-4). 변수·전개·계산된 키라 관계를 담았는지 모르는 값은 새 한계 `unresolved-prisma-relations:`로 센다.
+- routes: 계산된 멤버 등록(`app[method](path, h)`)이 조용히 빠지던 문제를 고쳤다(M-1). 이름이 상수면 사실이고, 아니면 그 경로의
+  `route-coverage:`다. 객체 배열을 도는 등록(`[{ p: '/a' }, { p: '/b' }].forEach((r) => app.get(r.p, h))`)의 경로를 첫 원소로
+  확정하던 문제도 고쳐 dynamic으로 낸다.
+- routes: NestJS `@Sse()`(GET)와 `@RequestMapping({ path, method })`를 읽는다(M-2). method를 읽지 못하면 `route-coverage:`로 센다.
+  같은 이유로 빠지던 `@QueryMethod()`는 계약 밖 동사로 알린다.
+- routes: 기다리지 않은 async 함수의 `await` 뒤 등록에 틀린 `order`를 싣던 문제를 고쳤다(M-3). 앞지를 수 있는 등록이 있으면 순서를
+  싣지 않는다.
+- routes: @koa/router 15.0.0까지 `prefix()`가 이미 등록한 레이어 앞에 누적되는 것을 반영하고(15.1.0부터는 갈아 끼운다),
+  `register()`를 읽는다(M-4). 버전을 정하지 못했는데 두 규칙이 다르면 dynamic이다. 전환 버전은 실제 라우터를 실행해 확인했다.
+- schema: SQL 어휘 처리를 고쳤다(M-5). 괄호 조인의 첫 테이블, 인용 별칭 뒤의 목록, `COPY`, `STRAIGHT_JOIN`, `UPDATE IGNORE`를 읽고
+  달러 인용 문자열 안은 읽지 않는다(함수·`DO` 본문은 읽는다). `\`와 `#`는 방언마다 뜻이 달라, 해석에 따라 관계가 갈리면 공통
+  관계만 내고 미해석(dynamic) 하나를 더한다.
+
+H-3·M-5의 SQL 규칙은 아직 공유 벡터(`conformance/sql-relations.json`)와 형제 도구에 없다. 벡터를 고치려면 isthmus와 다른
+생산자를 함께 바꿔야 해서 미뤘고, 그때까지 이런 SQL에서는 도구마다 관계가 다를 수 있다.
+
 ## [0.12.0] - 2026-12-27
 
 4개 모델 병렬 감사(2026-12-26, `8b762d5` 기준)에서 확인된 결함을 고쳤다. 항목 끝의 괄호는 감사 보고서의 발견 번호다.

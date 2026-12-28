@@ -7,6 +7,8 @@
  *   수신자만 인정하고, 증명하지 못했지만 `<x>.<delegate>.<op>(` 모양인 호출은 개수로만 센다.
  * - delegate 호출 첫 인자의 `select`·`omit`·`where`·`data`·`cursor`·`create`·`update`·`orderBy`
  *   최상위 키와 `distinct`·`by` 문자열: 그 모델의 스칼라 필드일 때만 컬럼 사실.
+ * - 같은 인자 안의 관계 필드(`include`·`select`·`where`·`orderBy`·중첩 쓰기): 관계가 가리키는 모델의 테이블과 암시적 다대다
+ *   조인 테이블(위치는 관계 키). 규칙은 `prisma-relations.ts`에 있다.
  * - `$queryRaw`·`$executeRaw` 태그 템플릿과 `Prisma.sql` 조각: 보간은 바인드 파라미터라 `?`로 바꿔
  *   읽는다(관계 자리의 보간은 미해석 → dynamic). 중첩 `Prisma.sql`·`Prisma.raw('리터럴')`·
  *   `Prisma.empty`는 원문을 펼친다.
@@ -21,7 +23,8 @@ import type { BindingEvaluator, BindingKind, ClassMembers, EvaluationContext } f
 import { Scope } from './client-binding.ts';
 import type { ClientProvenance, KnowledgeRead, ProjectKnowledge } from './client-provenance.ts';
 import { enclosingSymbol, isFunctionLike } from './enclosing-symbol.ts';
-import type { CatalogModel, PrismaCatalog } from './prisma-catalog.ts';
+import type { CatalogModel, PrismaCatalog, ResolvedName } from './prisma-catalog.ts';
+import { PrismaRelationReader } from './prisma-relations.ts';
 import { dynamicChannel, type FactInput, type RelationFactSink } from './relation-facts.ts';
 import { bindingElements, type ScopeBuilder } from './scope-builder.ts';
 import type { SourceModule } from './source-module.ts';
@@ -37,6 +40,8 @@ export interface UsageCounts {
   unresolvedReceivers: number;
   /** 클라이언트에서 알 수 없는 delegate를 접근한 수(dynamic으로 냄)다. */
   unknownDelegates: number;
+  /** 관계 필드를 담았는지 읽지 못한 Prisma 인자 값 수다. */
+  unresolvedRelations: number;
 }
 
 /** 스캐너가 사실 입력을 넣는 곳이다(수집기 또는 스캔 기록). */
@@ -86,7 +91,7 @@ export function recordUsage(
   options: UsageRecordOptions = {},
 ): UsageRecord {
   const facts: FactInput[] = [];
-  const counts: UsageCounts = { dynamicRelations: 0, skippedSqlLiterals: 0, unresolvedReceivers: 0, unknownDelegates: 0 };
+  const counts: UsageCounts = { dynamicRelations: 0, skippedSqlLiterals: 0, unresolvedReceivers: 0, unknownDelegates: 0, unresolvedRelations: 0 };
   const target: FactTarget = { add: (input) => { facts.push(input); } };
   const knowledge = options.knowledge ?? provenance.knowledge;
   const { reads } = knowledge.record(() => {
@@ -108,6 +113,7 @@ export function commitUsage(record: UsageRecord, sink: FactTarget, counts: Usage
   counts.skippedSqlLiterals += record.counts.skippedSqlLiterals;
   counts.unresolvedReceivers += record.counts.unresolvedReceivers;
   counts.unknownDelegates += record.counts.unknownDelegates;
+  counts.unresolvedRelations += record.counts.unresolvedRelations;
 }
 
 /** Prisma 7 모델 delegate의 연산 이름이다. */
@@ -155,6 +161,8 @@ export class ClientUsageScanner {
   private readonly preconsumed: ReadonlySet<ts.Node>;
   /** 게이트가 소비한 같은 파일 const 문자열 리터럴 시작 위치다. */
   private readonly consumedLiteralStarts = new Set<number>();
+  /** delegate 인자의 관계 필드를 읽는다. */
+  private readonly relations: PrismaRelationReader;
   /** `$transaction` 콜백 함수 노드다. 첫 매개변수가 클라이언트다. */
   private readonly transactionCallbacks = new Set<ts.Node>();
   /**
@@ -191,6 +199,13 @@ export class ClientUsageScanner {
     this.sink = sink;
     this.counts = counts;
     this.preconsumed = preconsumed;
+    this.relations = new PrismaRelationReader({
+      use: (relation, at) => {
+        this.emitTable(relation.target.table, at);
+        if (relation.joinTable !== undefined) this.emitTable(relation.joinTable, at);
+      },
+      unresolved: () => { this.counts.unresolvedRelations++; },
+    });
   }
 
   /** 파일 전체를 스캔한다. */
@@ -403,8 +418,18 @@ export class ClientUsageScanner {
       this.emitDynamic(access, nameNode);
       return;
     }
-    if (model.table.dynamic) this.counts.dynamicRelations++;
-    this.emit(model.table.channel, undefined, model.table.dynamic, nameNode);
+    this.emitTable(model.table, nameNode);
+  }
+
+  /**
+   * 스키마 이름 표의 테이블 하나를 사실로 낸다. 이름을 확정하지 못한 테이블은 dynamic이다.
+   *
+   * @param table 테이블 이름
+   * @param at 위치 노드
+   */
+  private emitTable(table: ResolvedName, at: ts.Node): void {
+    if (table.dynamic) this.counts.dynamicRelations++;
+    this.emit(table.channel, undefined, table.dynamic, at);
   }
 
   /**
@@ -544,7 +569,7 @@ export class ClientUsageScanner {
   }
 
   /**
-   * delegate 연산 호출의 첫 인자에서 컬럼 사실을 읽는다.
+   * delegate 연산 호출의 첫 인자에서 관계 테이블과 컬럼 사실을 읽는다.
    *
    * @param delegateAccess `client.delegate` 식(호출의 수신자)
    * @param call 연산 호출
@@ -553,7 +578,9 @@ export class ClientUsageScanner {
   private readOperationArguments(delegateAccess: ts.Expression, call: ts.CallExpression, context: EvaluationContext): void {
     const model = this.delegateModel(delegateAccess, context);
     const [argument] = call.arguments;
-    if (model === undefined || argument === undefined || model.table.dynamic) return;
+    if (model === undefined || argument === undefined) return;
+    this.relations.readArguments(argument, model);
+    if (model.table.dynamic) return;
     const options = skipOuterExpressions(argument);
     if (!ts.isObjectLiteralExpression(options)) return;
     for (const property of options.properties) {

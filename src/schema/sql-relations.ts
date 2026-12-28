@@ -10,6 +10,9 @@
  * 관계 이름이 아닌 세 경우 — 함수 인자 안의 FROM(R1), 같은 문장의 CTE 이름(R2), `IS [NOT] DISTINCT FROM`의
  * 피연산자(R3) — 는 persistence 생산자 계열이 같은 공통 사례로 고정한 규칙이다. 이 이름을 relation-use로 내면
  * isthmus가 선언과 잇지 못해 거짓 `relation-use-without-decl` error를 낸다.
+ *
+ * 데이터 수정 CTE의 UPDATE, 괄호 조인의 첫 테이블, 인용 별칭, `COPY`, `STRAIGHT_JOIN`, `UPDATE IGNORE`, 달러 인용 문자열,
+ * 방언에 따라 갈리는 `\'`·`#`는 아직 공유 벡터에 없는 tsograph의 규칙이다(형제 도구보다 먼저 고쳤다).
  */
 
 /** SQL 어휘 하나다. 인용된 식별자는 키워드가 아니다. */
@@ -40,6 +43,29 @@ const symbolTokens = new Set(['.', ',', '(', ')', ';', '{', '}', '$', '?', ':', 
 /** 읽히지 않은 피연산자의 근거가 되는 플레이스홀더 기호다. */
 const placeholderSymbols = new Set(['{', '}', '$', '?', ':', '@']);
 
+/** 방언에 따라 뜻이 갈리는 두 문자의 해석이다. */
+interface SqlReading {
+  /** 보통 문자열 안의 `\`를 escape로 읽는지다(MySQL 기본은 그렇고 Postgres·SQLite·표준은 글자다). */
+  readonly backslashEscapes: boolean;
+  /** `#`부터 줄 끝까지를 주석으로 읽는지다(MySQL만 그렇다). */
+  readonly hashComments: boolean;
+}
+
+/** 기본 해석이다. 갈리는 문자가 없는 SQL은 이 해석 하나로 충분하다. */
+const defaultReading: SqlReading = { backslashEscapes: true, hashComments: false };
+
+/** 한 해석으로 나눈 어휘와, 그 해석을 믿을 근거다. */
+interface LexResult {
+  /** 어휘 목록이다. */
+  readonly tokens: SqlToken[];
+  /** 보통 문자열 안에 `\`가 있었는지다(다른 해석과 결과가 갈릴 수 있다). */
+  ambiguousBackslash: boolean;
+  /** 주석일 수도 연산자일 수도 있는 `#`가 있었는지다. */
+  ambiguousHash: boolean;
+  /** 닫히지 않은 문자열로 끝났는지다. 올바른 SQL이면 그 해석이 틀렸다는 뜻이다. */
+  unterminated: boolean;
+}
+
 /**
  * SQL 텍스트를 어휘로 나눈다.
  *
@@ -50,29 +76,129 @@ const placeholderSymbols = new Set(['{', '}', '$', '?', ':', '@']);
  * @returns 어휘 목록
  */
 export function lexSql(text: string): SqlToken[] {
+  return lexReading(text, defaultReading).tokens;
+}
+
+/**
+ * 한 방언 해석으로 SQL 텍스트를 어휘로 나눈다.
+ *
+ * @param text SQL 텍스트
+ * @param reading 방언 해석
+ * @returns 어휘와 해석의 근거
+ */
+function lexReading(text: string, reading: SqlReading): LexResult {
   const tokens: SqlToken[] = [];
+  const result: LexResult = { tokens, ambiguousBackslash: false, ambiguousHash: false, unterminated: false };
+  const dollars = lastDollarDelimiters(text);
+  let bodyEnd = text.length;
+  let bodyDelimiter = 0;
   let index = 0;
   while (index < text.length) {
+    if (index >= bodyEnd) {
+      // 본문 안의 닫히지 않은 문자열이 끝을 지나쳤으면 그 자리부터 이어 읽는다.
+      index = Math.max(index, bodyEnd + bodyDelimiter);
+      bodyEnd = text.length;
+      continue;
+    }
     const character = text[index]!;
+    const dollar = character === '$' ? dollarDelimiterAt(text, index) : undefined;
+    if (dollar !== undefined && dollars.get(dollar)! > index) {
+      const close = text.indexOf(dollar, index + dollar.length);
+      if (close >= 0 && close < bodyEnd) {
+        // 함수·DO 본문은 실행되는 SQL이라 계속 읽고, 그 밖의 달러 인용은 문자열이라 건너뛴다.
+        const codeBody = bodyEnd === text.length && opensCodeBody(tokens);
+        if (codeBody) {
+          bodyEnd = close;
+          bodyDelimiter = dollar.length;
+        }
+        index = codeBody ? index + dollar.length : close + dollar.length;
+        continue;
+      }
+    }
     if (character === '"' || character === '`' || character === '[') {
       index = lexQuoted(text, index, tokens);
     } else if (isIdentStart(text.charCodeAt(index))) {
       let end = index + 1;
-      while (end < text.length && isIdentPart(text.charCodeAt(end))) end++;
+      while (end < bodyEnd && isIdentPart(text.charCodeAt(end))) end++;
       tokens.push({ text: text.slice(index, end), quoted: false, offset: index });
       index = end;
     } else if (character === '-' && text[index + 1] === '-') {
       while (index < text.length && text[index] !== '\n') index++;
     } else if (character === '/' && text[index + 1] === '*') {
       index = skipBlockComment(text, index + 2);
+    } else if (character === '#' && mayOpenHashComment(text, index, tokens)) {
+      result.ambiguousHash = true;
+      index++;
+      while (reading.hashComments && index < text.length && text[index] !== '\n') index++;
     } else if (character === "'") {
-      index = skipStringLiteral(text, index + 1);
+      index = lexStringLiteral(text, index, reading, result);
     } else {
       if (symbolTokens.has(character)) tokens.push({ text: character, quoted: false, offset: index });
       index++;
     }
   }
-  return tokens;
+  return result;
+}
+
+/**
+ * 위치에서 시작하는 달러 인용 구분자(`$$`, `$tag$`)를 읽는다. `$1`이나 `$name` 플레이스홀더는 구분자가 아니다.
+ *
+ * @param text SQL 텍스트
+ * @param start `$` 위치
+ * @returns 구분자 또는 undefined
+ */
+function dollarDelimiterAt(text: string, start: number): string | undefined {
+  let end = start + 1;
+  while (end < text.length && text[end] !== '$' && isIdentPart(text.charCodeAt(end))) end++;
+  if (text[end] !== '$' || /^[0-9]/u.test(text[start + 1]!)) return undefined;
+  return text.slice(start, end + 1);
+}
+
+/**
+ * 달러 인용 구분자마다 마지막으로 나온 위치를 한 번의 훑기로 구한다. 닫히지 않은 구분자마다 끝까지 찾으면 서로 다른
+ * 구분자가 이어지는 입력에서 길이의 제곱이 된다.
+ *
+ * @param text SQL 텍스트
+ * @returns 구분자 → 마지막 위치
+ */
+function lastDollarDelimiters(text: string): Map<string, number> {
+  const last = new Map<string, number>();
+  for (let index = text.indexOf('$'); index >= 0; index = text.indexOf('$', index + 1)) {
+    const delimiter = dollarDelimiterAt(text, index);
+    if (delimiter !== undefined) last.set(delimiter, index);
+  }
+  return last;
+}
+
+/**
+ * 다음 달러 인용이 함수·`DO` 블록의 본문 자리인지 본다(`AS $$`, `DO $$`, `DO LANGUAGE plpgsql $$`).
+ *
+ * @param tokens 앞선 어휘
+ * @returns 본문 자리면 true
+ */
+function opensCodeBody(tokens: readonly SqlToken[]): boolean {
+  const previous = tokens.at(-1);
+  if (previous === undefined || previous.quoted) return false;
+  const word = previous.text.toLowerCase();
+  const before = tokens.at(-2);
+  return word === 'as' || word === 'do' || (before !== undefined && !before.quoted && before.text.toLowerCase() === 'language');
+}
+
+/**
+ * `#`가 MySQL 주석을 열 수 있는 자리인지 본다. Postgres의 JSON 연산자(`#>`, `#>>`, `#-`)와 관계 자리의 SQL Server 임시
+ * 테이블(`FROM #tmp`)은 주석이 아니다.
+ *
+ * @param text SQL 텍스트
+ * @param index `#` 위치
+ * @param tokens 앞선 어휘
+ * @returns 주석일 수 있으면 true
+ */
+function mayOpenHashComment(text: string, index: number, tokens: readonly SqlToken[]): boolean {
+  const next = text[index + 1];
+  if (next === '>' || next === '-') return false;
+  const previous = tokens.at(-1);
+  const relationPosition = previous !== undefined && !previous.quoted && relationKeywords.has(previous.text.toLowerCase());
+  return !(relationPosition && next !== undefined && (next === '#' || isIdentStart(next.charCodeAt(0))));
 }
 
 /**
@@ -106,16 +232,40 @@ function skipBlockComment(text: string, start: number): number {
 }
 
 /**
- * 문자열 리터럴을 건너뛴다. `''`와 `\'`는 escape다.
+ * 문자열 리터럴 하나를 건너뛰고, 해석이 갈리거나 닫히지 않으면 결과에 적는다.
+ *
+ * `ESCAPE '\'`는 어느 방언에서도 `\` 한 글자이고(MySQL은 `'\\'`로 쓴다), `E'…'`는 어느 해석에서도 `\`가 escape다.
+ *
+ * @param text SQL 텍스트
+ * @param open 여는 따옴표 위치
+ * @param reading 방언 해석
+ * @param result 해석의 근거(갱신된다)
+ * @returns 리터럴 다음 위치
+ */
+function lexStringLiteral(text: string, open: number, reading: SqlReading, result: LexResult): number {
+  const previous = result.tokens.at(-1);
+  const word = previous === undefined || previous.quoted ? '' : previous.text.toLowerCase();
+  if (word === 'escape' && text.startsWith("'\\'", open) && text[open + 3] !== "'") return open + 3;
+  const escapeString = word === 'e' && previous!.offset === open - 1;
+  const end = skipStringLiteral(text, open + 1, escapeString || reading.backslashEscapes);
+  if (end === undefined) result.unterminated = true;
+  const next = end ?? text.length;
+  if (!escapeString && text.slice(open, next).includes('\\')) result.ambiguousBackslash = true;
+  return next;
+}
+
+/**
+ * 문자열 리터럴의 끝을 찾는다. `''`는 늘 escape이고 `\'`는 해석에 따른다.
  *
  * @param text SQL 텍스트
  * @param start 여는 따옴표 다음 위치
- * @returns 닫는 따옴표 다음 위치(닫히지 않으면 텍스트 끝)
+ * @param backslashEscapes `\`를 escape로 읽는지 여부
+ * @returns 닫는 따옴표 다음 위치. 닫히지 않으면 undefined
  */
-function skipStringLiteral(text: string, start: number): number {
+function skipStringLiteral(text: string, start: number, backslashEscapes: boolean): number | undefined {
   let index = start;
   while (index < text.length) {
-    if (text[index] === '\\') {
+    if (backslashEscapes && text[index] === '\\') {
       index += 2;
       continue;
     }
@@ -126,7 +276,7 @@ function skipStringLiteral(text: string, start: number): number {
     if (text[index] === "'") return index + 1;
     index++;
   }
-  return index;
+  return undefined;
 }
 
 /**
@@ -160,12 +310,51 @@ export function looksLikeSql(text: string, strict = false): boolean {
  * 한정 이름(`schema.table`)은 그대로 두고, 이름 자체에 점이 있는 인용 식별자(`"a.b"`)는 한
  * 세그먼트로 escape한다. `FROM {}` 같은 플레이스홀더는 사실 없이 넘기지 않고 미해석으로 센다.
  *
+ * 문자열 안의 `\`와 `#`는 방언에 따라 뜻이 다르고 이 함수는 방언을 모른다. 갈리는 문자가 있으면 가능한 해석을 모두 읽어,
+ * 문자열이 닫히지 않는 해석을 버리고도 관계가 서로 다르면 모든 해석에 공통인 관계만 내고 미해석 하나를 더한다.
+ *
  * @param text SQL 텍스트
  * @param strict 관계 키워드와 동사가 대문자일 때만 발화할지 여부
  * @returns 관계 목록과 미해석 피연산자 수
  */
 export function sqlRelations(text: string, strict = false): SqlRelationsResult {
-  return tokenRelations(lexSql(text), strict);
+  const first = lexReading(text, defaultReading);
+  if (!first.ambiguousBackslash && !first.ambiguousHash) return tokenRelations(first.tokens, strict);
+  const readings = [first, ...alternativeReadings.map((reading) => lexReading(text, reading))];
+  const terminated = readings.filter((reading) => !reading.unterminated);
+  const results = (terminated.length > 0 ? terminated : readings).map((reading) => tokenRelations(reading.tokens, strict));
+  return commonRelations(results);
+}
+
+/** 기본 해석이 아닌 나머지 방언 해석이다. */
+const alternativeReadings: readonly SqlReading[] = [
+  { backslashEscapes: false, hashComments: false },
+  { backslashEscapes: true, hashComments: true },
+];
+
+/**
+ * 해석마다 읽은 관계가 같으면 그대로, 다르면 공통 관계와 미해석 하나를 더한 결과를 돌려준다.
+ *
+ * @param results 해석마다의 결과(하나 이상)
+ * @returns 합친 결과
+ */
+function commonRelations(results: readonly SqlRelationsResult[]): SqlRelationsResult {
+  const [first, ...rest] = results;
+  const keys = rest.map((result) => new Set(result.relations.map(relationKey)));
+  const relations = first!.relations.filter((relation) => keys.every((set) => set.has(relationKey(relation))));
+  const agreed = results.every((result) => result.relations.length === relations.length);
+  const unresolved = Math.max(...results.map((result) => result.unresolved));
+  return { relations, unresolved: agreed ? unresolved : unresolved + 1 };
+}
+
+/**
+ * 관계 하나의 비교 키다.
+ *
+ * @param relation 관계
+ * @returns 키워드 위치와 이름
+ */
+function relationKey(relation: SqlRelation): string {
+  return `${relation.keyword} ${relation.name}`;
 }
 
 /**
@@ -213,6 +402,10 @@ class RelationScan {
   private readonly statementIndex: Uint32Array;
   /** 문장 번호 → 그 문장이 정의한 CTE 이름의 비교 키(`nameKey`)다(R2). CTE가 없는 문장은 항목이 없다. */
   private readonly commonTableExpressionNames: ReadonlyMap<number, ReadonlySet<string>>;
+  /** UPDATE가 문장 머리가 아니어도 문장을 여는 위치다: CTE 본문의 첫 토큰과 CTE 본문을 닫은 `)` 바로 뒤. */
+  private readonly commonTableExpressionEdges: ReadonlySet<number>;
+  /** 위치마다 같은 구간의 그 자리부터 뒤에 게이트를 통과한 `SET`이 있으면 1이다. UPDATE마다 다시 훑지 않는다. */
+  private readonly setAhead: Uint8Array;
   /** 각 위치를 감싼 가장 안쪽 비인용 괄호가 함수 인자 그룹이면 1이다(R1). */
   private readonly functionArguments: Uint8Array;
   /** 같은 키워드의 피연산자 목록 안에서만 중복을 막는 키다(`FROM a, a`). */
@@ -238,6 +431,8 @@ class RelationScan {
     this.statementIndex = this.markStatementIndexes();
     const commonTableExpressions = this.findCommonTableExpressions();
     this.commonTableExpressionNames = commonTableExpressions.names;
+    this.commonTableExpressionEdges = new Set([...commonTableExpressions.bodies].flatMap((open) => [open + 1, this.closeAfter[open] ?? open + 1]));
+    this.setAhead = this.markSetAhead();
     this.functionArguments = this.markFunctionArguments(commonTableExpressions.bodies);
   }
 
@@ -426,19 +621,20 @@ class RelationScan {
   }
 
   /**
-   * `start`부터 같은 문장 안에 대문자 게이트를 통과한 단어 `word`가 있는지 본다.
+   * 위치마다 그 자리부터 같은 구간 끝까지 대문자 게이트를 통과한 `SET`이 있는지 뒤에서부터 한 번에 표시한다.
    *
-   * @param start 시작 위치
-   * @param word 소문자 단어
-   * @returns 있으면 true
+   * @returns 위치 → 1(있음) 또는 0
    */
-  private segmentAfterHas(start: number, word: string): boolean {
-    for (let index = start; index < this.tokens.length; index++) {
+  private markSetAhead(): Uint8Array {
+    const ahead = new Uint8Array(this.tokens.length);
+    let seen = 0;
+    for (let index = this.tokens.length - 1; index >= 0; index--) {
       const token = this.tokens[index]!;
-      if (token.text === ';') return false;
-      if (!token.quoted && token.text.toLowerCase() === word && this.upperOk(token)) return true;
+      if (token.text === ';') seen = 0;
+      else if (this.isWord(index, 'set') && this.upperOk(token)) seen = 1;
+      ahead[index] = seen;
     }
-    return false;
+    return ahead;
   }
 
   /**
@@ -462,8 +658,9 @@ class RelationScan {
    */
   private fires(index: number, word: string, grantStatement: boolean): boolean {
     switch (word) {
-      // 산문 "update the .."·upsert의 `DO UPDATE SET`을 막는다.
-      case 'update': return this.statementHead[index]! && this.segmentAfterHas(index + 1, 'set');
+      // 산문 "update the .."·upsert의 `DO UPDATE SET`·`FOR UPDATE`를 막는다. 데이터 수정 CTE(`WITH u AS (UPDATE t …)`)와
+      // CTE 뒤의 본문(`WITH n AS (…) UPDATE t …`)은 문장 머리가 WITH여도 쓰기 문장이다.
+      case 'update': return (this.statementHead[index]! || this.commonTableExpressionEdges.has(index)) && this.setAhead[index] === 1;
       case 'truncate': return this.statementHead[index]!;
       // "merged the branch into main" 같은 산문을 막는다.
       case 'into': return this.precededBy(index, PRECEDING_INTO_VERB);
@@ -473,6 +670,8 @@ class RelationScan {
       // `IS [NOT] DISTINCT FROM`(R3)도 관계 자리가 아니고 미해석으로도 세지 않는다. JOIN에는 R1을 걸지 않는다.
       case 'from': return !grantStatement && this.functionArguments[index] === 0 && !this.distinctFromOperator(index);
       case 'join': return !grantStatement;
+      // `SELECT STRAIGHT_JOIN a.x FROM …`의 STRAIGHT_JOIN은 조인이 아니라 SELECT 수식어다.
+      case 'straight_join': return !selectModifiers.some((modifier) => this.isWord(index - 1, modifier));
       /* node:coverage ignore next */
       default: return true;
     }
@@ -527,6 +726,10 @@ class RelationScan {
    */
   visitKeyword(index: number): void {
     const keyword = this.tokens[index]!;
+    if (this.statementHead[index]! && this.isWord(index, 'copy') && this.upperOk(keyword)) {
+      this.readCopy(index, keyword);
+      return;
+    }
     if (this.consumed[index] || keyword.quoted || !relationKeywords.has(keyword.text.toLowerCase())
       || !this.upperOk(keyword)) {
       return;
@@ -536,6 +739,7 @@ class RelationScan {
     const grantStatement = verb === 'grant' || verb === 'revoke';
     if (!this.fires(index, word, grantStatement)) return;
     let next = this.skipModifiers(index + 1, word === 'truncate');
+    if (word === 'update') next = this.skipUpdateModifiers(next);
     if (word === 'on' && grantStatement) {
       const afterKind = this.skipGrantObjectKind(next);
       if (afterKind === undefined) return;
@@ -563,6 +767,41 @@ class RelationScan {
       index++;
     }
     return index;
+  }
+
+  /**
+   * MySQL `UPDATE [LOW_PRIORITY] [IGNORE] t`의 수식어를 건너뛴다. 뒤에 이름이 없으면(`UPDATE ignore SET …`) 그 단어가
+   * 테이블이다.
+   *
+   * @param start 이름 후보 위치
+   * @returns 테이블 이름 위치
+   */
+  private skipUpdateModifiers(start: number): number {
+    let index = start;
+    while ((this.isWord(index, 'low_priority') || this.isWord(index, 'ignore')) && readQualifiedName(this.tokens, index + 1) !== undefined) {
+      this.consumed[index] = true;
+      index++;
+    }
+    return index;
+  }
+
+  /**
+   * `COPY t [(cols)] FROM|TO …`의 테이블을 읽는다. 이때 FROM 뒤는 파일이나 `STDIN`이지 관계가 아니므로 키워드로 다시
+   * 읽지 않는다. `COPY (SELECT …) TO …`는 안쪽 키워드가 읽는다.
+   *
+   * @param index COPY 위치
+   * @param keyword COPY 토큰
+   */
+  private readCopy(index: number, keyword: SqlToken): void {
+    const read = readQualifiedName(this.tokens, index + 1);
+    const placeholder = read === undefined && this.isSymbol(index + 1, '?');
+    if (read === undefined && !placeholder) return;
+    const afterName = read?.next ?? index + 2;
+    const direction = this.isSymbol(afterName, '(') ? this.closeAfter[afterName] : afterName;
+    if (direction === undefined || !(this.isWord(direction, 'from') || this.isWord(direction, 'to'))) return;
+    if (read === undefined) this.unresolved++;
+    else this.emit(read.name, keyword);
+    for (let consumed = index; consumed <= direction; consumed++) this.consumed[consumed] = true;
   }
 
   /**
@@ -621,7 +860,8 @@ class RelationScan {
   /**
    * 쉼표로 이어지는 피연산자 목록(`FROM a, b`)을 읽는다.
    *
-   * 괄호 피연산자는 통째로 건너뛰고(안쪽 관계는 그 안의 키워드가 읽는다) 별칭은 삼킨다.
+   * 괄호 피연산자는 통째로 건너뛰고(안쪽 관계는 그 안의 키워드가 읽는다. 괄호 조인의 첫 테이블은 앞에 키워드가 없어 여기서
+   * 읽는다) 별칭은 삼킨다.
    *
    * @param start 첫 피연산자 위치
    * @param keyword 목록을 연 키워드
@@ -653,9 +893,11 @@ class RelationScan {
    * @returns 피연산자 끝 위치. 목록이 끝났으면 undefined
    */
   private readOperand(index: number, keyword: SqlToken, buffer: string[] | undefined): number | undefined {
+    const joinKeyword = joinOperandKeywords.has(keyword.text.toLowerCase());
     if (this.isSymbol(index, '(')) {
       const next = this.closeAfter[index];
       if (next === undefined) this.unresolved++; // 닫히지 않은 괄호.
+      else if (joinKeyword) this.readJoinGroupHead(index, keyword);
       return next;
     }
     const read = readQualifiedName(this.tokens, index);
@@ -668,7 +910,7 @@ class RelationScan {
       return undefined;
     }
     // FROM/JOIN의 함수 피연산자는 테이블 신원이 아니다. INSERT t(cols)는 관계를 유지한다.
-    if (['from', 'join'].includes(keyword.text.toLowerCase()) && this.isSymbol(read.next, '(')) {
+    if (joinKeyword && this.isSymbol(read.next, '(')) {
       this.unresolved++;
       for (let consumed = index; consumed < read.next; consumed++) this.consumed[consumed] = true;
       return this.closeAfter[read.next];
@@ -681,6 +923,25 @@ class RelationScan {
     }
     for (let consumed = index; consumed < read.next; consumed++) this.consumed[consumed] = true;
     return read.next;
+  }
+
+  /**
+   * 괄호 조인(`FROM (a JOIN b ON …)`)의 첫 테이블을 읽는다. 이름과 별칭 뒤가 조인 단어일 때만 조인 그룹이다.
+   *
+   * @param open 그룹을 여는 `(` 위치
+   * @param keyword 피연산자 목록을 연 키워드
+   */
+  private readJoinGroupHead(open: number, keyword: SqlToken): void {
+    let index = open + 1;
+    while (this.isSymbol(index, '(')) index++;
+    const read = readQualifiedName(this.tokens, index);
+    if (read === undefined) return;
+    let after = this.isWord(read.next, 'as') ? read.next + 1 : read.next;
+    if (readQualifiedName(this.tokens, after)?.next === after + 1) after++;
+    const token = this.tokens[after];
+    if (token === undefined || token.quoted || !joinWords.has(token.text.toLowerCase())) return;
+    if (!this.namesCommonTableExpression(index, read.next)) this.emit(read.name, keyword);
+    for (let consumed = index; consumed < after; consumed++) this.consumed[consumed] = true;
   }
 
   /**
@@ -707,9 +968,9 @@ class RelationScan {
     const token = this.tokens[index];
     const following = this.tokens[index + 1];
     if (token !== undefined && !token.quoted && token.text.toLowerCase() === 'as'
-      && following !== undefined && isNameToken(following)) {
+      && following !== undefined && (following.quoted || isNameToken(following))) {
       index += 2;
-    } else if (token !== undefined && isNameToken(token) && this.isSymbol(index + 1, ',')) {
+    } else if (token !== undefined && (token.quoted || isNameToken(token)) && this.isSymbol(index + 1, ',')) {
       index += 1;
     }
     for (let consumed = operandEnd; consumed < index; consumed++) this.consumed[consumed] = true;
@@ -789,7 +1050,16 @@ const grantNonTableKinds = new Set([
 ]);
 
 /** 뒤따르는 식별자가 관계 이름인 키워드다. */
-const relationKeywords = new Set(['from', 'join', 'into', 'update', 'table', 'truncate', 'on']);
+const relationKeywords = new Set(['from', 'join', 'straight_join', 'into', 'update', 'table', 'truncate', 'on']);
+
+/** 피연산자가 테이블 식(괄호 조인·함수 포함)인 키워드다. */
+const joinOperandKeywords = new Set(['from', 'join', 'straight_join']);
+
+/** 테이블 이름과 별칭 뒤에서 조인을 잇는 단어다. */
+const joinWords = new Set(['join', 'straight_join', 'inner', 'left', 'right', 'full', 'cross', 'natural']);
+
+/** `STRAIGHT_JOIN`이 조인이 아니라 SELECT 수식어인 자리의 앞 단어다. */
+const selectModifiers = ['select', 'all', 'distinct', 'distinctrow', 'high_priority'];
 
 /** 괄호 그룹을 하위 질의로 만드는 첫 단어다(R1). 이 단어로 시작하는 그룹 안의 FROM은 함수 이름 뒤에서도 관계를 낸다. */
 const subqueryHeads = new Set(['select', 'with', 'values']);
@@ -859,7 +1129,7 @@ function matchParens(tokens: readonly SqlToken[]): (number | undefined)[] {
 const clauseWords = new Set([
   'where', 'set', 'on', 'group', 'order', 'by', 'having', 'limit', 'offset',
   'union', 'intersect', 'except', 'values', 'returning', 'as', 'left',
-  'right', 'inner', 'outer', 'full', 'cross', 'natural', 'lateral', 'using',
+  'right', 'inner', 'outer', 'full', 'cross', 'natural', 'straight_join', 'lateral', 'using',
   'and', 'or', 'not', 'null', 'select', 'insert', 'delete', 'from', 'join',
   'into', 'update', 'truncate', 'with', 'for', 'in', 'is', 'case', 'when',
   'then', 'else', 'end', 'distinct', 'asc', 'desc', 'if', 'exists', 'only',

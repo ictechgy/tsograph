@@ -9,7 +9,7 @@
 
 import type { HttpMethod, PathAnchor, RouteDeclMethod, RouteOrder } from '../../exchange/bridge-facts.ts';
 import type { CompiledPath } from './path-model.ts';
-import { comparePositions, type EventSite, type HandlerInfo, type RouterEvent, type RouterInstance } from './router-model.ts';
+import { type AsyncBoundary, comparePositions, type EventSite, type HandlerInfo, type RouterEvent, type RouterInstance } from './router-model.ts';
 
 /** 요청 경로 기준으로 펼친 라우트 하나다. */
 export interface FlatRoute {
@@ -102,7 +102,8 @@ export interface CopyCutoff {
 }
 
 /**
- * 인스턴스의 사건을 (순서를 증명한 것, 증명하지 못한 것)으로 나눈다. 앞쪽은 위치 순이다.
+ * 인스턴스의 사건을 (순서를 증명한 것, 증명하지 못한 것)으로 나눈다. 앞쪽은 위치 순이다. 기다리지 않은 async 호출에서 `await`
+ * 뒤에 일어난 사건은 호출자의 뒤 사건보다 나중일 수 있어, 그런 사건이 있으면 순서를 증명하지 않는다.
  *
  * @param instance 인스턴스
  * @param events 그 인스턴스를 대상으로 한 사건
@@ -111,10 +112,49 @@ export interface CopyCutoff {
  */
 export function partitionEvents(instance: RouterInstance, events: readonly RouterEvent[], cutoff: CopyCutoff | undefined): { ordered: RouterEvent[]; unordered: RouterEvent[] } {
   const visible = events.filter((event) => isBeforeCutoff(event.site, cutoff));
-  const ordered = visible.filter((event) => !event.site.conditional && event.site.frame.root === instance.frame.root)
+  const positioned = visible.filter((event) => !event.site.conditional && event.site.frame.root === instance.frame.root)
     .sort((left, right) => comparePositions(left.site.position, right.site.position));
-  const unordered = visible.filter((event) => !ordered.includes(event));
-  return { ordered, unordered };
+  const overtaken = overtakenBoundaries(visible, instance.frame.root);
+  const ordered = positioned.filter((event) => event.site.suspendedIn === undefined || !overtaken(event.site.suspendedIn));
+  const proven = new Set(ordered);
+  return { ordered, unordered: visible.filter((event) => !proven.has(event)) };
+}
+
+/**
+ * async 경계의 `await` 뒤 사건을 앞지를 수 있는 사건이 경계 밖에 있는지 보는 함수를 만든다: 호출보다 뒤에 있는 사건(호출자는
+ * 기다리지 않고 이어 간다)이거나, 다른 경계의 `await` 뒤 사건이다. 앱을 만들고 등록하고 `listen`까지 한 async 함수 안에서 끝내는
+ * 흔한 모양은 경계 밖에 사건이 없어 순서를 그대로 증명한다. 넘기는 미들웨어는 요청을 받지 않으므로 보지 않는다.
+ *
+ * @param events 같은 인스턴스의 사건
+ * @param root 인스턴스를 만든 타임라인 뿌리
+ * @returns 경계 → 앞지를 사건이 있으면 true
+ */
+function overtakenBoundaries(events: readonly RouterEvent[], root: string): (boundary: AsyncBoundary) => boolean {
+  const cache = new Map<AsyncBoundary, boolean>();
+  // 뒤에서부터 보면 뒤에 사건이 있는 경계는 첫 비교에서 끝난다(경계마다 앞 사건을 모두 다시 보지 않는다).
+  const candidates = events.filter((event) => event.kind !== 'middleware' && event.site.frame.root === root)
+    .sort((left, right) => comparePositions(right.site.position, left.site.position));
+  return (boundary) => {
+    let found = cache.get(boundary);
+    if (found === undefined) {
+      found = candidates.some(({ site }) => !isInside(site.frame.boundary, boundary)
+        && (site.suspendedIn !== undefined || comparePositions(site.position, boundary.timeline) > 0));
+      cache.set(boundary, found);
+    }
+    return found;
+  };
+}
+
+/**
+ * 경계가 다른 경계 자신이거나 그 안인지 본다.
+ *
+ * @param inner 안쪽 후보
+ * @param boundary 기준 경계
+ * @returns 안이면 true
+ */
+function isInside(inner: AsyncBoundary | undefined, boundary: AsyncBoundary): boolean {
+  for (let current = inner; current !== undefined; current = current.outer) if (current === boundary) return true;
+  return false;
 }
 
 /**

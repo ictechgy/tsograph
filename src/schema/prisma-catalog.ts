@@ -56,6 +56,16 @@ export interface CatalogModel {
   readonly table: ResolvedName;
   /** 스칼라 컬럼(관계·ignore 필드 제외)이다. 테이블이 dynamic이면 비어 있다. */
   readonly columns: readonly CatalogColumn[];
+  /** 관계 필드 이름 → 가리키는 모델이다. `@ignore` 필드와 `@@ignore` 모델을 가리키는 필드는 클라이언트에 없으므로 뺀다. */
+  readonly relations: ReadonlyMap<string, CatalogRelation>;
+}
+
+/** 관계 필드 하나가 쓰는 테이블이다. */
+export interface CatalogRelation {
+  readonly target: CatalogModel;
+  readonly isList: boolean;
+  /** 암시적 다대다면 함께 쓰는 조인 테이블이다. */
+  readonly joinTable: ResolvedName | undefined;
 }
 
 /** 암시적 다대다 조인 테이블이다. */
@@ -66,6 +76,8 @@ export interface CatalogJoinTable {
   readonly nameOffset: number;
   /** 심볼로 쓰는 `Model.field`다. */
   readonly symbol: string;
+  /** 이 테이블을 쓰는 양쪽 관계 필드(`Model.field`)다. */
+  readonly fields: readonly [string, string];
 }
 
 /** 스키마 전체의 이름 표와 계수다. */
@@ -119,21 +131,48 @@ export function buildPrismaCatalog(files: readonly LoadedSchemaFile[], rules: re
     unparsedLines: files.reduce((sum, file) => sum + file.parsed.unparsedLines, 0),
   };
   const models: CatalogModel[] = [];
+  const relations = new Map<PrismaBlock, Map<string, CatalogRelation>>();
   for (const { block, file } of blocks) {
     if (block.kind !== 'model' && block.kind !== 'view') continue;
     if (findAttribute(block.blockAttributes, 'ignore') !== undefined) {
       counts.ignoredModels++;
       continue;
     }
-    models.push(buildModel(block, file, names, rules, counts));
+    const modelRelations = new Map<string, CatalogRelation>();
+    relations.set(block, modelRelations);
+    models.push(buildModel(block, file, names, rules, counts, modelRelations));
   }
   const joinTables = buildJoinTables(blocks, names, rules, counts);
+  linkRelations(relations, models, joinTables);
   const providers = datasourceProviders(blocks);
   const nonRelational = providers.includes('mongodb') ? 1 : 0;
   return {
     models, joinTables, delegates: buildDelegates(models), providers, nonRelationalDelegates: new Set(),
     schemas: { relational: 1 - nonRelational, nonRelational }, counts,
   };
+}
+
+/**
+ * 모델마다 관계 필드를 가리키는 모델과 잇는다. 모델은 서로를 가리킬 수 있어 모든 모델을 만든 뒤에 채운다.
+ *
+ * @param relations 모델 블록 → 채울 관계 표(갱신된다)
+ * @param models 모델 목록
+ * @param joinTables 암시적 다대다 조인 테이블
+ */
+function linkRelations(
+  relations: ReadonlyMap<PrismaBlock, Map<string, CatalogRelation>>,
+  models: readonly CatalogModel[],
+  joinTables: readonly CatalogJoinTable[],
+): void {
+  const byName = new Map(models.map((model) => [model.name, model]));
+  const joins = new Map(joinTables.flatMap((join) => join.fields.map((field) => [field, join.table] as const)));
+  for (const [block, fields] of relations) {
+    for (const field of block.fields) {
+      const target = byName.get(field.typeName);
+      if (target === undefined || findAttribute(field.attributes, 'ignore') !== undefined) continue;
+      fields.set(field.name, { target, isList: field.isList, joinTable: joins.get(`${block.name}.${field.name}`) });
+    }
+  }
 }
 
 /**
@@ -210,6 +249,7 @@ function collectTypeNames(blocks: readonly PrismaBlock[]): TypeNames {
  * @param names 종류별 이름
  * @param rules 이름 규칙 후보
  * @param counts 계수(갱신된다)
+ * @param relations 관계 표(모든 모델을 만든 뒤 `linkRelations`가 채운다)
  * @returns 모델
  */
 function buildModel(
@@ -218,6 +258,7 @@ function buildModel(
   names: TypeNames,
   rules: readonly NamingRuleId[],
   counts: CatalogCounts,
+  relations: ReadonlyMap<string, CatalogRelation>,
 ): CatalogModel {
   const table = resolveTable(block, rules);
   if (table.dynamic) counts.dynamicTables++;
@@ -226,7 +267,7 @@ function buildModel(
     const column = scalarColumn(field, names, counts);
     if (column !== undefined && !table.dynamic) columns.push({ field: field.name, column, nameOffset: field.nameOffset });
   }
-  return { name: block.name, kind: block.kind as 'model' | 'view', file, nameOffset: block.nameOffset, table, columns };
+  return { name: block.name, kind: block.kind as 'model' | 'view', file, nameOffset: block.nameOffset, table, columns, relations };
 }
 
 /**
@@ -381,7 +422,8 @@ function buildJoinTables(
     used.add(partners[0]!);
     const table = joinTableName(end, partners[0]!, rules);
     if (table.dynamic) counts.dynamicJoinTables++;
-    result.push({ table, file: end.file, nameOffset: end.field.nameOffset, symbol: `${end.model.name}.${end.field.name}` });
+    const [symbol, partner] = [end, partners[0]!].map(({ model, field }) => `${model.name}.${field.name}`) as [string, string];
+    result.push({ table, file: end.file, nameOffset: end.field.nameOffset, symbol, fields: [symbol, partner] });
   }
   return result;
 }

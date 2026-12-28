@@ -459,7 +459,7 @@ find-my-way 8.2.2·9.9.0, @koa/router 15.7.0·13.1.1, NestJS 12.1.2)에서 읽�
   Fastify 플러그인)를 따라가는 정적 해석기가 모은다(그 밖의 프로젝트 함수에 라우터를 넘기는 호출은 걷지 않고 `route-coverage:`로 센다). `app.METHOD`·`all`·`on`·`route()` 빌더, 접두사가 붙은
   `use()`·`route()`·`register()` mount, Hono `basePath()`, @koa/router `prefix`, Fastify `prefix`·`fastify-plugin`(4.3.0부터의
   `encapsulate: true` 포함), NestJS
-  `@Controller`·`@Get`…과 `setGlobalPrefix`·URI 버전·`RouterModule`을 다룬다. 값은 `const`·import·열거형·`as const` 객체·
+  `@Controller`·`@Get`…·`@Sse`·`@RequestMapping`과 `setGlobalPrefix`·URI 버전·`RouterModule`을 다룬다. 값은 `const`·import·열거형·`as const` 객체·
   템플릿 문자열·CommonJS `require`/`module.exports`로 따라간다. 경로 값 하나는 4,096단계와 이은 템플릿·`+` 문자열 64 KiB
   안에서만 구해, 같은 상수를 거듭 보간하는 상수 사슬도 작업이 불어나지 않는다. 넘으면 증명한 앞부분만 쓰고 사실은 `dynamic`이다.
 - **경로 문법**: 라우터마다 옮긴다 — Hono 패턴, path-to-regexp 0.1(Express 4)·8(Express 5, @koa/router 14 이상)·
@@ -485,7 +485,7 @@ find-my-way 8.2.2·9.9.0, @koa/router 15.7.0·13.1.1, NestJS 12.1.2)에서 읽�
   프레임워크·symlink·크기 초과·구문 오류 파일(`route-coverage:`). `next`를 부르는 미들웨어와 잘 알려진 패키지(cors·helmet·
   본문 파서·Hono 내장·Fastify 공식 플러그인 대부분)는 요청을 넘긴다고 본다. `next`를 받지 않는 `use()` 함수는 끝이 열린
   `ANY` 라우트다. 404 처리기는 예외다. 응답 매개변수의 상태가 모든 종료 경로에서 404인 함수는 라우트가 아니고, 404를 쓰지만
-  모든 경로가 그런지 증명하지 못한 함수는 끝이 열린 선언 대신 그 접두사의 `route-coverage:`로 알린다.
+  모든 경로가 그런지 증명하지 못했거나 `throw`만 하거나 응답을 다른 함수에 넘기기만 하는 함수는 끝이 열린 선언 대신 그 접두사의 `route-coverage:`로 알린다.
 
 **오라클.** `experiments/node-routes-oracle/run-oracle.mjs <스크래치>`가 fixture마다 스크래치 사본에 npm 레지스트리로 설치하고
 실제 프레임워크로 불러와(Hono `app.request`, Express·Koa·NestJS는 127.0.0.1 임시 포트, Fastify `inject`) 요청이 닿는 핸들러와
@@ -712,10 +712,21 @@ Prisma 8 contract 파일과 클라이언트 API는 읽지 않는다(`prisma-8-su
 컬럼 사실은 delegate 호출 객체 리터럴의 `select`·`omit`·`where`·`data`·`cursor`·`create`·`update`·
 `orderBy` 최상위 키와 `distinct`·`by` 문자열 중, 그 모델의 스칼라 필드인 것만 낸다.
 
+그 인자의 관계 필드(`include`·`select`·관계 필터·중첩 쓰기·`orderBy`·`_count`)는 가리키는 모델의 테이블과 암시적
+다대다 관계의 조인 테이블을 더한다. 관련 모델의 컬럼은 내지 않는다. 관계 필드를 담았을 수 있지만 읽지 못한 값(변수·전개·
+계산된 키·호출 결과)은 `unresolved-prisma-relations:`로 센다. fluent API(`findUnique(…).posts()`)는 읽지 않는다.
+
 ### SQL 텍스트
 
-SQL은 가족 공유 어휘 추출기(dartograph `sql_relations.dart`·cartograph `SqlRelations.swift`를 한
-줄씩 옮기고 같은 벡터로 검증한 포트)로 읽어, 같은 SQL이 생산자와 무관하게 같은 관계가 된다.
+SQL은 가족 공유 어휘 추출기(dartograph `sql_relations.dart`·cartograph `SqlRelations.swift`를 옮기고 같은
+벡터로 검증한 포트)로 읽어, 그 벡터가 다루는 SQL은 생산자와 무관하게 같은 관계가 된다. tsograph에는 아직 공유
+벡터에 없는 규칙도 있어, 이런 SQL에서는 다른 생산자와 결과가 다를 수 있다.
+
+- CTE 본문 안과 CTE 목록 뒤의 `UPDATE`, 괄호 조인의 첫 테이블(`FROM (a JOIN b …)`), 인용 별칭, `COPY t`,
+  `STRAIGHT_JOIN`, `UPDATE [LOW_PRIORITY] [IGNORE] t`의 테이블을 읽는다.
+- 달러 인용 문자열은 건너뛴다(함수·`DO` 본문은 읽는다).
+- 문자열 안의 역슬래시와 `#`는 방언마다 뜻이 다르다. 해석에 따라 관계가 갈리면 공통 관계만 내고 미해석 피연산자
+  (dynamic 사실) 하나를 더한다.
 
 - `$queryRaw`·`$executeRaw` 태그 템플릿과 `Prisma.sql` 조각: 보간은 바인드 파라미터라 `?`
   플레이스홀더로 바꾼다. 중첩 `Prisma.sql`, `Prisma.raw('리터럴')`, `Prisma.empty`는 펼친다. 관계 자리의
@@ -795,7 +806,7 @@ Redis는 `non-relational-stores:`로 센다. 그 파일의 대문자 SQL 리터�
 `prisma-8-surface-unscanned:`, `unparsed-schema-lines:`, `unresolved-field-types:`,
 `ignored-prisma-elements:`, `unresolved-generator-outputs:`, `unresolved-typed-sql:`,
 `unsupported-db-packages:`, `dynamic-relation-names:`, `skipped-sql-literals:`,
-`unresolved-client-receivers:`, `unresolved-orm-receivers:`, `orm-naming-unverified:`,
+`unresolved-client-receivers:`, `unresolved-prisma-relations:`, `unresolved-orm-receivers:`, `orm-naming-unverified:`,
 `unreadable-orm-declarations:`, `orm-evaluation-truncated:`, `provenance-truncated:`,
 `missing-relation-usrs:`, `invalid-relation-names:`, `unreadable-sources:`, `oversized-sources:`,
 `parse-errors:`, `unreadable-module-configs:`, `skipped-symlinks:`, `unsafe-names:`,

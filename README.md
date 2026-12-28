@@ -596,7 +596,7 @@ synthetic fixtures under `fixtures/node/`.
   functions are counted under `route-coverage:` instead of walked): `app.METHOD`/`all`/`on`/`route()` builders, `use()`/`route()`/`register()` mounts
   with their prefixes, Hono `basePath()`, @koa/router `prefix`, Fastify `prefix` and `fastify-plugin`
   (including `encapsulate: true` from fastify-plugin 4.3.0),
-  and NestJS `@Controller`/`@Get`… with `setGlobalPrefix`, URI versioning, and `RouterModule`. Values
+  and NestJS `@Controller`/`@Get`…/`@Sse`/`@RequestMapping` with `setGlobalPrefix`, URI versioning, and `RouterModule`. Values
   are followed through `const`s, imports, enums, `as const` objects, template literals, and CommonJS
   `require`/`module.exports`. Each path value is resolved within 4,096 steps and 64 KiB of joined
   template/`+` text, so constant chains that interpolate the same constant many times stay bounded; past
@@ -634,7 +634,8 @@ synthetic fixtures under `fixtures/node/`.
   (cors, helmet, body parsers, Hono built-ins, most official Fastify plugins) are assumed to pass requests
   on; a `use()` function that takes no `next` is an open-ended `ANY` route, except a 404 handler: a function whose
   response parameter carries status 404 on every exit path is not a route, and one that writes 404 on some paths
-  tsograph cannot prove is reported as `route-coverage:` for its prefix instead of a catch-all declaration.
+  tsograph cannot prove, or that only throws or hands the response to another function, is reported as
+  `route-coverage:` for its prefix instead of a catch-all declaration.
 
 **Oracle.** `experiments/node-routes-oracle/run-oracle.mjs <scratch>` installs each fixture into a scratch
 copy from the npm registry, loads it with the real framework (Hono `app.request`, Express/Koa/NestJS on an
@@ -913,11 +914,25 @@ Column facts come from the top-level keys of `select`, `omit`, `where`, `data`, 
 `create`, `update`, and `orderBy`, and the strings in `distinct` and `by`, of a delegate call's
 object literal, only when the key is a scalar field of that model.
 
+Relation fields in those arguments (`include`, `select`, relation filters, nested writes, `orderBy`,
+`_count`) add the table of the related model, and the join table of an implicit many-to-many relation.
+Columns of related models are not emitted. A value that may name relation fields but cannot be read (a
+variable, spread, computed key, or call result) is counted under `unresolved-prisma-relations:`. The
+fluent API (`findUnique(…).posts()`) is not read.
+
 ### SQL text
 
-SQL is read with the family's shared lexical extractor (a line-by-line port of dartograph
-`sql_relations.dart` / cartograph `SqlRelations.swift`, checked against the same vectors), so the
-same SQL yields the same relations in every producer.
+SQL is read with the family's shared lexical extractor (a port of dartograph
+`sql_relations.dart` / cartograph `SqlRelations.swift`, checked against the same vectors), so SQL
+covered by those vectors yields the same relations in every producer. tsograph also has rules that
+are not in the shared vectors yet, so other producers may differ on them:
+
+- `UPDATE` inside a CTE body or after the CTE list, the first table of a parenthesized join
+  (`FROM (a JOIN b …)`), quoted aliases, `COPY t`, `STRAIGHT_JOIN`, and `UPDATE [LOW_PRIORITY] [IGNORE] t`
+  yield their tables.
+- Dollar-quoted strings are skipped, except function and `DO` bodies.
+- A backslash in a string and `#` mean different things in different dialects. When the readings give
+  different relations, only the common ones are emitted, plus one unresolved operand (a dynamic fact).
 
 - `$queryRaw`/`$executeRaw` tagged templates and `Prisma.sql` fragments: interpolations are bind
   parameters, so each becomes a `?` placeholder. Nested `Prisma.sql`, `Prisma.raw('literal')`, and
@@ -1013,7 +1028,7 @@ Oracle, and slonik queries are not interpreted. Files using them are counted und
 `prisma-8-surface-unscanned:`, `unparsed-schema-lines:`, `unresolved-field-types:`,
 `ignored-prisma-elements:`, `unresolved-generator-outputs:`, `unresolved-typed-sql:`,
 `unsupported-db-packages:`, `dynamic-relation-names:`, `skipped-sql-literals:`,
-`unresolved-client-receivers:`, `unresolved-orm-receivers:`, `orm-naming-unverified:`,
+`unresolved-client-receivers:`, `unresolved-prisma-relations:`, `unresolved-orm-receivers:`, `orm-naming-unverified:`,
 `unreadable-orm-declarations:`, `orm-evaluation-truncated:`, `provenance-truncated:`,
 `missing-relation-usrs:`, `invalid-relation-names:`, `unreadable-sources:`, `oversized-sources:`,
 `parse-errors:`, `unreadable-module-configs:`, `skipped-symlinks:`, `unsafe-names:`,

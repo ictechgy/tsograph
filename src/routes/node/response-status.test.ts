@@ -227,3 +227,40 @@ test('for await와 await using도 나중에 보내는 호출 뒤의 중단 지�
   assert.equal(verdictOf('async (q, res) => { for await (const _ of items) {} res.status(404).end(); }'), 'not-found');
   assert.equal(verdictOf('(q, res) => { res.sendFile(path); for (const _ of items) {} res.status(404); }'), 'not-found');
 });
+
+test('스스로 응답하지 않고 throw하거나 응답 객체를 넘기기만 하면 404일 수 있어 미확정이다', () => {
+  // 리뷰 H-2: 셋 다 404 쓰기 모양이 본문에 없어 정상 응답(끝이 열린 ANY)이 됐다. 실제 Express 5는 404로 응답한다.
+  const unclear = [
+    '(req, res) => { throw new NotFoundError(); }',
+    '(req, res) => { sendNotFound(res); }',
+    '(req, res) => respond(res, 404)',
+    '(req, res) => respond(res, code)',
+    'async (req, res) => { await reply(req, { res }); }',
+    '(req, res) => { if (req.a) throw new NotFoundError(); }',
+    "(req, res) => { res.set('X-A', '1'); throw new NotFoundError(); }",
+    // 응답 객체를 받지 않는 함수는 `throw` 말고는 응답할 수 없다. 구조 분해로 받으면 모든 경로가 `throw`일 때만 그렇다.
+    '() => { throw new NotFoundError(); }',
+    '(req) => { if (req.a) throw new NotFoundError(); }',
+    '(req, { json }) => { throw new NotFoundError(); }',
+  ];
+  for (const source of unclear) assert.equal(verdictOf(source), 'unclear', source);
+  for (const source of ['(ctx) => { throw createError(404); }', '(ctx) => notFound(ctx)', '(ctx) => { render(ctx.res); }', '(ctx) => { const out = ctx.response; reply(out); }']) {
+    assert.equal(verdictOf(source, 0), 'unclear', source);
+  }
+  const responds = [
+    // 한 경로라도 스스로 응답하면 그 경로를 받는 처리기다.
+    '(req, res) => { if (!req.user) throw new AuthError(); res.json({}); }',
+    '(req, res) => { log(res); res.end(); }',
+    '(req, res) => { res.sendFile(path); audit(res); }',
+    '(req, res) => { fs.createReadStream(path).pipe(res); }',
+    '(req, res) => { pipeline(source, res, done); }',
+    '(req, res) => { res.status(202); finish(res); }',
+    '(req, { json }) => { if (!req.user) throw new AuthError(); json({}); }',
+    // 닿지 않는 throw는 응답을 바꾸지 않는다.
+    '(req, res) => { res.end(); return; throw new NotFoundError(); }',
+    '(req, res) => { work(req); }',
+  ];
+  for (const source of responds) assert.equal(verdictOf(source), 'responds', source);
+  assert.equal(verdictOf('(ctx) => { ctx.body = render(ctx); }', 0), 'responds');
+  assert.equal(verdictOf('(ctx) => { const out = ctx.response; out.body = render(ctx); }', 0), 'responds');
+});

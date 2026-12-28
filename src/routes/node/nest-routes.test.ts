@@ -140,3 +140,47 @@ test('상수 배열·펼침 controllers와 두 모듈 등록을 읽고, 읽지 �
   assert.deepEqual(factLines(unresolved), ['GET base /b optional #0 ci']);
   assert.equal(limitationsWith(unresolved, 'route-coverage: 1 NestJS module controllers list(s) could not be fully read statically').length, 1);
 });
+
+test('@RequestMapping()과 @Sse()를 읽고, method를 읽지 못하면 route-coverage다', async () => {
+  const document = await scanNodeProject({
+    'package.json': packageJson({ '@nestjs/common': '11.0.0', '@nestjs/core': '11.0.0', '@nestjs/platform-express': '11.0.0' }),
+    'tsconfig.json': JSON.stringify({ compilerOptions: { experimentalDecorators: true, module: 'nodenext', target: 'es2022', skipLibCheck: true, types: [] }, include: ['src'] }),
+    'src/c.controller.ts': [
+      "import { Controller, Get, QueryMethod, RequestMapping, RequestMethod, Sse } from '@nestjs/common';",
+      "const OPTIONS = { path: 'const', method: RequestMethod.PUT };",
+      'declare const pick: any;',
+      "@Controller('c')",
+      'export class CController {',
+      "  @RequestMapping({ path: 'rm', method: RequestMethod.POST }) a() { return 1; }",
+      "  @Sse('ev') b() { return 1; }",
+      "  @RequestMapping({ path: ['x', 'y'] }) c() { return 1; }",
+      '  @RequestMapping(OPTIONS) d() { return 1; }',
+      "  @RequestMapping({ path: 'all', method: RequestMethod.ALL }) e() { return 1; }",
+      '  @RequestMapping() f() { return 1; }',
+      '  @RequestMapping({ method: RequestMethod.DELETE }) g() { return 1; }',
+      "  @RequestMapping({ path: 'm1', method: pick }) h() { return 1; }",
+      '  @RequestMapping(pick) i() { return 1; }',
+      "  @Sse('m2', pick) j() { return 1; }",
+      '  @RequestMapping({ path: pick, method: RequestMethod.PATCH }) k() { return 1; }',
+      "  @Get('plain') l() { return 1; }",
+      "  @QueryMethod('query') m() { return 1; }",
+      '  helper() { return 1; }',
+      '}',
+    ].join('\n'),
+    'src/main.ts': "import { NestFactory } from '@nestjs/core';\nimport { Module } from '@nestjs/common';\nimport { CController } from './c.controller.js';\n@Module({ controllers: [CController] })\nexport class AppModule {}\nexport async function bootstrap() {\n  const app = await NestFactory.create(AppModule);\n  await app.listen(3000);\n}\n",
+  });
+  assert.deepEqual(factLines(document).map((line) => line.replace(/ #\d+ ci$/u, '')), [
+    'ANY root /c/all optional',
+    'DELETE root /c optional',
+    'GET root /c optional',
+    'GET root /c/ev optional',
+    'GET root /c/plain optional',
+    'GET root /c/x optional',
+    'GET root /c/y optional',
+    'PATCH root /c/{dynamic} - dynamic',
+    'POST root /c/rm optional',
+    'PUT root /c/const optional',
+  ]);
+  assert.equal(limitationsWith(document, 'route-coverage: 3 NestJS controller method(s) carry only decorators defined in the project').length, 1);
+  assert.equal(limitationsWith(document, 'route-coverage: 1 route registration(s) also accept HTTP verbs outside').length, 1);
+});
