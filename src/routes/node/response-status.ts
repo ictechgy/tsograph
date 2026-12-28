@@ -13,6 +13,8 @@
  *   메서드의 결과(`res.type('txt')`, `res.set(…)`, Node의 `res.setHeader(…)`·`res.on(…)`), Koa의 `ctx.response`·`ctx.res`다.
  *   그 밖으로 응답 객체가 넘어갔는데 본문에 404 쓰기 모양이 있으면 누가 쓰는지 증명하지 못한 것이라 미확정이다. 무엇을
  *   돌려주는지 모르는 메서드의 결과(`res.custom().status(404)`), 계산한 키(`res[k](404)`), `.call`·`.apply`로 쓴 404도 같다.
+ * - 스스로 응답하는 자리(전송, 상태 쓰기, Koa `ctx.body = …`, `stream.pipe(res)`)가 하나도 없는데 `throw`하거나 응답 객체를 다른
+ *   함수에 넘기면 상태는 오류 처리기나 그 함수가 정한다. 404 쓰기 모양이 없어도 미확정이다(리뷰 H-2).
  * - `.send(cond ? 'a' : 'b')`처럼 본문 값을 고르는 갈래는 상태를 바꾸지 않는다. 갈래 안에 상태 쓰기가 있을 때만 경로가 갈린다.
  * - 헤더를 보내는 호출(`end`·`send`·`json`·`sendStatus`·`writeHead`·`write`·Express `redirect` 등)이 실행되면 그때의 상태가
  *   **전송된 상태로 고정**된다. 체인은 안쪽 수신자부터 실행 순서대로 따라가므로 `res.status(404).end().status(200)`은 404로,
@@ -95,7 +97,9 @@ export function classifyFallback(fn: ts.SignatureDeclaration, responseIndex: num
   const response = parameter?.dotDotDotToken === undefined ? parameter?.name : undefined;
   // 응답 객체를 이름으로 받지 않으면(구조 분해·나머지 매개변수·매개변수 없음) 상태 쓰기를 따라갈 수 없다. 404 쓰기 모양이
   // 있으면 미확정이다.
-  if (response === undefined || !ts.isIdentifier(response)) return mentionsNotFoundWrite(body) ? 'unclear' : 'responds';
+  if (response === undefined || !ts.isIdentifier(response)) {
+    return mentionsNotFoundWrite(body) || new StatusFlow('', new Set()).endsByThrowing(body, parameter === undefined) ? 'unclear' : 'responds';
+  }
   // Koa의 `ctx.redirect()`는 상태와 Location만 정하고 보내지 않는다. Express의 `res.redirect()`는 바로 보낸다.
   return new StatusFlow(response.text, responseAliases(body, response.text), responseIndex !== 0).verdict(body);
 }
@@ -349,6 +353,10 @@ class StatusFlow {
   private mixedValue = false;
   /** 응답 객체가 다른 곳으로 넘어갔는지(넘겨받은 쪽이 상태를 바꿀 수 있다) */
   private escaped = false;
+  /** 이 함수가 스스로 응답하는 자리에 닿았는지(전송, 상태 쓰기, Koa 본문 대입, 스트림 연결) */
+  private responded = false;
+  /** `throw`에 닿았는지(응답 상태는 오류 처리기가 정한다) */
+  private thrown = false;
   /** 증명에 넣지 못한 구조(finally의 상태 쓰기)가 있었는지 */
   private unmodeled = false;
   /** 분석 중인 함수가 응답 객체를 직접 썼는지(함수마다) */
@@ -382,12 +390,29 @@ class StatusFlow {
     this.runFunction(body, UNSET);
     // 응답 객체가 따라가지 못하는 곳(재대입하는 변수, 조건식, 다른 함수)으로 넘어갔고 본문에 404 쓰기 모양이 있으면, 그 쓰기가
     // 응답의 상태일 수 있다. 예전에는 `const out = res; out.status(404).end()`를 정상 응답으로 보고 끝이 열린 ANY를 냈다.
-    if (!this.notFoundWritten) return this.escaped && mentionsNotFoundWrite(body) ? 'unclear' : 'responds';
+    // 스스로 응답한 자리가 없이 `throw`하거나(`throw new NotFoundError()`) 응답 객체를 넘겼으면(`sendNotFound(res)`) 404일 수 있다.
+    // 예전에는 본문에 404 쓰기 모양이 없다는 이유로 정상 응답으로 보고 끝이 열린 ANY를 냈다(리뷰 H-2).
+    if (!this.notFoundWritten) {
+      const delegated = !this.responded && (this.escaped || this.thrown);
+      return delegated || (this.escaped && mentionsNotFoundWrite(body)) ? 'unclear' : 'responds';
+    }
     if (this.escaped || this.unmodeled || this.exits === 0) return 'unclear';
     if (this.exits === NOT_FOUND) return 'not-found';
     // 404가 아닌 종료가 분명히 있으면 정상 응답도 하는 처리기다. 값이 갈리는 쓰기(`cond ? 404 : 200`)나, 응답을 안쪽 함수에
     // 맡긴 바깥 함수의 종료처럼 실제 응답인지 모르는 종료가 섞이면 증명하지 못한다.
     return this.mixedValue || this.layered ? 'unclear' : 'responds';
+  }
+
+  /**
+   * 응답 객체를 이름으로 받지 않는 함수가 `throw`로 끝나는지 본다.
+   *
+   * @param body 본문
+   * @param onSomePath 한 경로만 `throw`해도 true로 볼지(응답 객체를 아예 받지 않아 다른 경로도 응답할 수 없을 때)
+   * @returns 그렇다면 true
+   */
+  endsByThrowing(body: ts.Node, onSomePath: boolean): boolean {
+    const end = ts.isBlock(body) ? this.statements(body.statements, UNSET) : this.expression(body, UNSET);
+    return this.thrown && (onSomePath || (end | this.returns) === 0);
   }
 
   /**
@@ -448,6 +473,7 @@ class StatusFlow {
     }
     if (ts.isThrowStatement(node)) {
       this.expression(node.expression, state);
+      this.thrown = true;
       return 0;
     }
     if (ts.isBreakStatement(node) || ts.isContinueStatement(node)) return this.jump(node, state);
@@ -601,10 +627,32 @@ class StatusFlow {
       }
     } else if (this.sends(node, SENDING_CALLS)) return this.send(node, state);
     else if (this.sends(node, DEFERRED_SENDING_CALLS)) return this.sendLater(node as ts.CallExpression, state);
+    if (this.respondsIndirectly(node)) this.responded = true;
     if (ts.isIdentifier(node) && this.responses.has(node.text) && !isPropertyNamePosition(node)) return this.use(node, state);
     let current = state;
     ts.forEachChild(node, (child) => { current = this.expression(child, current); });
     return current;
+  }
+
+  /**
+   * 상태 쓰기나 전송 메서드 호출은 아니지만 이 함수가 응답한다고 볼 노드인지 본다: Koa `ctx.body = …`, 스트림을 응답에 잇는
+   * `stream.pipe(res)`·`pipeline(stream, res)`, `res.end.call(res)`.
+   *
+   * @param node 노드
+   * @returns 그렇다면 true
+   */
+  private respondsIndirectly(node: ts.Node): boolean {
+    if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
+      const target = memberOf(unwrap(node.left));
+      return !this.redirectSends && target?.name === 'body' && this.isResponse(target.object);
+    }
+    if (!ts.isCallExpression(node)) return false;
+    const callee = unwrap(node.expression);
+    const member = memberOf(callee);
+    const name = member === undefined ? (ts.isIdentifier(callee) ? callee.text : undefined) : member.name;
+    if (name === 'pipe' || name === 'pipeline') return node.arguments.some((argument) => this.isResponse(argument));
+    const rebound = member !== undefined && (name === 'call' || name === 'apply') ? memberOf(unwrap(member.object)) : undefined;
+    return rebound?.name !== undefined && SENDING_CALLS.has(rebound.name) && this.isResponse(rebound.object);
   }
 
   /**
@@ -619,6 +667,7 @@ class StatusFlow {
     let current = state;
     ts.forEachChild(node, (child) => { current = this.expression(child, current); });
     if (current === 0) return 0;
+    this.responded = true;
     const sent = current & ~PENDING;
     // 헤더를 이미 보낸 경로에서는 상태 쓰기가 보낸 상태를 바꾸지 못한다. 모든 경로가 그렇다면 이 쓰기는 없는 것과 같다.
     if ((current & PENDING) === 0) return sent;
@@ -673,6 +722,7 @@ class StatusFlow {
     for (const argument of node.arguments) if (argument !== last || !callback) current = this.expression(argument, current);
     const sendsItself = !(callback && callee?.name === 'render');
     const after = current === 0 || !sendsItself ? current : current | LATER;
+    if (sendsItself) this.responded = true;
     if (callback) this.expression(last!, after);
     return after;
   }
@@ -687,6 +737,7 @@ class StatusFlow {
   private send(node: ts.Node, state: number): number {
     let current = state;
     ts.forEachChild(node, (child) => { current = this.expression(child, current); });
+    this.responded = true;
     return (current & ~PENDING) | ((current & PENDING) << SENT_SHIFT);
   }
 
@@ -731,7 +782,11 @@ class StatusFlow {
       } else if (ts.isParenthesizedExpression(parent) || ts.isAsExpression(parent) || ts.isNonNullExpression(parent) || ts.isSatisfiesExpression(parent)) top = parent;
       else break;
     }
-    // 마지막이 호출이 아니면(`res.headersSent`, `res.locals`) 응답 객체에 달린 다른 값이다.
+    // 마지막이 호출이 아니면(`res.headersSent`, `res.locals`) 응답 객체에 달린 다른 값이다. 다만 Koa의 `ctx.res`·`ctx.response`는
+    // 응답 객체라 값으로 넘기면(`render(ctx.res)`) 넘어간 것이다.
+    if (!endsWithCall && top !== root && this.isResponse(top as ts.Expression)) {
+      return !(ts.isVariableDeclaration(top.parent) && ts.isIdentifier(top.parent.name) && this.responses.has(top.parent.name.text));
+    }
     if (!endsWithCall || (lastCall !== undefined && VALUE_CALLS.has(lastCall))) return false;
     const holder = top.parent;
     if (ts.isVariableDeclaration(holder)) return !(ts.isIdentifier(holder.name) && this.responses.has(holder.name.text));

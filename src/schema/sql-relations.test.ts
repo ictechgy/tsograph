@@ -300,3 +300,90 @@ test('CTE 이름·함수 인자 괄호·DISTINCT FROM 판정도 어휘를 위치
     assert.ok(counted.reads() <= 64 * tokens, `${sql.slice(0, 16)}…: ${counted.reads()} reads for ${tokens} tokens`);
   }
 });
+
+test('데이터 수정 CTE의 UPDATE와 CTE 뒤의 UPDATE는 쓰기 대상을 낸다', () => {
+  // 예전에는 문장 머리가 WITH라 UPDATE를 읽지 않아 쓰는 테이블이 미해석 계수도 없이 사라졌다(리뷰 H-3).
+  const cases: [string, string[]][] = [
+    ['WITH next AS (SELECT id FROM job_queue LIMIT 1 FOR UPDATE SKIP LOCKED) UPDATE jobs SET a = 1 FROM next WHERE jobs.id = next.id', ['job_queue', 'jobs']],
+    ['WITH u AS (UPDATE accounts SET a = 1 RETURNING *) SELECT * FROM u', ['accounts']],
+    ['WITH u AS MATERIALIZED (UPDATE ONLY s.accounts SET a = 1 RETURNING *), d AS (DELETE FROM logs RETURNING *) UPDATE "T" SET b = 2', ['s.accounts', 'logs', 'T']],
+    ['WITH a AS (SELECT 1), b AS (UPDATE t SET x = 1 RETURNING 1) INSERT INTO log SELECT * FROM b', ['t', 'log']],
+    // 대조: 잠금절·upsert·SET 없는 산문·CTE가 아닌 괄호 뒤는 그대로 관계가 아니다.
+    ['WITH n AS (SELECT * FROM q FOR UPDATE) INSERT INTO t VALUES (1) ON CONFLICT (id) DO UPDATE SET a = 1', ['q', 't']],
+    ['WITH n AS (SELECT 1) UPDATE the docs', []],
+    ['SELECT f(a) UPDATE t SET a = 1', []],
+  ];
+  for (const [sql, names] of cases) {
+    assert.deepEqual(relations(sql), names, sql);
+    assert.equal(sqlRelations(sql).unresolved, 0, sql);
+  }
+  assert.deepEqual(relations('WITH u AS (update t SET a = 1) SELECT 1', true), []);
+  const repeated = countedTokens(`UPDATE${' t, a AS (UPDATE'.repeat(2000)}`);
+  tokenRelations(repeated.tokens);
+  assert.ok(repeated.reads() <= 64 * repeated.tokens.length, `${repeated.reads()} reads`);
+});
+
+test('괄호 조인·인용 별칭·STRAIGHT_JOIN·COPY·UPDATE 수식어의 테이블을 읽는다', () => {
+  // 모두 미해석 계수 없이 빠지거나 키워드를 테이블로 읽던 모양이다(리뷰 M-5).
+  const cases: [string, string[], number][] = [
+    ['SELECT * FROM (a JOIN b ON a.x = b.x)', ['a', 'b'], 0],
+    ['SELECT * FROM ((s.a AS x LEFT JOIN b y ON true) JOIN c ON true)', ['s.a', 'b', 'c'], 0],
+    ['SELECT * FROM z JOIN ("A" q CROSS JOIN b) ON true', ['z', 'A', 'b'], 0],
+    ['WITH a AS (SELECT 1) SELECT * FROM (a JOIN b ON true)', ['b'], 0],
+    ['SELECT * FROM (a)', [], 0],
+    ['SELECT * FROM (SELECT x FROM a) q JOIN b ON true', ['a', 'b'], 0],
+    ['SELECT * FROM a AS "x", b', ['a', 'b'], 0],
+    ['SELECT * FROM a `x`, b [y], c', ['a', 'b', 'c'], 0],
+    ['SELECT * FROM a STRAIGHT_JOIN b ON true', ['a', 'b'], 0],
+    ['SELECT * FROM a x STRAIGHT_JOIN f(1)', ['a'], 1],
+    ['SELECT STRAIGHT_JOIN a.x FROM a JOIN b ON true', ['a', 'b'], 0],
+    ['SELECT DISTINCT STRAIGHT_JOIN x FROM a', ['a'], 0],
+    ['COPY a FROM STDIN', ['a'], 0],
+    ['COPY s.a (id, "from") TO STDOUT', ['s.a'], 0],
+    ['COPY (SELECT * FROM a) TO STDOUT', ['a'], 0],
+    ["COPY ? FROM 'x.csv'", [], 1],
+    ['copy that please', [], 0],
+    ['UPDATE IGNORE m SET a = 1', ['m'], 0],
+    ['UPDATE LOW_PRIORITY IGNORE m SET a = 1', ['m'], 0],
+    ['UPDATE ignore SET a = 1', ['ignore'], 0],
+  ];
+  for (const [sql, names, unresolved] of cases) {
+    const result = sqlRelations(sql);
+    assert.deepEqual([result.relations.map((relation) => relation.name), result.unresolved], [names, unresolved], sql);
+  }
+});
+
+test('달러 인용 문자열은 건너뛰고 함수·DO 본문은 계속 읽는다', () => {
+  assert.deepEqual(relations('SELECT $$ FROM no $$ FROM a'), ['a']);
+  assert.deepEqual(relations("SELECT $q$ it's FROM no $q$, $$x$$ FROM a WHERE id = $1"), ['a']);
+  assert.deepEqual(relations('CREATE FUNCTION f() RETURNS int AS $$ SELECT x, $t$ FROM no $t$ FROM a$$ LANGUAGE sql; SELECT * FROM b'), ['a', 'b']);
+  assert.deepEqual(relations('DO LANGUAGE plpgsql $body$ BEGIN DELETE FROM a; END $body$'), ['a']);
+  assert.deepEqual(relations("DO $$ BEGIN PERFORM 'x$$'; SELECT 1 FROM abc"), ['abc']);
+  // 대조: 닫히지 않은 구분자와 플레이스홀더는 달러 인용이 아니다.
+  assert.deepEqual(relations('SELECT $$ FROM a'), ['a']);
+  assert.deepEqual(relations('SELECT $1, $2 FROM a WHERE x = $1'), ['a']);
+});
+
+test('방언에 따라 갈리는 `\\`와 `#`는 결과가 같을 때만 확정하고 다르면 공통 관계와 미해석을 낸다', () => {
+  const cases: [string, string[], number][] = [
+    // ESCAPE '\\'와 E'…'는 방언과 무관하다.
+    ["SELECT * FROM a WHERE n LIKE $1 ESCAPE '\\' AND EXISTS (SELECT 1 FROM b WHERE b.k = 'x')", ['a', 'b'], 0],
+    ["SELECT E'\\' FROM no' FROM a", ['a'], 0],
+    // 한쪽 해석에서 문자열이 닫히지 않으면 다른 해석이 맞다.
+    ["SELECT * FROM a WHERE n = 'it\\'s' AND EXISTS (SELECT 1 FROM b)", ['a', 'b'], 0],
+    ["SELECT * FROM a WHERE n = 'c:\\' AND EXISTS (SELECT 1 FROM b)", ['a', 'b'], 0],
+    // 두 해석이 모두 닫히고 관계가 다르면 확정하지 않는다.
+    ["SELECT * FROM a WHERE n = 'c:\\' AND x IN (SELECT 1 FROM b) AND m = 'd' -- it's", ['a'], 1],
+    ["SELECT * FROM a WHERE n = 'a\\nb' JOIN b", ['a', 'b'], 0],
+    ['SELECT * FROM a # FROM no\n JOIN b', ['a', 'b'], 1],
+    ["SELECT * FROM a # don't\n JOIN b", ['a', 'b'], 0],
+    ['SELECT * FROM a # note\n JOIN b', ['a', 'b'], 0],
+    // Postgres JSON 연산자와 SQL Server 임시 테이블은 주석이 아니다.
+    ["SELECT x #>> '{a}' FROM a", ['a'], 0],
+    ['SELECT * FROM #tmp JOIN b ON true', ['tmp', 'b'], 0],
+  ];
+  for (const [sql, names, unresolved] of cases) {
+    const result = sqlRelations(sql);
+    assert.deepEqual([result.relations.map((relation) => relation.name), result.unresolved], [names, unresolved], sql);
+  }
+});

@@ -26,6 +26,19 @@ export interface PathArgument {
   readonly node: ts.Node;
 }
 
+/**
+ * 기다리지 않은 async 함수 호출 하나다(`boot();`). 그 안에서 `await`를 지난 뒤의 문장은 호출자의 뒤 문장보다 나중에 돌므로,
+ * 호출 자리로 매긴 위치가 실행 순서가 아니다.
+ */
+export interface AsyncBoundary {
+  /** 이 호출을 감싼 바깥 경계 */
+  readonly outer: AsyncBoundary | undefined;
+  /** 호출 자리의 타임라인 */
+  readonly timeline: readonly number[];
+  /** 지금까지 걸은 자리까지 `await`를 지났을 수 있는지 */
+  suspended: boolean;
+}
+
 /** 해석 프레임이다. 모듈 최상위 하나, 또는 해석한 함수 호출 하나다. */
 export interface Frame {
   readonly id: string;
@@ -40,6 +53,8 @@ export interface Frame {
   /** 이 프레임을 부른 호출이 조건부였는지 */
   readonly conditional: boolean;
   readonly depth: number;
+  /** 이 프레임의 문장이 속한 기다리지 않은 async 호출. 없으면 뿌리 모듈의 동기(또는 최상위 await) 흐름이다 */
+  readonly boundary?: AsyncBoundary | undefined;
 }
 
 /** 매개변수 바인딩이다: 호출 인자 식과 그 식을 평가할 프레임, 또는 이미 정한 라우터 대상. */
@@ -89,6 +104,8 @@ export interface EventSite {
   readonly conditional: boolean;
   /** 등록 호출 식 */
   readonly node: ts.CallExpression;
+  /** `await`를 지난 뒤의 사건이면 그 가장 안쪽 async 경계(위치가 경계 밖 사건과의 순서를 증명하지 않는다) */
+  readonly suspendedIn?: AsyncBoundary | undefined;
 }
 
 /** 라우트 핸들러 정보다. */

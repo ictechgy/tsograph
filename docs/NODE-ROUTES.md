@@ -160,6 +160,7 @@ symlink를 거치면 역시 쓰지 않고 센다(그 디렉터리에서 글롭�
 | 규칙 | 확인한 소스 |
 |---|---|
 | `router.METHOD([name,] path, ...middleware)`: 둘째 인자가 문자열·정규식이면 첫 인자는 이름. 배열 경로는 레이어 여럿. GET 레이어는 HEAD도 받는다. `all`은 Node `http.METHODS` 전부, `redirect(src, dst)`는 `all` 라우트 | @koa/router 15.7.0 `dist/index.js#_registerMethod`·`#all`·`Layer#_normalizeHttpMethods` |
+| `prefix(p)`는 15.1.0부터 모든 레이어의 접두사를 갈아 끼우고, 15.0.0까지는 이미 등록한 레이어 앞에 덧붙인다(`/p`인 라우터의 `/a` → `/pre/p/a`). 버전을 모르는데(`^15.0.0`처럼 걸친 범위 포함) 두 규칙이 다르거나 순서를 모르면 접두사를 모른다. `register(path, methods, middleware, opts)`는 method 배열로 읽고, `prefix`·`end`·`strict`·`sensitive`·`pathAsRegExp` 옵션이 있거나 method가 문자열이거나(글자마다 method가 된다) 읽지 못하면 `route-coverage:` | 실행 확인(`stack`): @koa/router 12.0.2·13.1.1·14.0.0·15.0.0·15.1.0·15.7.0, koa-router 12.0.1·13.0.1·14.0.0 |
 | `routes()`는 경로·method가 맞는 레이어를 **스택 순서**로 합성하고, 맞는 route가 없으면 다음 앱 미들웨어로 넘어간다 → 앱 `use` 순서가 라우터 사이 순서 | `#middleware`·`#match` |
 | 레이어 경로에 라우터 `prefix`를 붙인다(`/` 경로는 strict가 아니면 접두사만). `router.use(path, nested.routes())`는 **호출 시점의** 중첩 스택을 복제해 접두사를 붙인다 | `Layer#setPrefix`·`#_applyPrefix`, `#_mountNestedRouter` |
 | `exclusive`는 하나의 레이어만 돌려 등록 순서가 아니다(순서를 싣지 않는다). `host`는 라우터 전체가 조건부 | `#_buildMiddlewareChain`, `#matchHost` |
@@ -171,6 +172,7 @@ symlink를 거치면 역시 쓰지 않고 센다(그 디렉터리에서 글롭�
 | 규칙 | 확인한 소스(@nestjs/core·common 12.1.2) |
 |---|---|
 | 경로 = 전역 접두사 + URI 버전 `/<prefix><version>` + RouterModule 모듈 경로 + 컨트롤러 경로 + 메서드 경로, `stripEndSlash(a) + addLeadingSlash(b)`로 잇고 끝 슬래시를 뗀다. `@Get()`의 경로는 `/` | `router/route-path-factory.js#create`, `common/utils/shared.utils.js`, `decorators/http/request-mapping.decorator.js` |
+| `@Sse(path)`는 GET, `@RequestMapping({path, method})`는 기본 경로 `/`·기본 method GET. method는 `RequestMethod.X`만 읽고, 못 읽거나 `@Sse()`에 둘째 인자(11 이상의 method 옵션)가 있으면 `route-coverage:` | @nestjs/common 10.4.19·11.2.7·12.1.2 `decorators/http/sse.decorator.js`·`request-mapping.decorator.js` |
 | 모듈 메타데이터의 `controllers`에 든 컨트롤러만 등록하고, 여러 모듈에 있으면 모듈마다 등록한다. 목록 원소는 펼치지 않는다. tsograph는 `@Module()` 인자, 프로젝트 클래스의 정적 메서드가 돌려주는 동적 모듈(`Feature.register()`), `Test.createTestingModule()` 인자만 메타데이터로 읽는다 — 이름이 `controllers`인 다른 객체 속성은 등록이 아니다. 동적 모듈은 정적 `Feature`와 다른 모듈이라 정적 메서드마다 따로 두고(정적 `@Module()` 메타데이터와 돌려준 메타데이터를 함께 가진다) 그 호출을 import한 모듈에서만 닿는다 — 쓰지 않는 모듈이 import한 `Feature.debug()`의 컨트롤러를 정적 `Feature`에 섞지 않는다. 돌려준 메타데이터의 `module`이 가리키는 클래스는 `const` 별칭(`const target = Actual; return { module: target }`)까지 따라가 그 클래스의 `@Module()` 메타데이터를 바탕으로 삼는다. `return`이 여럿이면 모두 같은 클래스를 가리킬 때만 그 클래스이고(`if (flag) return { module: Actual }; return { module: Actual };`), 메타데이터는 `return`마다 따로 읽어 풀어낸 컨트롤러·import로 비교한다: 모든 `return`이 싣는 것은 그대로 싣고 일부만 싣는 것은 조건부(`route-coverage:` + 템플릿 스코프)다. 식의 글자는 비교하지 않는다 — 갈래마다 따로 선언한 `const controllers = [A]`와 `const controllers = [B]`는 글자가 같아도 다른 목록이다. 정하지 못하면(다시 대입한 변수·초기값을 거쳤는지 모르는 `var`(`if (flag) { var extra = { controllers: [A] }; return …; } return { module: Feature, ...extra }`)·호출 결과·뒤따르는 전개·읽지 못한 반환값·서로 다른 클래스를 가리키는 갈래·값 없는 `return`) 정적 메서드를 가진 클래스로 대신하지 않고 그 imports 목록을 읽지 못한 것으로 센다. 같은 컨트롤러가 같은 설정·모듈 경로로 여러 모듈에 실리면 한 번만 낸다. 목록은 배열 리터럴, 다시 대입·변형하지 않는 배열 변수, 펼침(`...shared`), 조건식(`flag ? [A] : []`)을 따라가고, 읽지 못한 원소·메타데이터가 있으면 `route-coverage:`로 알린다 | `scanner.js#reflectControllers`, `router/routes-resolver.js` |
 | 앱은 `NestFactory.create()`에 준 루트 모듈에서 `imports`(모듈 클래스, `forwardRef(() => M)`, 동적 모듈)를 따라 닿는 모듈만 싣는다. 어느 앱에서도 닿지 않는 모듈의 컨트롤러는 내지 않는다. 조건식 안에서만 import하는 모듈, 그리고 루트·`imports`를 끝까지 읽지 못했을 때 닿는지 모르는 모듈의 라우트는 조건부(`route-coverage:` + 템플릿 스코프)다. 패키지 모듈(`TypeOrmModule.forRoot()`)은 프로젝트 컨트롤러를 싣지 않는 것으로 본다. 부트스트랩이 없으면 모든 모듈을 닿는 것으로 본다 | `scanner.js#scanForModules` |
 | 메서드는 프로토타입의 메서드를 정의 순서(상속 메서드는 뒤)로 등록한다: 정적 메서드는 라우트가 아니고, 이름이 문자열·계산된 키인 메서드는 라우트다. 경로 메타데이터는 프로토타입 사슬로 읽으므로 `@Controller()`가 조상 클래스에만 있어도 컨트롤러다. `controllers`에 있는데 `@Controller()`를 읽지 못한 클래스(`applyDecorators()`로 감싼 데코레이터)와, 프로젝트가 정의한 데코레이터만 붙은 메서드는 `route-coverage:`로 센다 | `metadata-scanner.js#getAllMethodNames`, `router/router-explorer.js` |
@@ -235,6 +237,8 @@ symlink를 거치면 역시 쓰지 않고 센다(그 디렉터리에서 글롭�
 | 상황 | 결과 |
 |---|---|
 | 조건부 등록 | 사실 없음, `route-coverage:` + 그 템플릿·method 스코프 |
+| 계산된 멤버 등록(`app[method](path, h)`)의 이름을 모름 | 사실 없음, `route-coverage:` + 그 경로 스코프(이름이 상수면 보통 등록) |
+| 라우터에서 왔지만 모르는 메서드를 거친 값에 하는 등록(`app.decorated().get('/x', h)`) | 사실 없음, `route-coverage:`(스코프 없음) |
 | 정적으로 모르는 경로 | dynamic 사실 + `dynamicScope`, 같은 원인의 `route-coverage:`도 같은 접두사로 스코프 |
 | 모르는 mount 접두사·타입으로만 아는 라우터 | `pathAnchor: "base"`, `unresolved-route-prefix:` + `templateSuffixes` 스코프(`{**}`·루트가 있으면 생략) |
 | 계약 밖 동사(`query`, `purge`, `search`…) | 그 동사는 내지 않음, `route-coverage:` + 템플릿 스코프 |
@@ -269,7 +273,7 @@ symlink를 거치면 역시 쓰지 않고 센다(그 디렉터리에서 글롭�
   못한 함수(`res.status(found ? 200 : 404)`, 응답 객체를 다른 함수에 넘김, 다시 대입하거나 조건식으로 고른 별칭에 쓴 404,
   무엇을 돌려주는지 모르는 메서드의 결과에 쓴 404(`res.custom().status(404)`), 계산한 키나 `.call`·`.apply`로 쓴 404
   (`res[k](404)`, `res.status.call(res, 404)`), 404를 쓴 함수에서 어느 멤버인지 모르는 호출·대입이 상태를 되돌릴 수 있는 경우
-  (`res.status(404)[k](200).end()`), 레이블 건너뛰기, finally의 상태 쓰기)는 선언으로 내지 않고 그 접두사에 `route-coverage:`를 낸다. 같은 원인의 등록이 여럿이면
+  (`res.status(404)[k](200).end()`), 레이블 건너뛰기, finally의 상태 쓰기)는 선언으로 내지 않고 그 접두사에 `route-coverage:`를 낸다. 404 쓰기가 없어도 스스로 응답하는 자리 없이 `throw`하거나 응답 객체를 다른 함수에 넘기는 함수(`throw new NotFoundError()`, `sendNotFound(res)`)도 상태를 모르므로 같다. 같은 원인의 등록이 여럿이면
   한 문장으로 세고 스코프는 접두사의 합집합이다. 접두사를 증명하지 못한 등록이 섞였을 때만 문서 전체 한계다.
 - **인라인 핸들러의 usr는 자기 그래프 노드다.** 호출 인자로 넘긴 화살표·함수 식은 그래프·schema·routes가 같은 규칙으로 id를
   짓는다(`<콜백 식이 속한 스코프 id>.<호출 대상>(<키 인자>)[~n]`). 줄·열 대신 등록 호출의 대상과 경로 리터럴을 써서 무관한
@@ -279,6 +283,9 @@ symlink를 거치면 역시 쓰지 않고 센다(그 디렉터리에서 글롭�
   쓰고 `framework-dispatch-unmodeled:`로 알린다.
 - **NestJS 순서는 컨트롤러 단위다.** 모듈 순서는 DI 스캔 순서라 정적으로 증명하지 않는다. 컨트롤러가 다르면 같은 템플릿이 겹칠 때
   isthmus가 모호함으로 본다(거짓 가림 없음).
+- **기다리지 않은 async 호출**(`boot();`)에서 `await` 뒤에 한 등록은 호출자의 뒤 등록보다 나중일 수 있다. 경계 밖에 앞지를 수 있는
+  사건이 있으면 `order`를 싣지 않는다. `await boot()`와 등록을 모두 안에서 끝내는 `main()`은 순서를 그대로 싣는다.
+  `Promise.all([boot()])`·`return boot()`는 기다리지 않은 것으로 본다. 복사 mount의 시점은 여전히 호출 위치로 판단한다.
 - **복사 mount의 시점**: Hono `route()`와 @koa/router 중첩 `use()`는 같은 타임라인 뿌리에서 mount 뒤에 등록한 라우트를 복사하지
   않는다. 다른 모듈의 라우터는 import 때 모듈 전체가 먼저 실행되므로 모두 복사된 것으로 본다.
 

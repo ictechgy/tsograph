@@ -48,6 +48,14 @@ const ROUTE_FREE_PLUGINS = new Set([
 /** 수신자를 풀어 볼 Fastify 멤버 이름이다. */
 const MEMBER_NAMES: ReadonlySet<string> = new Set([...SHORTHAND, 'route', 'register']);
 
+/** 등록은 아니지만 인스턴스를 그대로 돌려주는 메서드다(fastify 4·5). 이 뒤에 이어 부른 등록도 같은 인스턴스에 한다. */
+const CHAIN_MEMBERS: ReadonlySet<string> = new Set([
+  'withTypeProvider', 'after', 'addHook', 'addSchema', 'addHttpMethod', 'addContentTypeParser', 'removeContentTypeParser',
+  'removeAllContentTypeParsers', 'decorate', 'decorateRequest', 'decorateReply', 'setErrorHandler', 'setNotFoundHandler',
+  'setValidatorCompiler', 'setSerializerCompiler', 'setSchemaController', 'setSchemaErrorFormatter', 'setReplySerializer',
+  'setChildLoggerFactory', 'setGenReqId',
+]);
+
 /**
  * Fastify 어댑터를 만든다. 설치될 수 있는 `fastify-plugin`이 `encapsulate` 옵션을 읽는지에 따라 `fp(fn, { encapsulate: true })`로 감싼
  * 플러그인의 접두사 처리가 달라지므로 감지 결과를 받는다.
@@ -60,7 +68,7 @@ export function fastifyAdapterFor(pluginEncapsulate: FastifyPluginEncapsulateLoo
     framework: 'fastify',
     memberNames: MEMBER_NAMES,
     creation: fastifyCreation,
-    chain: (target, member) => (MEMBER_NAMES.has(member) ? [target] : []),
+    chain: (target, member) => (MEMBER_NAMES.has(member) || CHAIN_MEMBERS.has(member) ? [target] : []),
     record: (target, member, call, site, context) => fastifyRecord(target, member, call, site, context, pluginEncapsulate),
     opaque: fastifyOpaque,
   };

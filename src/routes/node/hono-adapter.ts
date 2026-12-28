@@ -97,6 +97,8 @@ function honoChain(target: RouterTarget, member: string, call: ts.CallExpression
     const path: PathArgument = { value: argument === undefined ? { kind: 'unknown' } : context.resolvePath(argument, frame), node: argument ?? call };
     return [{ instance: target.instance, basePaths: [...target.basePaths, path] }];
   }
+  // `onError(f)`·`notFound(f)`는 처리기를 걸고 같은 인스턴스를 돌려준다(마지막 경로는 그대로다).
+  if (member === 'onError' || member === 'notFound') return [target];
   if (!honoAdapter.memberNames.has(member)) return [];
   const chainPath = registeredPath(member, call, frame, context) ?? (target as HonoTarget).chainPath;
   return [{ ...target, ...(chainPath === undefined ? {} : { chainPath }) } as HonoTarget];

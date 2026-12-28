@@ -42,8 +42,11 @@ import { declarationOf, packageBindingOf, unwrap } from './symbols.ts';
 /** 요청 매핑 데코레이터 → method다(`RequestMethod`). */
 const MAPPING_DECORATORS: Readonly<Record<string, RouteDeclMethod | string>> = {
   Get: 'GET', Post: 'POST', Put: 'PUT', Delete: 'DELETE', Patch: 'PATCH', Options: 'OPTIONS', Head: 'HEAD', All: 'ANY',
-  Search: 'SEARCH', Propfind: 'PROPFIND', Proppatch: 'PROPPATCH', Mkcol: 'MKCOL', Copy: 'COPY', Move: 'MOVE', Lock: 'LOCK', Unlock: 'UNLOCK', Query: 'QUERY',
+  Sse: 'GET', Search: 'SEARCH', Propfind: 'PROPFIND', Proppatch: 'PROPPATCH', Mkcol: 'MKCOL', Copy: 'COPY', Move: 'MOVE', Lock: 'LOCK', Unlock: 'UNLOCK', Query: 'QUERY', QueryMethod: 'QUERY',
 };
+
+/** `RequestMethod` 열거형 이름 → method다. */
+const REQUEST_METHODS: Readonly<Record<string, string>> = Object.fromEntries(Object.values(MAPPING_DECORATORS).map((verb) => [verb === 'ANY' ? 'ALL' : verb, verb]));
 
 /** 계약 method다. */
 const CONTRACT_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS', 'TRACE', 'HEAD', 'ANY']);
@@ -66,7 +69,7 @@ interface ModuleBootstrap {
 interface NestGaps {
   /** `controllers`에 있지만 `@Controller()`를 읽지 못한 클래스 */
   readonly unreadControllers: Set<ts.ClassDeclaration>;
-  /** 프로젝트가 정의한 데코레이터만 붙어 매핑을 읽지 못한 컨트롤러 메서드 */
+  /** 프로젝트가 정의한 데코레이터만 붙었거나 `@RequestMapping()`의 method를 읽지 못한 컨트롤러 메서드 */
   readonly unreadMethods: Set<ts.MethodDeclaration>;
 }
 
@@ -348,7 +351,7 @@ function nestNotes(modules: NestModules, bootstraps: ReturnType<typeof readNestB
     notes.push(`route-coverage: ${gaps.unreadControllers.size} class(es) listed in NestJS module controllers have no @Controller() decorator tsograph could read (for example a project wrapper built with applyDecorators()); their routes are missing`);
   }
   if (gaps.unreadMethods.size > 0) {
-    notes.push(`route-coverage: ${gaps.unreadMethods.size} NestJS controller method(s) carry only decorators defined in the project (for example a wrapper around @Get()); routes they declare are missing`);
+    notes.push(`route-coverage: ${gaps.unreadMethods.size} NestJS controller method(s) carry only decorators defined in the project (for example a wrapper around @Get()) or a request mapping whose method could not be read; routes they declare are missing`);
   }
   return notes;
 }
@@ -476,27 +479,82 @@ function controllerRoutes(scan: NestScan, controller: ControllerInfo, modulePath
   const counter = { group: bootstrap.adapter === 'express' ? groupName('nest', scan.project, controller.node.name ?? controller.node) : undefined, next: 0 };
   for (const controllerPath of controller.paths ?? ['{dynamic}']) {
     for (const method of methodsInOrder(scan, controller.node)) {
-      const mapping = decoratorsOf(method).map((entry) => nestDecorator(scan, entry, Object.keys(MAPPING_DECORATORS))).find((entry) => entry !== undefined);
+      const mapping = mappingOf(scan, method);
       if (mapping === undefined) {
         if (hasProjectDecorator(scan, method)) gaps.unreadMethods.add(method);
         continue;
       }
-      const decorator = decoratorsOf(method).find((entry) => nestDecorator(scan, entry, [mapping.name]) !== undefined)!;
-      const pathArgument = mapping.call?.arguments[0];
-      const methodPaths = pathArgument === undefined ? ['/'] : ts.isSpreadElement(pathArgument) ? undefined : stringList(scan, pathArgument, '/');
+      if (mapping === 'unread') {
+        gaps.unreadMethods.add(method);
+        continue;
+      }
+      const { verb, paths: methodPaths, node: pathNode } = mapping;
       const handler = handlerOf(scan, method);
       const methodVersion = methodVersionOf(scan, method);
-      const verb = MAPPING_DECORATORS[mapping.name]!;
       const index = counter.next;
       counter.next += 1;
       for (const methodPath of methodPaths ?? ['{dynamic}']) {
         for (const path of fullPaths(bootstrap, modulePath, controllerPath, methodPath, methodVersion ?? controller.version, verb)) {
-          routes.push(nestRoute(bootstrap, nest, path, verb, handler, pathArgument ?? decorator, counter.group === undefined ? undefined : { group: counter.group, index }, controller, controller.paths === undefined || methodPaths === undefined, conditional));
+          routes.push(nestRoute(bootstrap, nest, path, verb, handler, pathNode, counter.group === undefined ? undefined : { group: counter.group, index }, controller, controller.paths === undefined || methodPaths === undefined, conditional));
         }
       }
     }
   }
   return routes;
+}
+
+/** 메서드 하나의 요청 매핑이다. */
+interface MethodMapping {
+  readonly verb: string;
+  /** 메서드 경로(읽지 못했으면 undefined) */
+  readonly paths: readonly string[] | undefined;
+  /** 위치로 쓸 노드(경로 인자, 없으면 데코레이터) */
+  readonly node: ts.Node;
+}
+
+/**
+ * 메서드의 요청 매핑을 읽는다. `@Get(path)` 류와 `@Sse(path)`(GET)는 첫 인자가 경로이고, `@RequestMapping({ path, method })`는
+ * 객체에서 읽는다(기본 경로 `/`, 기본 method GET).
+ *
+ * @param scan 문맥
+ * @param method 메서드
+ * @returns 매핑, `@nestjs/common`의 매핑 데코레이터가 없으면 undefined, 있지만 method를 읽지 못했으면 'unread'
+ */
+function mappingOf(scan: NestScan, method: ts.MethodDeclaration): MethodMapping | 'unread' | undefined {
+  for (const decorator of decoratorsOf(method)) {
+    const found = nestDecorator(scan, decorator, [...Object.keys(MAPPING_DECORATORS), 'RequestMapping']);
+    if (found === undefined) continue;
+    const argument = found.call?.arguments[0];
+    if (found.name === 'RequestMapping') return requestMappingOf(scan, argument, decorator);
+    // `@Sse()`의 둘째 인자(method 옵션)는 읽지 않으므로 GET이라고 확정하지 않는다.
+    if (found.name === 'Sse' && (found.call?.arguments.length ?? 0) > 1) return 'unread';
+    const paths = argument === undefined ? ['/'] : ts.isSpreadElement(argument) ? undefined : stringList(scan, argument, '/');
+    return { verb: MAPPING_DECORATORS[found.name]!, paths, node: argument ?? decorator };
+  }
+  return undefined;
+}
+
+/**
+ * `@RequestMapping({ path, method })` 인자를 읽는다. method는 `RequestMethod.X`만 읽는다.
+ *
+ * @param scan 문맥
+ * @param argument 인자(없으면 기본값)
+ * @param decorator 데코레이터
+ * @returns 매핑, method를 읽지 못했으면 'unread'
+ */
+function requestMappingOf(scan: NestScan, argument: ts.Expression | undefined, decorator: ts.Decorator): MethodMapping | 'unread' {
+  if (argument === undefined) return { verb: 'GET', paths: ['/'], node: decorator };
+  const options = ts.isSpreadElement(argument) ? undefined : objectLiteralOf(scan, argument);
+  if (options === undefined) return 'unread';
+  const methodLookup = optionProperty(scan, options, 'method');
+  const member = methodLookup.kind === 'found' ? unwrap(methodLookup.expression) : undefined;
+  const binding = member !== undefined && ts.isPropertyAccessExpression(member) ? packageBindingOf(scan.checker, member.expression) : undefined;
+  const verb = methodLookup.kind === 'absent' ? 'GET'
+    : binding?.module === '@nestjs/common' && binding.name === 'RequestMethod' ? REQUEST_METHODS[(member as ts.PropertyAccessExpression).name.text] : undefined;
+  if (verb === undefined) return 'unread';
+  const path = optionProperty(scan, options, 'path');
+  if (path.kind === 'absent') return { verb, paths: ['/'], node: argument };
+  return { verb, paths: path.kind === 'found' ? stringList(scan, path.expression, '/') : undefined, node: path.kind === 'found' ? path.expression : argument };
 }
 
 /**

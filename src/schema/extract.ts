@@ -69,7 +69,7 @@ export function extractPersistenceFacts(root: string): ExtractionResult {
   const project = loadPrismaProject(root, reader);
   const sink = new RelationFactSink();
   const counts: ExtractionCounts = {
-    dynamicRelations: 0, skippedSqlLiterals: 0, unresolvedReceivers: 0, unknownDelegates: 0,
+    dynamicRelations: 0, skippedSqlLiterals: 0, unresolvedReceivers: 0, unknownDelegates: 0, unresolvedRelations: 0,
     parseErrorFiles: [], deeplyNestedFiles: [],
   };
   const relational = isRelational(project);
@@ -614,6 +614,9 @@ function sourceLimitations({ counts, facts, sink, packages, provenanceTruncated,
   }
   if (counts.unresolvedReceivers > 0) {
     result.push(`unresolved-client-receivers: ${counts.unresolvedReceivers} Prisma delegate call(s) use receivers that could not be traced to a PrismaClient; not emitted`);
+  }
+  if (counts.unresolvedRelations > 0) {
+    result.push(`unresolved-prisma-relations: ${counts.unresolvedRelations} Prisma argument value(s) (a variable, spread, computed key, or call result) may name relation fields that could not be read; tables used only through them are not emitted`);
   }
   if (provenanceTruncated) {
     result.push('provenance-truncated: client provenance did not converge within the re-export round limit; some clients may be untraced');

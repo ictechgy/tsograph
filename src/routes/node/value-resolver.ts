@@ -216,7 +216,21 @@ export function referencedExpression(environment: ValueEnvironment, node: ts.Exp
 function memberValue(environment: ValueEnvironment, node: ts.PropertyAccessExpression | ts.ElementAccessExpression, frame: Frame): { expression: ts.Expression; frame: Frame } | undefined {
   const symbol = symbolAt(environment.checker, ts.isPropertyAccessExpression(node) ? node.name : node.argumentExpression);
   const declaration = symbol === undefined ? undefined : resolveAlias(environment.checker, symbol).valueDeclaration;
-  return declaration === undefined ? undefined : declarationValue(environment, declaration, frame, node);
+  return declaration === undefined || isOneOfManyElements(declaration) ? undefined : declarationValue(environment, declaration, frame, node);
+}
+
+/**
+ * 속성이 원소가 여럿인 배열 리터럴의 한 객체에 있는지 본다. 원소 타입은 하나로 합쳐져 심볼이 첫 원소의 속성만 가리키므로,
+ * `[{ p: '/a' }, { p: '/b' }].forEach((r) => app.get(r.p, h))`의 `r.p`를 `/a`로 읽으면 나머지 원소가 조용히 빠진다.
+ *
+ * @param declaration 속성 선언
+ * @returns 그렇다면 true
+ */
+function isOneOfManyElements(declaration: ts.Declaration): boolean {
+  if (!ts.isPropertyAssignment(declaration) && !ts.isShorthandPropertyAssignment(declaration)) return false;
+  let holder: ts.Node = declaration.parent.parent;
+  while (ts.isParenthesizedExpression(holder) || ts.isAsExpression(holder) || ts.isSatisfiesExpression(holder)) holder = holder.parent;
+  return ts.isArrayLiteralExpression(holder) && holder.elements.length > 1;
 }
 
 /**
