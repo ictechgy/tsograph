@@ -9,7 +9,7 @@
 
 import type { HttpMethod, PathAnchor, RouteDeclMethod, RouteOrder } from '../../exchange/bridge-facts.ts';
 import type { CompiledPath } from './path-model.ts';
-import { type AsyncBoundary, comparePositions, type EventSite, type HandlerInfo, type RouterEvent, type RouterInstance } from './router-model.ts';
+import { type AsyncBoundary, comparePositions, type EventSite, happensBefore, STANDALONE_ROOT, type HandlerInfo, type RouterEvent, type RouterInstance } from './router-model.ts';
 
 /** 요청 경로 기준으로 펼친 라우트 하나다. */
 export interface FlatRoute {
@@ -95,15 +95,15 @@ export interface OrderCounter {
   readonly assigned?: Map<string, import('../../exchange/bridge-facts.ts').RouteOrder>;
 }
 
-/** mount 복사 시점 제한이다. 같은 뿌리에서 이 위치 뒤의 사건은 복사되지 않는다. */
+/** mount 복사 시점 제한이다. 같은 뿌리에서 이 mount 뒤에 일어난 사건은 복사되지 않는다. */
 export interface CopyCutoff {
-  readonly root: string;
-  readonly position: readonly number[];
+  readonly mount: EventSite;
 }
 
 /**
  * 인스턴스의 사건을 (순서를 증명한 것, 증명하지 못한 것)으로 나눈다. 앞쪽은 위치 순이다. 기다리지 않은 async 호출에서 `await`
- * 뒤에 일어난 사건은 호출자의 뒤 사건보다 나중일 수 있어, 그런 사건이 있으면 순서를 증명하지 않는다.
+ * 뒤에 일어난 사건은 호출자의 뒤 사건보다 나중일 수 있어, 그런 사건이 있으면 순서를 증명하지 않는다. 복사 시점보다 먼저인지 정하지
+ * 못한 사건은 조건부로 바꿔 순서를 증명하지 못한 쪽에 둔다.
  *
  * @param instance 인스턴스
  * @param events 그 인스턴스를 대상으로 한 사건
@@ -111,7 +111,7 @@ export interface CopyCutoff {
  * @returns 나눈 사건
  */
 export function partitionEvents(instance: RouterInstance, events: readonly RouterEvent[], cutoff: CopyCutoff | undefined): { ordered: RouterEvent[]; unordered: RouterEvent[] } {
-  const visible = events.filter((event) => isBeforeCutoff(event.site, cutoff));
+  const visible = copiedEvents(events, cutoff);
   const positioned = visible.filter((event) => !event.site.conditional && event.site.frame.root === instance.frame.root)
     .sort((left, right) => comparePositions(left.site.position, right.site.position));
   const overtaken = overtakenBoundaries(visible, instance.frame.root);
@@ -158,15 +158,23 @@ function isInside(inner: AsyncBoundary | undefined, boundary: AsyncBoundary): bo
 }
 
 /**
- * 사건이 복사 시점 제한 안인지 본다. 다른 뿌리(먼저 실행된 다른 모듈)의 사건은 복사된 것으로 본다.
+ * 복사 mount가 옮기는 사건이다. 다른 모듈의 최상위 사건은 먼저 실행돼 복사된 것으로 보고, 독립 프레임(언제 부르는지 모르는 함수·콜백)의
+ * 사건은 정하지 못한다(`later().then(() => child.get('/late', h))`). 예전에는 소스 위치만 견주어, 기다리지
+ * 않은 async 함수가 `await` 뒤에 등록한 라우트(부모에는 없다)를 부모의 라우트로 확정했다.
  *
- * @param site 사건 위치
- * @param cutoff 제한
- * @returns 안이면 true
+ * @param events 자식의 사건
+ * @param cutoff 복사 시점 제한(없으면 모두 보인다)
+ * @returns 복사된 사건과, 복사됐는지 정하지 못해 조건부로 바꾼 사건
  */
-function isBeforeCutoff(site: EventSite, cutoff: CopyCutoff | undefined): boolean {
-  if (cutoff === undefined || site.frame.root !== cutoff.root) return true;
-  return comparePositions(site.position, cutoff.position) < 0;
+function copiedEvents(events: readonly RouterEvent[], cutoff: CopyCutoff | undefined): readonly RouterEvent[] {
+  if (cutoff === undefined) return events;
+  const { mount } = cutoff;
+  return events.flatMap((event): RouterEvent[] => {
+    const { root } = event.site.frame;
+    const copied = root === mount.frame.root ? happensBefore(event.site, mount) : root.startsWith(STANDALONE_ROOT) ? undefined : true;
+    if (copied === undefined) return [{ ...event, site: { ...event.site, conditional: true } }];
+    return copied ? [event] : [];
+  });
 }
 
 /**

@@ -32,6 +32,7 @@ import type { FrameworkAdapter, InstanceSpec, InterpreterContext } from './route
 import type { EventSite, Frame, MountEvent, PathArgument, PathValue, ProvidedEvent, RouteEvent, RouterEvent, RouterInstance, RouterTarget, SettingEvent } from './router-model.ts';
 import { classifyFallback, type FallbackVerdict } from './response-status.ts';
 import { calleeFromPackage, mayCarryRoutes, packageBindingOf, unwrap } from './symbols.ts';
+import { MAX_PATH_VALUE_LENGTH, mayHaveChanged } from './value-resolver.ts';
 
 /** 라우터 패키지다. */
 const ROUTER_MODULES = ['@koa/router', 'koa-router'];
@@ -154,8 +155,10 @@ function recordVerb(target: RouterTarget, member: string, call: ts.CallExpressio
 
 /**
  * `router.register(path, methods, middleware, opts)`를 기록한다. 미들웨어는 함수 하나나 배열이다(배열이면 마지막이 핸들러).
- * method를 읽지 못하면 method를 모르는 등록이고, 빈 method 배열은 `use()`와 같은 넘기는 레이어다. 인자가 펼침이거나 method를
- * 배열로 주지 않았거나 레이어의 매칭을 바꾸는 옵션({@link LAYER_OPTIONS})이 있으면 경로를 확정하지 않고 `route-coverage:`로 알린다.
+ * method 배열은 바뀌지 않는 변수에 담겨 있어도 읽는다. 빈 배열은 `use()`와 같은 넘기는 레이어다. 배열이나 원소를 읽지 못하면 그
+ * 레이어가 라우트인지, 어떤 method인지 모르므로 읽은 method만 내고 그 경로 아래를 `route-coverage:`로 알린다. 예전에는 `ANY`로 내서
+ * 빈 배열인 미들웨어가 HTTP·예약 진입점이 됐다. 인자가 펼침이거나 method를 배열로 주지 않았거나 레이어의 매칭을 바꾸는 옵션
+ * ({@link LAYER_OPTIONS})이 있으면 경로를 확정하지 않고 `route-coverage:`로 알린다.
  *
  * @param target 대상
  * @param call 호출
@@ -171,28 +174,58 @@ function recordRegister(target: RouterTarget, call: ts.CallExpression, site: Eve
     context.emit({ kind: 'provided', target, prefix: unknownPath, methods: undefined, prefixKind: 'route-coverage', description: 'a @koa/router register() call whose arguments or layer options tsograph could not read', site });
     return;
   }
-  const list = unwrap(methodList);
-  if (ts.isArrayLiteralExpression(list) && list.elements.length === 0) {
+  const verbs = registeredVerbs(methodList, site.frame, context, 0);
+  if (verbs.length === 0) {
     context.emit({ kind: 'middleware', target, site });
     return;
   }
-  const verbs = context.resolvePaths(methodList, site.frame).map(({ value }) => (value.kind === 'literal' ? value.text.toUpperCase() : undefined));
-  const methodDynamic = verbs.length === 0 || verbs.includes(undefined);
+  const paths = context.resolvePaths(path, site.frame);
+  if (verbs.includes(undefined)) {
+    for (const prefix of paths) context.emit({ kind: 'provided', target, prefix, methods: undefined, prefixKind: 'route-coverage', description: 'a @koa/router register() call whose method list tsograph could not read', site });
+  }
   const known = [...new Set(verbs.filter((verb): verb is string => verb !== undefined))];
+  if (known.length === 0) return;
   const functions = unwrap(middleware);
   const handler = ts.isArrayLiteralExpression(functions) ? functions.elements.at(-1) ?? middleware : middleware;
   context.emit({
     kind: 'route',
     target,
-    methods: methodDynamic ? ['ANY'] : known.filter((verb) => CONTRACT_METHODS.has(verb)) as RouteDeclMethod[],
-    unsupportedMethods: methodDynamic ? [] : known.filter((verb) => !CONTRACT_METHODS.has(verb)),
-    paths: context.resolvePaths(path, site.frame),
+    methods: known.filter((verb) => CONTRACT_METHODS.has(verb)) as RouteDeclMethod[],
+    unsupportedMethods: known.filter((verb) => !CONTRACT_METHODS.has(verb)),
+    paths,
     handler: context.resolveHandler(handler, site.frame, 1, call),
     narrowed: false,
-    methodDynamic,
+    methodDynamic: false,
     site,
     registrationNode: call,
   });
+}
+
+/** method 배열을 담은 변수·펼침을 따라가는 최대 깊이다. */
+const MAX_VERB_LIST_DEPTH = 8;
+
+/**
+ * `register()`의 method 배열을 읽는다. 변수에 담긴 배열은 그 변수를 다시 쓰거나 배열을 바꾸는 코드(`verbs.push('GET')`)가 없을 때만
+ * 읽는다.
+ *
+ * @param expression method 배열 식
+ * @param frame 프레임
+ * @param context 문맥
+ * @param depth 따라간 깊이
+ * @returns method 이름(대문자) 목록. 읽지 못한 원소나 배열은 undefined 하나다
+ */
+function registeredVerbs(expression: ts.Expression, frame: Frame, context: InterpreterContext, depth: number): (string | undefined)[] {
+  const node = unwrap(expression);
+  if (ts.isArrayLiteralExpression(node)) {
+    return node.elements.flatMap((element) => {
+      if (ts.isSpreadElement(element)) return registeredVerbs(element.expression, frame, context, depth + 1);
+      const value = context.resolvePath(element, frame);
+      return [value.kind === 'literal' ? value.text.toUpperCase() : undefined];
+    });
+  }
+  if (depth >= MAX_VERB_LIST_DEPTH || mayHaveChanged(context, node)) return [undefined];
+  const reference = context.resolveReference(node, frame);
+  return reference === undefined ? [undefined] : registeredVerbs(reference.expression, reference.frame, context, depth + 1);
 }
 
 /** `register()`의 옵션 중 레이어가 받는 요청을 바꾸는 것이다(`name` 같은 나머지는 매칭과 무관하다). */
@@ -434,19 +467,69 @@ function ownPrefixes(instance: RouterInstance, ordered: readonly RouterEvent[], 
   const settings = ordered.filter(isPrefixSetting).map((event) => withoutEndSlash(event.path!.value));
   if (settings.length === 0) return () => [initial];
   const replaced = [settings.at(-1)!];
-  const accumulated = new Map<RouterEvent, readonly PathValue[]>();
-  let current = initial;
+  const outer = accumulatedPrefixes(settings);
+  // 등록마다 앞선 `prefix()` 수만 적는다. 뒤의 접두사 목록을 등록마다 복제하면 등록 수와 `prefix()` 수의 곱만큼 든다.
+  const passedAt = new Map<RouterEvent, number>();
   let passed = 0;
   for (const event of ordered) {
-    if (isPrefixSetting(event)) current = settings[passed++]!;
-    else accumulated.set(event, [current, ...settings.slice(passed)].filter((piece) => piece.kind !== 'literal' || piece.text !== ''));
+    if (isPrefixSetting(event)) passed += 1;
+    else passedAt.set(event, passed);
   }
   return (event) => {
-    const pieces = accumulated.get(event) ?? unknown;
-    if (JSON.stringify(pieces) === JSON.stringify(replaced)) return pieces;
-    const isReplaced = replaces();
-    return isReplaced === undefined ? unknown : isReplaced ? replaced : pieces;
+    const index = passedAt.get(event);
+    if (index === undefined) return unknown;
+    const current = index === 0 ? initial : settings[index - 1]!;
+    const later = outer[index]!;
+    // 빈 접두사를 뺀 조각이 마지막 `prefix()` 하나뿐이면 두 규칙이 같다.
+    const pieces = (isEmptyPrefix(current) ? 0 : 1) + later.pieces;
+    const isReplaced = pieces === (isEmptyPrefix(replaced[0]!) ? 0 : 1) ? true : replaces();
+    return isReplaced === undefined ? unknown : isReplaced ? replaced : [current, later.value];
   };
+}
+
+/** 어떤 자리 뒤의 `prefix()`들을 모두 이은 접두사다. */
+interface AccumulatedPrefix {
+  readonly value: PathValue;
+  /** 이은 접두사 중 비지 않은 것의 수 */
+  readonly pieces: number;
+}
+
+/**
+ * 자리마다 그 뒤의 `prefix()`를 모두 이은 접두사를 뒤에서부터 한 번에 만든다. 나중에 부른 `prefix()`가 바깥에 붙는다. 이은 길이가
+ * 경로 문자열 상한을 넘으면 증명한 앞부분만 남긴다.
+ *
+ * @param settings `prefix()` 값(부른 순서)
+ * @returns 자리 → 그 자리부터 끝까지 이은 접두사(마지막 원소는 빈 접두사)
+ */
+function accumulatedPrefixes(settings: readonly PathValue[]): readonly AccumulatedPrefix[] {
+  const result: AccumulatedPrefix[] = new Array(settings.length + 1);
+  result[settings.length] = { value: { kind: 'literal', text: '' }, pieces: 0 };
+  for (let index = settings.length - 1; index >= 0; index--) {
+    const outer = result[index + 1]!;
+    const own = settings[index]!;
+    result[index] = isEmptyPrefix(own) ? outer : { value: boundedPrefix(joinKoa([own, outer.value], true)), pieces: outer.pieces + 1 };
+  }
+  return result;
+}
+
+/**
+ * 이은 접두사의 길이를 경로 문자열 상한으로 묶는다.
+ *
+ * @param prefix 접두사
+ * @returns 상한 안이면 그대로, 넘으면 앞부분만 아는 값
+ */
+function boundedPrefix(prefix: PathValue): PathValue {
+  return prefix.kind === 'literal' && prefix.text.length > MAX_PATH_VALUE_LENGTH ? { kind: 'partial', head: prefix.text.slice(0, MAX_PATH_VALUE_LENGTH) } : prefix;
+}
+
+/**
+ * 접두사가 빈 문자열인지 본다.
+ *
+ * @param prefix 접두사
+ * @returns 그렇다면 true
+ */
+function isEmptyPrefix(prefix: PathValue): boolean {
+  return prefix.kind === 'literal' && prefix.text === '';
 }
 
 /**
@@ -556,7 +639,7 @@ function routeEvent(context: FlattenContext, event: RouteEvent, outer: OuterPref
  * @param isOrdered 순서를 증명했는지
  */
 function mountEvent(context: FlattenContext, event: MountEvent, outer: OuterPrefix, counter: OrderCounter, isOrdered: boolean): void {
-  const cutoff: CopyCutoff | undefined = event.mode === 'copy' ? { root: event.site.frame.root, position: event.site.position } : undefined;
+  const cutoff: CopyCutoff | undefined = event.mode === 'copy' ? { mount: event.site } : undefined;
   const pieces = event.prefix === undefined ? outer.pieces : [event.prefix.value, ...outer.pieces];
   for (const child of event.children) {
     const conditional = isConditionalMount(event.site, child);

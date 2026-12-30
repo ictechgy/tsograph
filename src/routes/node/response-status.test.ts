@@ -264,3 +264,18 @@ test('스스로 응답하지 않고 throw하거나 응답 객체를 넘기기만
   assert.equal(verdictOf('(ctx) => { ctx.body = render(ctx); }', 0), 'responds');
   assert.equal(verdictOf('(ctx) => { const out = ctx.response; out.body = render(ctx); }', 0), 'responds');
 });
+
+test('응답 체인의 결과를 다른 함수에 넘기면 그 함수가 404를 쓸 수 있어 미확정이다', () => {
+  // Astra H07: `res.type('txt')`가 돌려준 응답 객체를 넘긴 것을 스스로 응답한 것으로 보아 끝이 열린 ANY가 됐다.
+  for (const source of [
+    "(req, res) => missing(res.type('txt'))",
+    "(req, res) => { missing(res.type('txt')); }",
+    "(req, res) => { missing({ res: res.type('txt') }); }",
+    "(req, res) => { missing([res.set('X-A', '1')]); }",
+    "(req, res) => { missing(req.a ? res.type('txt') : res); }",
+  ]) assert.equal(verdictOf(source), 'unclear', source);
+  // 대조군: 응답 객체가 아닌 값을 넘기거나, 체인 안에서 이미 보냈거나, 넘긴 뒤 스스로 응답한다.
+  assert.equal(verdictOf("(req, res) => { log(res.get('X-A')); res.end(); }"), 'responds');
+  assert.equal(verdictOf('(req, res) => { log(res.status(200).end()); }'), 'responds');
+  assert.equal(verdictOf('(req, res) => { log(res.status(404).end()); }'), 'not-found');
+});

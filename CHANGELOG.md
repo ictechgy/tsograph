@@ -29,7 +29,34 @@ Opus 5.6 리뷰(2026-12-28, 0.12.0 기준)에서 확인된 High·Medium 결함�
   달러 인용 문자열 안은 읽지 않는다(함수·`DO` 본문은 읽는다). `\`와 `#`는 방언마다 뜻이 달라, 해석에 따라 관계가 갈리면 공통
   관계만 내고 미해석(dynamic) 하나를 더한다.
 
-H-3·M-5의 SQL 규칙은 아직 공유 벡터(`conformance/sql-relations.json`)와 형제 도구에 없다. 벡터를 고치려면 isthmus와 다른
+위 수정본(`ec5c611`)의 이중 리뷰(Opus 5.6·Astra 6.3, 2026-12-30)에서 확인된 새 회귀와 High 결함도 고쳤다. 괄호의 번호는 두 리뷰의
+발견 번호다.
+
+- routes: 콜백 안에서 앱을 프로젝트 함수에 넘기는 등록(`connect().then(() => { users(app); })`)을 읽는다(Opus H-1). 어느 함수인지
+  모르거나(`[users, posts].forEach((r) => r(app))`) 타입 없는 매개변수를 라우터로 묶지 못한 등록은 `route-coverage:`로 센다.
+- routes: 이미 있는 앱을 돌려주는 함수·메서드·getter(`const getApp = () => app`) 뒤의 등록을 읽고, 어느 라우터인지 모르면
+  `route-coverage:`로 센다(Opus H-2). 계산된 이름으로만 등록하는 도우미가 돌려준 라우터에 이어 붙인 등록이 빠지던 회귀도
+  고쳤다(Astra H01).
+- routes: 라우터 후보를 다 풀지 못한 계산된 멤버 등록(`r[method]('/ping', h)`)의 한계가 아는 후보의 경로로만 좁혀지던 문제를
+  고쳤다(Astra H02). 범위 없는 한계를 더한다.
+- routes: 묶이지 않은 콜백 매개변수의 속성(`[a, b].slice(1).forEach((r) => app[r.method](r.path, h))`)을 원소 하나의 값으로
+  확정하던 문제를 고쳤다(Astra H03). 객체가 하나임을 증명한 속성만 확정한다.
+- routes: @koa/router `register()`의 method 배열이 변수면 `ANY`로 내던 회귀를 고쳤다(Astra H04). 바뀌지 않는 변수는 읽고, 빈 배열은
+  미들웨어로 보며, 읽지 못하면 그 경로의 `route-coverage:`다. 미들웨어가 `scheduled` 진입점이 되던 문제도 사라진다.
+- routes: 응답 체인의 결과를 넘기는 404 도우미(`missing(res.type('txt'))`)를 `ANY /{**}`로 확정하던 문제를 고쳤다(Astra H07).
+- routes: 기다리지 않은 async 함수가 `await` 뒤에 자식 라우터에 한 등록을, 이미 복사를 끝낸 Hono `route()`·@koa/router 중첩
+  `use()`의 라우트로 내던 문제를 고쳤다(Astra H08). 복사됐는지 정하지 못하면 조건부다.
+- routes: @koa/router 등록마다 뒤의 `prefix()`를 복제해 등록 수와 `prefix()` 수의 곱만큼 들던 회귀를 고쳤다(Astra M07).
+- graph·reach·impact·change-impact: `routes`가 찾고도 사실로 내지 못한 등록의 원인과 건수를 `entry-points:`로 알린다(Astra M06).
+  예전에는 핸들러에 `route-handler` 표식이 없는 이유가 드러나지 않았다.
+- schema: Prisma 관계 필터의 `false`·`null` 비교가 반대편 테이블을 지우던 문제를 고쳤다(Astra H05, Opus M-2).
+- schema: Prisma 관계 선택에서 뒤에 덮은 값과 상수로 배제된 갈래(`{ ...{ posts: true }, posts: false }`, `false && true`)의
+  테이블까지 내던 회귀를 고쳤다(Astra H06). 모르는 전개가 덮을 수 있는 앞의 키는 확정하지 않고 `unresolved-prisma-relations:`로 센다.
+- schema: 증명된 Drizzle 클라이언트의 테이블 인자를 풀지 못하면 사용이 통째로 빠지던 문제를 고쳤다(Opus H-3). dynamic 사실로 내고,
+  `alias()`·`aliasedTable()`은 원래 테이블로 읽는다.
+- schema: 달러 인용 구분자를 찾는 시간이 입력 길이의 제곱이던 회귀를 고쳤다(Opus M-1).
+
+첫 리뷰의 H-3·M-5 SQL 규칙은 아직 공유 벡터(`conformance/sql-relations.json`)와 형제 도구에 없다. 벡터를 고치려면 isthmus와 다른
 생산자를 함께 바꿔야 해서 미뤘고, 그때까지 이런 SQL에서는 도구마다 관계가 다를 수 있다.
 
 ## [0.12.0] - 2026-12-27

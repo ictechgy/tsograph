@@ -20,7 +20,12 @@
  *   묶지 못하면 그 아래 등록이 빠질 수 있어 호출 자리를 센다(`unboundRouterArguments`).
  * - 등록 모양의 호출은 사실이나 한계 중 하나를 남긴다: 이름을 계산하는 멤버(`app[method]('/x', h)`)는 그 경로를 미확정으로 알리고,
  *   수신자 체인이 어댑터가 모르는 메서드를 거치거나 다른 함수의 지역 라우터라 따라가지 못하면 호출 자리를 센다
- *   (`unfollowedRegistrations`).
+ *   (`unfollowedRegistrations`). 묶인 인자가 없는 매개변수에 핸들러를 등록하면 그 함수를 끝내 호출로 들어가지 못했을 때 센다
+ *   (`unresolvedParameterRoutes`).
+ * - 라우터 문법이 없는 프로젝트 함수라도 이미 있는 라우터를 돌려주면(`const getApp = () => app`, `get server() { return this.app; }`)
+ *   본문은 걷지 않고 return 식만 읽는다.
+ * - 걷지 않은 함수·콜백이 아는 라우터를 프로젝트 함수에 넘기면(`connect().then(() => { users(app); })`) 다른 독립 프레임보다 먼저
+ *   걷는다. 받는 함수를 그 라우터에 묶어 따라가고, 풀지 못하면 `unfollowedRouterCalls`로 센다.
  * - 기다리지 않은 async 함수 호출 안에서 `await`를 지난 뒤의 사건은 경계를 적어 둔다({@link AsyncBoundary}). 호출자의 뒤 문장이
  *   먼저 돌기 때문이다. `await boot()`처럼 기다린 호출은 호출자와 같은 흐름이다.
  * - 어느 프레임에서도 걷지 않은 함수 중 라우터 문법이 있는 것은 마지막에 독립 프레임으로 걷는다(프로젝트 밖에서 부르는
@@ -44,6 +49,7 @@ import {
   type RouterEvent,
   type RouterInstance,
   type RouterTarget,
+  STANDALONE_ROOT,
 } from './router-model.ts';
 import { enclosingFunction, packageBindingOf, requireBinding, resolveAlias, symbolAt, unwrap, valueSymbolAt } from './symbols.ts';
 import {
@@ -51,6 +57,7 @@ import {
   declarationValue,
   findBinding,
   frameForDeclaration,
+  isSingleObject,
   lookupProperty,
   type PropertyLookup,
   referencedExpression,
@@ -169,6 +176,9 @@ export function interpretProject(project: NodeProject, adapters: readonly Framew
     if (includeFile(path)) interpreter.walkModule(sourceFile);
   }
   for (const [path, sourceFile] of project.files) {
+    if (includeFile(path)) interpreter.walkRouterPassingFunctions(sourceFile);
+  }
+  for (const [path, sourceFile] of project.files) {
     if (includeFile(path)) interpreter.walkStandaloneFunctions(sourceFile);
   }
   return interpreter.result();
@@ -211,6 +221,14 @@ class RouterInterpreter implements InterpreterContext {
   private readonly unboundRouterArguments = new Set<ts.Node>();
   /** 인자를 라우터로 풀지 못한 매개변수에 대한 라우트 등록 모양의 호출 자리 */
   private readonly unresolvedParameterRoutes = new Set<ts.Node>();
+  /** 묶인 인자가 없는 매개변수에 핸들러를 등록하는 호출 → 그 호출을 걸은 독립 프레임의 함수 */
+  private readonly unboundParameterRoutes = new Map<ts.Node, ts.Node>();
+  /** 호출이나 콜백으로 (매개변수를 묶어) 들어간 함수. 독립 프레임으로만 걸은 함수와 구분한다. */
+  private readonly enteredFunctions = new Set<ts.Node>();
+  /** 본문을 걷지 않고 return 식만 읽는 프레임({@link returnedTargets}) */
+  private readonly passiveFrames = new Map<string, Frame>();
+  /** return 식을 읽는 중인 함수(재귀 방지) */
+  private readonly returningFunctions = new Set<ts.Node>();
   /** 따라가지 못하는 쓰기(구조 분해·반복문 대상·복합 대입·별칭을 통한 속성 쓰기)를 거친 라우터 참조 자리(선언 또는 등록 호출) */
   private readonly unfollowedWriteRouters = new Set<ts.Node>();
   /** 라우터에서 온 값인데 라우터로 풀지 못한 수신자에 대한 등록 모양의 호출 자리 */
@@ -248,6 +266,8 @@ class RouterInterpreter implements InterpreterContext {
    * @returns 결과
    */
   result(): InterpretationResult {
+    // 독립 프레임으로 먼저 걸은 뒤 다른 호출이 인자를 묶어 들어간 함수의 등록은 그 호출에서 읽었다.
+    for (const [call, walked] of this.unboundParameterRoutes) if (!this.enteredFunctions.has(walked)) this.unresolvedParameterRoutes.add(call);
     return { instances: [...this.instances.values()], events: this.events, truncatedCalls: this.truncatedCalls, unfollowedRouterCalls: this.unfollowedRouterCalls.size, unboundRouterArguments: this.unboundRouterArguments.size, unresolvedParameterRoutes: this.unresolvedParameterRoutes.size, unfollowedWriteRouters: this.unfollowedWriteRouters.size, unfollowedRegistrations: this.unfollowedRegistrations.size };
   }
 
@@ -266,20 +286,74 @@ class RouterInterpreter implements InterpreterContext {
    * @param sourceFile 소스
    */
   walkStandaloneFunctions(sourceFile: ts.SourceFile): void {
+    this.walkAlone(sourceFile, (node) => this.hasRouterSyntax(node) || this.hasComputedRegistration(node));
+  }
+
+  /**
+   * 걷지 않은 함수 중 아는 라우터를 프로젝트 함수에 넘기는 것을 독립 프레임으로 걷는다. 받는 함수를 독립 프레임으로 걷기 전에
+   * 불러야 그 함수의 매개변수가 라우터에 묶인다. 예전에는 콜백 본문에 라우터 문법이 없으면 보지 않아, DB 연결 뒤에 라우트를 붙이는
+   * 앱(`connect().then(() => { users(app); })`)의 라우트가 사실도 한계도 없이 사라졌다.
+   *
+   * @param sourceFile 소스
+   */
+  walkRouterPassingFunctions(sourceFile: ts.SourceFile): void {
+    this.walkAlone(sourceFile, (node, frame) => !this.isUnreferencedFunction(node, sourceFile) && this.passesRouterOn(node, frame));
+  }
+
+  /**
+   * 아직 걷지 않은 함수 가운데 고른 것을 독립 프레임으로 걷는다.
+   *
+   * @param sourceFile 소스
+   * @param selects 걸을 함수인지
+   */
+  private walkAlone(sourceFile: ts.SourceFile, selects: (node: ts.SignatureDeclaration, frame: Frame) => boolean): void {
     const visit = (node: ts.Node): void => {
-      if (isWalkableFunction(node) && !this.interpretedFunctions.has(node) && (this.hasRouterSyntax(node) || this.hasComputedRegistration(node))) {
-        const path = this.project.pathOf(sourceFile) ?? sourceFile.fileName;
-        const root = `standalone:${path}:${node.getStart(sourceFile)}`;
-        // 조건 아래에서 정의한 함수(`if (flag) { exports.setup = (app) => … }`)는 정의 자체가 조건부다. 내보내지도 참조하지도 않는
-        // 함수 선언은 프로젝트 밖에서도 부를 수 없으니, 그 등록을 선언으로 내지 않는다.
-        const conditional = isDefinedUnderCondition(node) || this.isUnreferencedFunction(node, sourceFile);
-        const frame = this.newFrame({ id: root, root, timeline: [], parent: this.moduleFrame(sourceFile), functionNode: node, bindings: new Map(), conditional, depth: 1 });
-        this.interpretedFunctions.add(node);
-        this.walkFunctionBody(node, frame);
+      if (isWalkableFunction(node) && !this.interpretedFunctions.has(node)) {
+        const frame = this.standaloneFrame(node, sourceFile);
+        if (selects(node, frame)) {
+          this.interpretedFunctions.add(node);
+          this.walkFunctionBody(node, this.newFrame(frame));
+        }
       }
       ts.forEachChild(node, visit);
     };
     visit(sourceFile);
+  }
+
+  /**
+   * 함수의 독립 프레임을 만든다. 조건 아래에서 정의한 함수(`if (flag) { exports.setup = (app) => … }`)는 정의 자체가 조건부다.
+   * 내보내지도 참조하지도 않는 함수 선언은 프로젝트 밖에서도 부를 수 없으니, 그 등록을 선언으로 내지 않는다.
+   *
+   * @param node 함수
+   * @param sourceFile 소스
+   * @returns 프레임
+   */
+  private standaloneFrame(node: ts.SignatureDeclaration, sourceFile: ts.SourceFile): Frame {
+    const path = this.project.pathOf(sourceFile) ?? sourceFile.fileName;
+    const root = `${STANDALONE_ROOT}${path}:${node.getStart(sourceFile)}`;
+    const conditional = isDefinedUnderCondition(node) || this.isUnreferencedFunction(node, sourceFile);
+    return { id: root, root, timeline: [], parent: this.moduleFrame(sourceFile), functionNode: node, bindings: new Map(), conditional, depth: 1, awaits: { count: 0 } };
+  }
+
+  /**
+   * 함수가 자기 본문(중첩 함수 제외)에서 아는 라우터를 프로젝트 쪽 함수에 넘기는지 본다. 모든 함수에 묻는 질문이라, 이름 해석만으로
+   * 답할 수 있는 인자(변수, `this`의 필드, 그것을 담은 리터럴)만 본다.
+   *
+   * @param fn 함수
+   * @param frame 함수의 독립 프레임
+   * @returns 넘기면 true
+   */
+  private passesRouterOn(fn: ts.SignatureDeclaration, frame: Frame): boolean {
+    const visit = (node: ts.Node): boolean => {
+      if (ts.isFunctionLike(node) || ts.isClassLike(node)) return false;
+      if (ts.isCallExpression(node) && node.arguments.some((argument) => mayNameRouter(argument) && this.mayCarryRouter(argument, frame, 0))) {
+        const member = memberNameOf(node.expression);
+        if ((member === undefined || !this.memberNames.has(member)) && !this.isExternalCallee(node.expression)) return true;
+      }
+      return ts.forEachChild(node, visit) === true;
+    };
+    const { body } = fn as { body?: ts.Node };
+    return body !== undefined && visit(body);
   }
 
   /**
@@ -318,7 +392,7 @@ class RouterInterpreter implements InterpreterContext {
     let frame = this.moduleFrames.get(sourceFile);
     if (frame === undefined) {
       const path = this.project.pathOf(sourceFile) ?? sourceFile.fileName;
-      frame = { id: `module:${path}`, root: `module:${path}`, timeline: [], parent: undefined, functionNode: undefined, bindings: new Map(), conditional: false, depth: 0 };
+      frame = { id: `module:${path}`, root: `module:${path}`, timeline: [], parent: undefined, functionNode: undefined, bindings: new Map(), conditional: false, depth: 0, awaits: { count: 0 } };
       this.moduleFrames.set(sourceFile, frame);
     }
     return frame;
@@ -757,9 +831,68 @@ class RouterInterpreter implements InterpreterContext {
       }
     }
     const fn = this.functionOf(unwrap(node.expression), frame, 0);
-    if (fn === undefined || !this.hasRouterSyntax(fn.node)) return [];
+    if (fn === undefined) return [];
+    if (!this.entersCall(fn.node, node, frame)) return this.returnedTargets(fn.node, fn.frame, node, frame);
     const callFrame = this.interpretCall(fn.node, fn.frame, node, frame, false);
     return callFrame === undefined ? [] : this.returnTargets(fn.node, callFrame);
+  }
+
+  /**
+   * 호출한 프로젝트 함수의 본문을 걸을지 정한다. 호출을 방문할 때와 반환값을 읽을 때가 같은 조건을 써야 한다: 예전에는 계산된
+   * 이름으로만 등록하는 도우미(`function install(r) { r[M]('/x', h); return r }`)의 본문은 걷고 반환값은 버려, `install(app).post(…)`가
+   * 사실도 한계도 없이 사라졌다.
+   *
+   * @param fn 함수
+   * @param call 호출 식
+   * @param frame 호출한 프레임
+   * @returns 걸으면 true
+   */
+  private entersCall(fn: ts.SignatureDeclaration, call: ts.CallExpression, frame: Frame): boolean {
+    return this.hasRouterSyntax(fn) || (this.hasComputedRegistration(fn) && this.passesRouter(call, frame));
+  }
+
+  /**
+   * 본문을 걷지 않는 함수가 돌려주는 대상이다(`const getApp = () => app`, 클래스의 getter). 라우터 문법이 없는 함수라 return 식만 읽는다.
+   * 매개변수가 없으면 어느 호출이든 값이 같으므로 프레임을 함께 쓴다.
+   *
+   * @param fn 함수·메서드·getter
+   * @param definitionFrame 정의 프레임
+   * @param use 호출 식이나 속성 접근
+   * @param frame 읽는 프레임
+   * @returns 대상 목록
+   */
+  private returnedTargets(fn: ts.SignatureDeclaration, definitionFrame: Frame, use: ts.Expression, frame: Frame): readonly RouterTarget[] {
+    const passive = this.passiveFrame(fn, definitionFrame, use, frame);
+    if (passive === undefined || this.returningFunctions.has(fn)) return [];
+    this.returningFunctions.add(fn);
+    const targets = this.returnTargets(fn, passive);
+    this.returningFunctions.delete(fn);
+    return targets;
+  }
+
+  /**
+   * return 식만 읽을 함수의 프레임을 얻는다. 사건을 기록하지 않으므로 위치는 뜻이 없다.
+   *
+   * @param fn 함수
+   * @param definitionFrame 정의 프레임
+   * @param use 호출 식이나 속성 접근
+   * @param frame 읽는 프레임
+   * @returns 프레임. 제너레이터거나 상한을 넘으면 undefined
+   */
+  private passiveFrame(fn: ts.SignatureDeclaration, definitionFrame: Frame, use: ts.Expression, frame: Frame): Frame | undefined {
+    if ((fn as { asteriskToken?: ts.Node }).asteriskToken !== undefined) return undefined;
+    const site = fn.parameters.length === 0 ? fn : use;
+    const owner = fn.parameters.length === 0 ? definitionFrame : frame;
+    const key = `${owner.id}>return:${site.pos}:${site.end}:${this.project.pathOf(site.getSourceFile()) ?? site.getSourceFile().fileName}`;
+    const existing = this.passiveFrames.get(key);
+    if (existing !== undefined) return existing;
+    // 라우터와 무관한 깊은 호출도 여기로 오므로 깊이 상한은 세지 않는다. 라우터를 넘긴 호출이면 `unfollowedRouterCalls`가 센다.
+    if (frame.depth >= MAX_CALL_DEPTH || this.passiveFrames.size >= MAX_FRAMES) return undefined;
+    const bindings = new Map<ts.Symbol, Binding>();
+    if (ts.isCallExpression(use)) this.bindArguments(fn, use, frame, bindings);
+    const passive: Frame = { id: key, root: frame.root, timeline: frame.timeline, parent: definitionFrame, functionNode: fn, bindings, conditional: frame.conditional, depth: frame.depth + 1, boundary: frame.boundary, awaits: frame.awaits };
+    this.passiveFrames.set(key, passive);
+    return passive;
   }
 
   /**
@@ -784,7 +917,28 @@ class RouterInterpreter implements InterpreterContext {
     if (lookup.kind === 'unknown' && lookup.settled === true) return [];
     const symbol = symbolAt(this.checker, ts.isPropertyAccessExpression(node) ? node.name : node.argumentExpression);
     const declaration = symbol === undefined ? undefined : resolveAlias(this.checker, symbol).valueDeclaration;
-    const value = declaration === undefined ? undefined : declarationValue(this, declaration, frame, node);
+    if (declaration === undefined) return [];
+    const targets = this.memberDeclarationTargets(declaration, node, frame);
+    // `[{ r: a }, { r: b }].forEach((x) => x.r.get('/p', h))`의 `x.r`은 선언이 하나로 보여도 값이 여럿일 수 있다.
+    if (targets.length === 0 || isSingleObject(this, node.expression, frame)) return targets;
+    this.unknownTarget = true;
+    return conditionalTargets(targets);
+  }
+
+  /**
+   * 속성 선언이 가리키는 대상이다: 선언의 값 식이거나, getter의 return 식이다.
+   *
+   * @param declaration 속성 선언
+   * @param node 속성 접근
+   * @param frame 프레임
+   * @returns 대상 목록
+   */
+  private memberDeclarationTargets(declaration: ts.Declaration, node: ts.PropertyAccessExpression | ts.ElementAccessExpression, frame: Frame): readonly RouterTarget[] {
+    if (ts.isGetAccessorDeclaration(declaration)) {
+      if (!this.isProjectNode(declaration)) return [];
+      return this.returnedTargets(declaration, frameForDeclaration(this, declaration, frame) ?? this.moduleFrame(declaration.getSourceFile()), node, frame);
+    }
+    const value = declarationValue(this, declaration, frame, node);
     return value === undefined ? [] : this.resolveTargets(value.expression, value.frame);
   }
 
@@ -797,21 +951,9 @@ class RouterInterpreter implements InterpreterContext {
    * @returns 대상 목록
    */
   private returnTargets(fn: ts.SignatureDeclaration, frame: Frame): readonly RouterTarget[] {
-    const body = (fn as { body?: ts.Node }).body;
-    if (body === undefined) return [];
-    if (!ts.isBlock(body)) return this.resolveTargets(body as ts.Expression, frame);
-    const targets: RouterTarget[] = [];
-    let returns = 0;
-    const visit = (node: ts.Node): void => {
-      if (ts.isFunctionLike(node)) return;
-      if (ts.isReturnStatement(node)) {
-        returns += 1;
-        if (node.expression !== undefined) targets.push(...this.resolveTargets(node.expression, frame));
-      }
-      ts.forEachChild(node, visit);
-    };
-    ts.forEachChild(body, visit);
-    return returns > 1 ? conditionalTargets(targets) : targets;
+    const returns = returnStatements(fn);
+    const targets = returns.flatMap((expression) => (expression === undefined ? [] : this.resolveTargets(expression, frame)));
+    return returns.length > 1 ? conditionalTargets(targets) : targets;
   }
 
   /**
@@ -1026,6 +1168,7 @@ class RouterInterpreter implements InterpreterContext {
       this.truncatedCalls += 1;
       return undefined;
     }
+    const detached = isAsyncFunction(fn) && !isAwaited(call);
     const callFrame = this.newFrame({
       id: key,
       root: frame.root,
@@ -1035,10 +1178,12 @@ class RouterInterpreter implements InterpreterContext {
       bindings,
       conditional: frame.conditional || conditional,
       depth: frame.depth + 1,
-      boundary: isAsyncFunction(fn) && !isAwaited(call) ? { outer: frame.boundary, timeline: [...frame.timeline, call.getStart()], suspended: false } : frame.boundary,
+      boundary: detached ? { outer: frame.boundary, timeline: [...frame.timeline, call.getStart()], outerAwaits: frame.awaits.count, suspended: false } : frame.boundary,
+      awaits: detached ? { count: 0 } : frame.awaits,
     });
     this.callFrames.set(key, callFrame);
     this.interpretedFunctions.add(fn);
+    this.enteredFunctions.add(fn);
     this.activeFunctions.add(fn);
     // 본문을 걷는 동안의 조회(경로·옵션의 속성)는 지금 풀고 있는 대상과 무관하다. 표시가 새지 않게 되돌린다.
     const unknownTarget = this.unknownTarget;
@@ -1265,6 +1410,7 @@ class RouterInterpreter implements InterpreterContext {
       }
       if (looksLikeRouteRegistration(call) && this.isUnresolvedArgument(receiverOf(call.expression)!, frame)) this.unresolvedParameterRoutes.add(call);
       else if (looksLikeRegistration(call, member) && this.comesFromRouter(receiverOf(call.expression)!, frame)) this.unfollowedRegistrations.add(call);
+      else this.noteUnboundParameterRoute(call, member, frame);
     }
     // `setup.call(null, app)`·`setup.apply(null, [app])`·`setup.bind(null, app)`은 프로젝트 함수에 라우터를 넘기지만 따라 걷지 않는다.
     const indirect = indirectCallee(call.expression);
@@ -1273,7 +1419,7 @@ class RouterInterpreter implements InterpreterContext {
       return;
     }
     const fn = this.functionOf(unwrap(call.expression), frame, 0);
-    if (fn !== undefined && (this.hasRouterSyntax(fn.node) || (this.hasComputedRegistration(fn.node) && this.passesRouter(call, frame)))) {
+    if (fn !== undefined && this.entersCall(fn.node, call, frame)) {
       this.interpretCall(fn.node, fn.frame, call, frame, conditional);
       return;
     }
@@ -1299,7 +1445,8 @@ class RouterInterpreter implements InterpreterContext {
   /**
    * 이름을 정하지 못한 멤버로 라우트를 등록하는 호출(`['get', 'post'].forEach((m) => app[m]('/x', h))`)을 처리한다. 어떤 method인지,
    * 등록인지조차 모르므로 사실 대신 그 경로 아래를 미확정으로 알린다. 예전에는 이름이 없으면 수신자를 보지 않아 사실도 한계도 없이
-   * 빠졌다(리뷰 M-1).
+   * 빠졌다(리뷰 M-1). 수신자 후보를 다 풀지 못했으면 아는 후보의 경로만으로는 실제 등록을 덮지 못하므로 이름 있는 멤버와 같이 범위 없는
+   * 한계도 남긴다.
    *
    * @param call 호출 식
    * @param callee 계산된 멤버 접근
@@ -1309,9 +1456,16 @@ class RouterInterpreter implements InterpreterContext {
    */
   private visitComputedMember(call: ts.CallExpression, callee: ts.ElementAccessExpression, frame: Frame, conditional: boolean): boolean {
     const receivers = this.resolveTargets(callee.expression, frame);
+    const unknownTarget = this.takeUnknownTarget(callee.expression, frame);
     if (receivers.length === 0) {
-      if (!looksLikeRouteRegistration(call) || !this.comesFromRouter(callee.expression, frame)) return false;
-      this.unfollowedRegistrations.add(call);
+      if (!looksLikeRouteRegistration(call)) return false;
+      if (unknownTarget || this.hasUnfollowedWrite(callee.expression, frame)) this.unfollowedWriteRouters.add(call);
+      else if (this.isUnresolvedArgument(callee.expression, frame)) this.unresolvedParameterRoutes.add(call);
+      else if (this.comesFromRouter(callee.expression, frame)) this.unfollowedRegistrations.add(call);
+      else {
+        this.noteUnboundParameterRoute(call, '', frame);
+        return false;
+      }
       return true;
     }
     let registers = false;
@@ -1322,6 +1476,7 @@ class RouterInterpreter implements InterpreterContext {
         this.emit({ kind: 'provided', target, prefix, methods: undefined, prefixKind: 'route-coverage', description: 'a route whose method name is computed (router[method](path, handler))', site: this.site(call, frame, conditional || receiver.conditional === true) });
       }
     }
+    if (registers && unknownTarget) this.unfollowedWriteRouters.add(call);
     return registers;
   }
 
@@ -1346,34 +1501,179 @@ class RouterInterpreter implements InterpreterContext {
 
   /**
    * 라우터로 풀지 못한 수신자가 그래도 라우터에서 온 값인지 본다: 라우터에 어댑터가 모르는 메서드를 부른 결과
-   * (`app.custom().get('/x', h)`)이거나, 걷지 않은 콜백이 참조하는 바깥 함수의 지역 라우터다. 라우터가 아닌 값을 돌려준다고 아는
-   * 메서드(`listen`, `inject` 등)는 제외한다. 예전에는 수신자가 라우터임을 풀고도 이 정보를 버려 그 뒤의 등록이 모두 사실도 한계도
-   * 없이 사라졌다(리뷰 H-1).
+   * (`app.custom().get('/x', h)`), 걷지 않은 콜백이 참조하는 바깥 함수의 지역 라우터, 라우터를 돌려주지만 어느 것인지 풀지 못한 프로젝트
+   * 함수·getter, 라우터를 담은 배열·객체의 원소, 생성자가 라우터를 넣은 필드다. 라우터가 아닌 값을 돌려준다고 아는 메서드(`listen`,
+   * `inject` 등)는 제외한다. 예전에는 수신자가 라우터임을 풀고도 이 정보를 버려 그 뒤의 등록이 모두 사실도 한계도 없이 사라졌다(리뷰 H-1).
+   *
+   * @param receiver 수신자 식
+   * @param frame 프레임
+   * @param followed 이미 따라간 깊이
+   * @returns 그렇다면 true
+   */
+  private comesFromRouter(receiver: ts.Expression, frame: Frame, followed = 0): boolean {
+    let current = { expression: unwrap(receiver), frame };
+    for (let depth = followed; depth < MAX_CALL_DEPTH; depth++) {
+      const { expression: node } = current;
+      if (ts.isCallExpression(node)) {
+        const base = receiverOf(node.expression);
+        const member = this.memberOf(node.expression, current.frame);
+        const receivers = base === undefined ? [] : this.resolveTargets(base, current.frame);
+        if (receivers.length > 0) return member === undefined || (!this.memberNames.has(member) && !NON_ROUTER_RESULTS.has(member));
+        if (this.returnsRouter(this.functionOf(unwrap(node.expression), current.frame, 0), node, current.frame, depth)) return true;
+        if (base === undefined || (member !== undefined && NON_ROUTER_RESULTS.has(member))) return false;
+        current = { expression: unwrap(base), frame: current.frame };
+        continue;
+      }
+      if (!ts.isIdentifier(node) && !ts.isPropertyAccessExpression(node) && !ts.isElementAccessExpression(node)) return false;
+      const reference = referencedExpression(this, node, current.frame);
+      if (reference === undefined) return ts.isIdentifier(node) ? this.isLocalRouter(node) : this.isRouterMember(node, current.frame, depth);
+      current = { expression: unwrap(reference.expression), frame: reference.frame };
+    }
+    return false;
+  }
+
+  /**
+   * 함수의 return 식 중 라우터이거나 라우터에서 온 값이 있는지 본다.
+   *
+   * @param fn 함수(찾지 못했으면 undefined)
+   * @param use 호출 식이나 속성 접근
+   * @param frame 읽는 프레임
+   * @param depth 따라간 깊이
+   * @returns 있으면 true
+   */
+  private returnsRouter(fn: { readonly node: ts.SignatureDeclaration; readonly frame: Frame } | undefined, use: ts.Expression, frame: Frame, depth: number): boolean {
+    const passive = fn === undefined ? undefined : this.passiveFrame(fn.node, fn.frame, use, frame);
+    if (passive === undefined) return false;
+    return returnStatements(fn!.node).some((expression) => expression !== undefined && (this.resolveTargets(expression, passive).length > 0 || this.comesFromRouter(expression, passive, depth + 1)));
+  }
+
+  /**
+   * 값을 풀지 못한 속성 접근이 라우터일 수 있는지 본다: getter, 생성자·메서드가 `this.app = express()`로 채운 필드, 라우터를 담은
+   * 배열·객체의 원소(`routers[0]`)다.
+   *
+   * @param node 속성 접근
+   * @param frame 프레임
+   * @param depth 따라간 깊이
+   * @returns 그렇다면 true
+   */
+  private isRouterMember(node: ts.PropertyAccessExpression | ts.ElementAccessExpression, frame: Frame, depth: number): boolean {
+    const declaration = memberNameOf(node) === undefined ? undefined : symbolAt(this.checker, ts.isPropertyAccessExpression(node) ? node.name : node.argumentExpression)?.valueDeclaration;
+    if (declaration !== undefined && this.isProjectNode(declaration)) {
+      if (ts.isGetAccessorDeclaration(declaration)) return this.returnsRouter({ node: declaration, frame: this.moduleFrame(declaration.getSourceFile()) }, node, frame, depth);
+      if (fieldAssignments(declaration).some((value) => this.isCreation(value))) return true;
+    }
+    return this.resolveTargets(node.expression, frame).length === 0 && this.mayCarryRouter(node.expression, frame, 0);
+  }
+
+  /**
+   * 식이 라우터 생성 식인지 본다.
+   *
+   * @param expression 식
+   * @returns 그렇다면 true
+   */
+  private isCreation(expression: ts.Expression): boolean {
+    const value = unwrap(expression);
+    return (ts.isCallExpression(value) || ts.isNewExpression(value)) && this.adapters.some((adapter) => adapter.creation(value, this) !== undefined);
+  }
+
+  /**
+   * 묶인 인자가 없는 매개변수(`module.exports = function (app) { app.get('/users', h); }`)에 핸들러를 등록하는 호출을 적어 둔다. 그
+   * 함수를 끝내 인자를 묶어 들어가지 못하면 등록이 통째로 빠지므로 한계로 센다. 라우터 타입이 붙은 매개변수는 이미 base 사실로 나온다.
+   *
+   * @param call 호출 식
+   * @param member 멤버 이름
+   * @param frame 프레임
+   */
+  private noteUnboundParameterRoute(call: ts.CallExpression, member: string, frame: Frame): void {
+    if (frame.functionNode === undefined || this.isUnreferencedFunction(frame.functionNode, call.getSourceFile()) || !this.registersHandler(call, member, frame)) return;
+    if (this.isUnboundParameter(receiverOf(call.expression)!, frame)) this.unboundParameterRoutes.set(call, frame.functionNode);
+  }
+
+  /**
+   * 호출이 경로에 핸들러·라우터를 붙이는 모양인지 본다. 수신자의 타입을 모르는 자리에 쓰므로 {@link looksLikeRouteRegistration}보다
+   * 좁다: `cache.put('/x', value)`·`axios.get('/x', options)`를 세지 않게 함수나 라우터인 인자가 있어야 한다.
+   *
+   * @param call 호출 식
+   * @param member 멤버 이름
+   * @param frame 프레임
+   * @returns 등록 모양이면 true
+   */
+  private registersHandler(call: ts.CallExpression, member: string, frame: Frame): boolean {
+    if (looksLikeRouteRegistration(call)) return call.arguments.slice(1).some((argument) => this.isHandlerLike(argument, frame, 0));
+    if (['use', 'route', 'register'].includes(member)) return call.arguments.some((argument) => this.resolveTargets(argument, frame).length > 0);
+    // `app.route('/x').get(h)`
+    const base = unwrap(receiverOf(call.expression)!);
+    return ts.isCallExpression(base) && memberNameOf(base.expression) === 'route' && base.arguments.length === 1 && call.arguments.some((argument) => this.isHandlerLike(argument, frame, 0));
+  }
+
+  /**
+   * 인자가 핸들러(함수, 함수를 감싼 호출, 그 배열)나 라우터인지 본다.
+   *
+   * @param expression 인자
+   * @param frame 프레임
+   * @param depth 들어간 깊이
+   * @returns 그렇다면 true
+   */
+  private isHandlerLike(expression: ts.Expression, frame: Frame, depth: number): boolean {
+    if (depth > MAX_CARRIER_DEPTH) return false;
+    const node = unwrap(expression);
+    if (ts.isArrowFunction(node) || ts.isFunctionExpression(node)) return true;
+    if (ts.isArrayLiteralExpression(node)) return node.elements.some((element) => this.isHandlerLike(element, frame, depth + 1));
+    if (ts.isCallExpression(node) && node.arguments.some((argument) => this.isHandlerLike(argument, frame, depth + 1))) return true;
+    if (this.functionOf(node, frame, 0) !== undefined && !ts.isCallExpression(node)) return true;
+    return this.resolveTargets(node, frame).length > 0 || this.checker.getTypeAtLocation(node).getCallSignatures().length > 0;
+  }
+
+  /**
+   * 수신자의 뿌리가 이 프레임 어디에서도 묶지 않은 매개변수인지 본다. 체인(`app.route('/x').get(h)`), 매개변수를 담은 변수, 생성자
+   * 매개변수를 넣은 필드(`this.app = app`)를 따라간다.
    *
    * @param receiver 수신자 식
    * @param frame 프레임
    * @returns 그렇다면 true
    */
-  private comesFromRouter(receiver: ts.Expression, frame: Frame): boolean {
+  private isUnboundParameter(receiver: ts.Expression, frame: Frame): boolean {
     let current = { expression: unwrap(receiver), frame };
     for (let depth = 0; depth < MAX_CALL_DEPTH; depth++) {
       const { expression: node } = current;
       if (ts.isCallExpression(node)) {
         const base = receiverOf(node.expression);
         if (base === undefined) return false;
-        const member = this.memberOf(node.expression, current.frame);
-        const receivers = this.resolveTargets(base, current.frame);
-        if (receivers.length > 0) return member === undefined || (!this.memberNames.has(member) && !NON_ROUTER_RESULTS.has(member));
-        if (member !== undefined && NON_ROUTER_RESULTS.has(member)) return false;
         current = { expression: unwrap(base), frame: current.frame };
         continue;
       }
-      if (!ts.isIdentifier(node)) return false;
+      if (!ts.isIdentifier(node) && !ts.isPropertyAccessExpression(node)) return false;
       const reference = referencedExpression(this, node, current.frame);
-      if (reference === undefined) return this.isLocalRouter(node);
+      if (reference === undefined) return this.isParameterValue(node, current.frame);
       current = { expression: unwrap(reference.expression), frame: reference.frame };
     }
     return false;
+  }
+
+  /**
+   * 값을 풀지 못한 이름·필드가 매개변수의 값인지 본다. 패키지가 선언한 타입이 붙은 매개변수(`client: AxiosInstance`)는 라우터가 아니라고
+   * 본다(라우터 타입이면 어댑터가 이미 읽었다).
+   *
+   * @param node 식별자나 속성 접근
+   * @param frame 프레임
+   * @returns 그렇다면 true
+   */
+  private isParameterValue(node: ts.Identifier | ts.PropertyAccessExpression, frame: Frame): boolean {
+    const symbol = ts.isIdentifier(node) ? valueSymbolAt(this.checker, node) : symbolAt(this.checker, node.name);
+    const declaration = symbol?.valueDeclaration;
+    if (symbol === undefined || declaration === undefined || !this.isProjectNode(declaration)) return false;
+    if (ts.isPropertyAccessExpression(node) && !ts.isParameter(declaration)) {
+      return fieldAssignments(declaration).some((value) => {
+        const source = unwrap(value);
+        return ts.isIdentifier(source) && this.isParameterValue(source, frame);
+      });
+    }
+    let owner: ts.Node = declaration;
+    while (ts.isBindingElement(owner)) owner = owner.parent.parent;
+    if (!ts.isParameter(owner) || findBinding(frame, symbol)?.expression !== undefined) return false;
+    const type = this.checker.getTypeAtLocation(node);
+    const declarations = (type.aliasSymbol ?? type.symbol)?.declarations ?? [];
+    return declarations.length === 0 || declarations.some((entry) => this.isProjectNode(entry));
   }
 
   /**
@@ -1384,8 +1684,7 @@ class RouterInterpreter implements InterpreterContext {
    */
   private isLocalRouter(node: ts.Identifier): boolean {
     const declaration = valueSymbolAt(this.checker, node)?.valueDeclaration;
-    const value = declaration !== undefined && ts.isVariableDeclaration(declaration) && declaration.initializer !== undefined ? unwrap(declaration.initializer) : undefined;
-    return value !== undefined && (ts.isCallExpression(value) || ts.isNewExpression(value)) && this.adapters.some((adapter) => adapter.creation(value, this) !== undefined);
+    return declaration !== undefined && ts.isVariableDeclaration(declaration) && declaration.initializer !== undefined && this.isCreation(declaration.initializer);
   }
 
   /**
@@ -1460,7 +1759,11 @@ class RouterInterpreter implements InterpreterContext {
     const name = ts.isIdentifier(node) ? node : ts.isPropertyAccessExpression(node) ? node.name : undefined;
     const symbol = name === undefined ? undefined : symbolAt(this.checker, name);
     const declarations = symbol === undefined ? [] : resolveAlias(this.checker, symbol).declarations ?? [];
-    return declarations.length > 0 && declarations.every((declaration) => !this.isProjectNode(declaration));
+    if (declarations.length > 0 && declarations.every((declaration) => !this.isProjectNode(declaration))) return true;
+    // `new Promise((resolve) => { app.listen(0, () => resolve(app)); })`의 `resolve`는 프로젝트의 매개변수지만 lib가 준 함수다.
+    if (declarations.length !== 1 || !ts.isParameter(declarations[0]!)) return false;
+    const signatures = this.checker.getTypeAtLocation(node).getCallSignatures();
+    return signatures.length > 0 && signatures.every(({ declaration }) => declaration !== undefined && !this.isProjectNode(declaration));
   }
 
   /**
@@ -1516,7 +1819,7 @@ class RouterInterpreter implements InterpreterContext {
    * @returns 사건 위치
    */
   private site(call: ts.CallExpression, frame: Frame, conditional: boolean): EventSite {
-    return { frame, position: [...frame.timeline, call.getEnd()], conditional: conditional || frame.conditional, node: call, suspendedIn: suspendedBoundary(frame.boundary) };
+    return { frame, position: [...frame.timeline, call.getEnd()], conditional: conditional || frame.conditional, node: call, suspendedIn: suspendedBoundary(frame.boundary), awaits: frame.awaits.count };
   }
 }
 
@@ -1526,6 +1829,7 @@ class RouterInterpreter implements InterpreterContext {
  * @param frame 프레임
  */
 function suspend(frame: Frame): void {
+  frame.awaits.count += 1;
   if (frame.boundary !== undefined) frame.boundary.suspended = true;
 }
 
@@ -1646,6 +1950,65 @@ function isPlainlyNotRouter(checker: ts.TypeChecker, expression: ts.Expression):
   if (ts.isIdentifier(node)) return node.text === 'undefined' && (symbolAt(checker, node)?.declarations ?? []).length === 0;
   return ts.isVoidExpression(node) || ts.isStringLiteralLike(node) || ts.isTemplateExpression(node) || ts.isNumericLiteral(node)
     || ts.isObjectLiteralExpression(node) || ts.isArrayLiteralExpression(node) || ts.isFunctionExpression(node) || ts.isArrowFunction(node) || ts.isClassExpression(node);
+}
+
+/**
+ * 함수가 돌려주는 식을 모은다(화살표 식 본문 포함, 중첩 함수 제외).
+ *
+ * @param fn 함수
+ * @returns return마다의 식(식 없는 return은 undefined)
+ */
+function returnStatements(fn: ts.SignatureDeclaration): readonly (ts.Expression | undefined)[] {
+  const { body } = fn as { body?: ts.Node };
+  if (body === undefined) return [];
+  if (!ts.isBlock(body)) return [body as ts.Expression];
+  const found: (ts.Expression | undefined)[] = [];
+  const visit = (node: ts.Node): void => {
+    if (ts.isFunctionLike(node)) return;
+    if (ts.isReturnStatement(node)) found.push(node.expression);
+    ts.forEachChild(node, visit);
+  };
+  ts.forEachChild(body, visit);
+  return found;
+}
+
+/**
+ * 클래스 안에서 필드에 넣는 값(`this.app = …`의 우변)을 모은다.
+ *
+ * @param declaration 필드 선언
+ * @returns 값 식 목록(클래스 필드가 아니면 빈 목록)
+ */
+function fieldAssignments(declaration: ts.Declaration): readonly ts.Expression[] {
+  if (!ts.isPropertyDeclaration(declaration) && !ts.isBinaryExpression(declaration) && !ts.isPropertyAccessExpression(declaration)) return [];
+  let owner: ts.Node = declaration;
+  while (!ts.isClassLike(owner)) {
+    if (ts.isSourceFile(owner)) return [];
+    owner = owner.parent;
+  }
+  const target = ts.isPropertyDeclaration(declaration) ? declaration.name : ts.isBinaryExpression(declaration) ? declaration.left : declaration;
+  const name = ts.isPropertyAccessExpression(target) ? target.name.text : ts.isIdentifier(target) || ts.isPrivateIdentifier(target) ? target.text : undefined;
+  const found: ts.Expression[] = [];
+  const visit = (node: ts.Node): void => {
+    if (ts.isClassLike(node)) return;
+    if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken && ts.isPropertyAccessExpression(node.left)
+      && node.left.expression.kind === ts.SyntaxKind.ThisKeyword && node.left.name.text === name) found.push(node.right);
+    ts.forEachChild(node, visit);
+  };
+  if (name !== undefined) ts.forEachChild(owner, visit);
+  return found;
+}
+
+/**
+ * 인자가 라우터를 가리킬 수 있는 이름인지 구문만 본다: 변수, `this`의 필드, 그것을 담은 리터럴·전개다.
+ *
+ * @param argument 인자
+ * @returns 그렇다면 true
+ */
+function mayNameRouter(argument: ts.Expression): boolean {
+  const node = unwrap(argument);
+  if (ts.isSpreadElement(node)) return mayNameRouter(node.expression);
+  return ts.isIdentifier(node) || ts.isObjectLiteralExpression(node) || ts.isArrayLiteralExpression(node)
+    || (ts.isPropertyAccessExpression(node) && node.expression.kind === ts.SyntaxKind.ThisKeyword);
 }
 
 /**

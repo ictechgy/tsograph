@@ -66,6 +66,8 @@ export interface CatalogRelation {
   readonly isList: boolean;
   /** 암시적 다대다면 함께 쓰는 조인 테이블이다. */
   readonly joinTable: ResolvedName | undefined;
+  /** 외래 키를 이 모델의 테이블이 갖는지다(`@relation(fields: […])`). 그러면 관계의 `null` 조건은 이 테이블만으로 답한다. */
+  readonly ownsForeignKey: boolean;
 }
 
 /** 암시적 다대다 조인 테이블이다. */
@@ -170,7 +172,10 @@ function linkRelations(
     for (const field of block.fields) {
       const target = byName.get(field.typeName);
       if (target === undefined || findAttribute(field.attributes, 'ignore') !== undefined) continue;
-      fields.set(field.name, { target, isList: field.isList, joinTable: joins.get(`${block.name}.${field.name}`) });
+      fields.set(field.name, {
+        target, isList: field.isList, joinTable: joins.get(`${block.name}.${field.name}`),
+        ownsForeignKey: findAttribute(field.attributes, 'relation')?.arguments.some((argument) => argument.name === 'fields') === true,
+      });
     }
   }
 }

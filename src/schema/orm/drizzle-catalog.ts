@@ -43,6 +43,19 @@ const creatorFactories: ReadonlySet<string> = new Set(['pgTableCreator', 'mysqlT
 /** 스키마 객체에서 테이블·뷰를 만드는 메서드다. */
 const schemaTableMethods: ReadonlySet<string> = new Set(['table', 'view', 'materializedView']);
 
+/** 테이블 별칭을 만드는 함수다(`alias(users, 'u')`). 별칭은 첫 인자의 테이블을 읽는다. */
+const aliasFactories: ReadonlySet<string> = new Set(['alias', 'aliasedTable']);
+
+/** 클라이언트·트랜잭션에서 쿼리 빌더를 여는 메서드다. */
+const builderMethods: ReadonlySet<string> = new Set(['select', 'selectDistinct', 'selectDistinctOn', 'with', '$with', 'insert', 'update', 'delete']);
+
+/** 빌더를 이어 돌려주는 메서드다. 결과 행의 메서드(`rows.map(…)`)까지 빌더로 보지 않게 이름을 좁힌다. */
+const builderChainMethods: ReadonlySet<string> = new Set([
+  ...builderMethods, 'from', 'innerJoin', 'leftJoin', 'rightJoin', 'fullJoin', 'crossJoin', 'leftJoinLateral', 'innerJoinLateral', 'crossJoinLateral',
+  'where', 'groupBy', 'having', 'orderBy', 'limit', 'offset', 'for', '$dynamic', 'as', 'values', 'set', 'returning', 'onConflictDoNothing',
+  'onConflictDoUpdate', 'onDuplicateKeyUpdate', 'union', 'unionAll', 'intersect', 'intersectAll', 'except', 'exceptAll',
+]);
+
 /** casing 옵션 값(없음은 `none`)이다. */
 type Casing = 'none' | 'snake_case' | 'camelCase';
 
@@ -243,19 +256,21 @@ export class DrizzleCatalog {
       methodCall: (receiver, method, node) => {
         if (receiver.kind === 'drizzle-schema' && schemaTableMethods.has(method)) return tableValue(this.tablesByCall.get(node));
         if (receiver.kind === 'drizzle-db' && (method === '$withAuth' || method === '$withCache')) return receiver;
-        return undefined;
+        const continues = receiver.kind === 'drizzle-db' ? builderMethods : receiver.kind === 'drizzle-builder' ? builderChainMethods : undefined;
+        return continues?.has(method) === true ? { kind: 'drizzle-builder' } : undefined;
       },
       member: (receiver, name) => (receiver.kind === 'drizzle-db' && name === 'query' ? { kind: 'drizzle-query', schema: receiver.schema } : undefined),
       typeReference: (target, node) => drizzleDatabaseType(target, node),
       callbackParameter: (call, callee, index) => {
         const method = ts.isPropertyAccessExpression(call.expression) ? call.expression.name.text : '';
+        if (callee.kind === 'drizzle-builder' && method === 'as' && index === 0) return callee;
         return callee.kind === 'drizzle-db' && method === 'transaction' && index === 0 ? callee : undefined;
       },
     };
   }
 
   /**
-   * 호출 규칙: 테이블 선언 호출, `pgSchema`·`pgTableCreator`·`drizzle()` 호출.
+   * 호출 규칙: 테이블 선언 호출, `pgSchema`·`pgTableCreator`·`drizzle()`·`alias()` 호출.
    *
    * @param callee 호출 대상 값
    * @param node 호출 식
@@ -267,6 +282,10 @@ export class DrizzleCatalog {
     if (callee.kind !== 'external' || !isDrizzleModule(callee.module)) return undefined;
     if (schemaFactories.has(callee.name)) return { kind: 'drizzle-schema', schema: literalArgument(node.arguments[0], this.evaluator) };
     if (creatorFactories.has(callee.name)) return { kind: 'drizzle-creator', rename: renameFunction(node.arguments[0]) };
+    if (aliasFactories.has(callee.name) && node.arguments[0] !== undefined) {
+      const aliased = this.evaluator.valueOf(node.arguments[0]);
+      return aliased.kind === 'drizzle-table' ? aliased : undefined;
+    }
     if (callee.name === 'drizzle') return { kind: 'drizzle-db', schema: drizzleSchemaOption(node, this.evaluator) };
     return undefined;
   }

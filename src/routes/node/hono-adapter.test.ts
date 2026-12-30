@@ -165,3 +165,38 @@ test('선택 세그먼트 16,000개 경로 한 줄도 펼칠 경로를 만들지
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('기다리지 않은 async 함수가 await 뒤에 한 등록은 route()가 복사하지 않는다', async () => {
+  // Astra H08: 소스 위치만 견주어, 부모에 없는 `/s/late`(실제 404)를 순번까지 붙여 확정했다.
+  const scan = (...body: string[]): Promise<NodeDocumentView> => scanNodeProject({
+    'package.json': packageJson({ hono: '4.6.0' }),
+    'src/app.ts': ["import { Hono } from 'hono';", 'const h = (c: any) => c.text("x");', 'declare function later(): Promise<void>;', 'const app = new Hono(), sub = new Hono();', ...body, 'export default app;'].join('\n'),
+  });
+  const boot = "async function boot() { sub.get('/early', h); await later(); sub.get('/late', h); }";
+  const [mount, early, late] = ["app.route('/s', sub);", 'GET root /s/early strict #0', 'GET root /s/late strict #1'];
+  const conditional = 'route-coverage: 1 route registration(s) run only under a condition';
+  const certain: [string[], string[]][] = [
+    [[boot, 'boot();', mount], [early]],
+    [[boot, 'await boot();', mount], [early, late]],
+    [["sub.get('/early', h);", mount, "sub.get('/late', h);"], [early]],
+    // 반대로 mount가 await 뒤로 밀리면 호출 뒤의 등록도 복사된다.
+    [["async function attach() { await later(); app.route('/s', sub); }", "sub.get('/early', h);", 'attach();', "sub.get('/late', h);"], [early, late]],
+    [["async function all() { await later(); sub.get('/early', h); app.route('/s', sub); sub.get('/late', h); }", 'all();'], [early]],
+  ];
+  for (const [body, expected] of certain) {
+    const document = await scan(...body);
+    assert.deepEqual(factLines(document), expected, body.join(' '));
+    assert.deepEqual(limitationsWith(document, 'route-coverage: '), [], body.join(' '));
+  }
+  // 바깥 흐름도 그 사이에 기다렸거나, 둘 다 밀렸거나, 언제 도는지 모르는 콜백이면 정하지 못한다.
+  const uncertain = [
+    ["async function boot() { await later(); sub.get('/late', h); }", 'boot();', 'await later();', mount],
+    ["async function boot() { await later(); sub.get('/late', h); }", "async function attach() { await later(); app.route('/s', sub); }", 'boot(); attach();'],
+    ["later().then(() => { sub.get('/late', h); });", mount],
+  ];
+  for (const body of uncertain) {
+    const document = await scan(...body);
+    assert.deepEqual(factLines(document), [], body.join(' '));
+    assert.deepEqual(limitationsWith(document, conditional).map((entry) => entry.scope), [{ methods: ['GET'], templates: ['/s/late'] }], body.join(' '));
+  }
+});

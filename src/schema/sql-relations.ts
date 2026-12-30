@@ -89,7 +89,7 @@ export function lexSql(text: string): SqlToken[] {
 function lexReading(text: string, reading: SqlReading): LexResult {
   const tokens: SqlToken[] = [];
   const result: LexResult = { tokens, ambiguousBackslash: false, ambiguousHash: false, unterminated: false };
-  const dollars = lastDollarDelimiters(text);
+  const nextDollar = dollarDelimiterFinder(text);
   let bodyEnd = text.length;
   let bodyDelimiter = 0;
   let index = 0;
@@ -102,9 +102,9 @@ function lexReading(text: string, reading: SqlReading): LexResult {
     }
     const character = text[index]!;
     const dollar = character === '$' ? dollarDelimiterAt(text, index) : undefined;
-    if (dollar !== undefined && dollars.get(dollar)! > index) {
-      const close = text.indexOf(dollar, index + dollar.length);
-      if (close >= 0 && close < bodyEnd) {
+    if (dollar !== undefined) {
+      const close = nextDollar(dollar, index + dollar.length);
+      if (close !== undefined && close < bodyEnd) {
         // 함수·DO 본문은 실행되는 SQL이라 계속 읽고, 그 밖의 달러 인용은 문자열이라 건너뛴다.
         const codeBody = bodyEnd === text.length && opensCodeBody(tokens);
         if (codeBody) {
@@ -155,19 +155,28 @@ function dollarDelimiterAt(text: string, start: number): string | undefined {
 }
 
 /**
- * 달러 인용 구분자마다 마지막으로 나온 위치를 한 번의 훑기로 구한다. 닫히지 않은 구분자마다 끝까지 찾으면 서로 다른
- * 구분자가 이어지는 입력에서 길이의 제곱이 된다.
+ * 달러 인용 구분자가 다음에 나오는 위치를 찾는 함수를 만든다. 구분자마다 위치 목록을 한 번의 훑기로 모으고, 묻는 위치가 뒤로만
+ * 가므로 커서를 옮겨 답한다. 구분자마다 원문을 다시 찾으면 서로 다른 구분자가 이어지는 입력에서 길이의 제곱이 된다 — 본문 안의
+ * 구분자가 본문 뒤에만 다시 나올 때도 그렇다(`DO $$ $a0$ $a1$ … $$ $a0$ $a1$ …`).
  *
  * @param text SQL 텍스트
- * @returns 구분자 → 마지막 위치
+ * @returns (구분자, 찾기 시작할 위치) → 위치 또는 undefined. 같은 구분자를 묻는 위치는 줄어들지 않아야 한다
  */
-function lastDollarDelimiters(text: string): Map<string, number> {
-  const last = new Map<string, number>();
+function dollarDelimiterFinder(text: string): (delimiter: string, from: number) => number | undefined {
+  const found = new Map<string, { readonly positions: number[]; cursor: number }>();
   for (let index = text.indexOf('$'); index >= 0; index = text.indexOf('$', index + 1)) {
     const delimiter = dollarDelimiterAt(text, index);
-    if (delimiter !== undefined) last.set(delimiter, index);
+    if (delimiter === undefined) continue;
+    const entry = found.get(delimiter);
+    if (entry === undefined) found.set(delimiter, { positions: [index], cursor: 0 });
+    else entry.positions.push(index);
   }
-  return last;
+  return (delimiter, from) => {
+    const entry = found.get(delimiter);
+    if (entry === undefined) return undefined;
+    while (entry.cursor < entry.positions.length && entry.positions[entry.cursor]! < from) entry.cursor += 1;
+    return entry.positions[entry.cursor];
+  };
 }
 
 /**

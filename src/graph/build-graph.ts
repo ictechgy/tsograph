@@ -20,7 +20,7 @@ import { compareStrings } from '../exchange/sorted-json.ts';
 import { DEFAULT_PAGE_EXTENSIONS } from '../routes/next-config.ts';
 import { emptyNextRoutesResult, type NextRoutesResult } from '../routes/next-routes.ts';
 import { extractProjectRoutes, isProjectTestPath, projectTestSourceRule, type TestSourceRule } from '../routes/project-routes.ts';
-import { createRouteDocument, type RouteFactLimitCause, RouteFactLimitError } from '../routes/route-document.ts';
+import { assembleRouteDocument, type RouteFactLimitCause, RouteFactLimitError } from '../routes/route-document.ts';
 import { collectProjectFiles, type ProjectFiles } from '../schema/project-files.ts';
 import { MAX_SOURCE_BYTES, ProjectReader } from '../schema/project-reader.ts';
 import { loadPrismaProject } from '../schema/prisma-project.ts';
@@ -91,6 +91,8 @@ interface RouteInputs {
    * Node 라우터 펼치기 상한 초과를 나눠 진입점 한계 문장이 실제 원인을 가리키게 한다. 상한 안이면 undefined다.
    */
   readonly factLimitCause: RouteFactLimitCause | undefined;
+  /** Node 등록을 선언으로 내지 못한 원인과 건수다. 그 핸들러는 진입점 표식이 없다. */
+  readonly withheldRegistrations: readonly string[];
   /** routes와 같은 테스트 소스 판정 규칙이다(production·test 프로그램을 나눌 때 쓴다). */
   readonly testSources: TestSourceRule;
 }
@@ -118,6 +120,8 @@ interface GraphCounts {
   readonly cronConfigUnreadable: boolean;
   /** 라우트 사실을 진입점 표식에 쓰지 못한 사실 상한 실패의 원인(없으면 undefined) */
   readonly routeFactLimit: RouteFactLimitCause | undefined;
+  /** Node 등록을 선언으로 내지 못한 원인과 건수({@link RouteInputs}) */
+  readonly withheldRegistrations: readonly string[];
   /** bound의 열린 프로그램 판정 이유(없으면 닫힌 프로그램) */
   readonly openProgram: OpenProgramReason | undefined;
   /** 닫힌 프로그램에서 일부 파일을 연 중첩 공개·판단 불가 manifest의 프로젝트 기준 경로 */
@@ -224,6 +228,7 @@ export async function buildCallGraph(project: string, fileSystem: CommandFileSys
     openPublishableManifests: nested.publishableManifests,
     cronConfigUnreadable: crons.unreadable,
     routeFactLimit: routes.factLimitCause ?? (routes.facts.length === 0 && routes.extraction.routes.length > 0 ? 'facts' : undefined),
+    withheldRegistrations: routes.withheldRegistrations,
   };
   const environmentLimits: string[] = [...(routes.extraction.scopeLimitations ?? [])];
   if (gitignoreLimitation !== undefined) environmentLimits.push(gitignoreLimitation);
@@ -625,18 +630,21 @@ async function loadRouteInputs(project: string, fileSystem: CommandFileSystem, c
   const config = routes.next?.config;
   const pageExtensions = config?.pageExtensions.kind === 'known' ? config.pageExtensions.value : DEFAULT_PAGE_EXTENSIONS;
   let facts: readonly RouteDeclFact[] = [];
+  let withheldRegistrations: readonly string[] = [];
   let factLimitCause: RouteFactLimitCause | undefined;
   try {
-    facts = createRouteDocument({
+    const assembled = assembleRouteDocument({
       next: routes.next, node: routes.node, project, service: undefined, includeTests: false, toolVersion: '', generatedAt: new Date(0),
-    }).facts;
+    });
+    facts = assembled.document.facts;
+    withheldRegistrations = assembled.withheldRegistrations;
   } catch (error) {
     // 사실 상한 초과면 진입점 표식 없이 계속하고 limitation으로 알린다(buildLimitations의 routeFactLimit).
     // Next 라우트가 없는 Node 백엔드도 알리도록 상한 초과와 그 원인을 따로 기록한다.
     factLimitCause = error instanceof RouteFactLimitError ? error.limitCause : undefined;
     facts = [];
   }
-  return { extraction, facts, pageExtensions, factLimitCause, testSources: projectTestSourceRule(routes) };
+  return { extraction, facts, pageExtensions, factLimitCause, withheldRegistrations, testSources: projectTestSourceRule(routes) };
 }
 
 /**
@@ -953,6 +961,8 @@ function inputLimitations(counts: GraphCounts): string[] {
     result.push("entry-points: the project's routers expand to more mounted layers (routes, mounts and middleware) than the flattening limit when "
       + 'routers mounted at several paths are flattened; route handlers are not marked');
   }
+  // 확정하지 못한 등록의 핸들러를 진입점으로 올리지 않는 대신, 표식이 없는 것이 진입점이 아니라는 뜻이 아님을 알린다.
+  result.push(...counts.withheldRegistrations.map((cause) => `entry-points: some HTTP handlers may lack the route-handler mark: ${cause}`));
   return result;
 }
 

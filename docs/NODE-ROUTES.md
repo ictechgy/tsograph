@@ -36,10 +36,17 @@ symlink를 거치면 역시 쓰지 않고 센다(그 디렉터리에서 글롭�
 
 - 모든 프로젝트 모듈의 최상위 문장을 모듈 프레임에서 순서대로 걷는다. 호출 식은 수신자 체인·인자를 먼저 평가하고 호출을
   나중에 본다(사건 위치는 호출 식의 끝). 인자로 넘긴 함수 식(핸들러·콜백)은 지금 실행되지 않으므로 걷지 않는다.
+  다만 걷지 않은 함수·콜백이 아는 라우터를 프로젝트 함수에 넘기면(`connect().then(() => { users(app); })`) 마지막에 독립 프레임으로
+  걸어, 받는 함수의 등록을 그 라우터의 사실로 읽는다(언제 도는지 모르므로 순서는 싣지 않는다). 어느 함수인지 풀지 못하면
+  (`[users, posts].forEach((r) => r(app))`) 한계로 센다.
 - 프레임워크 멤버(`get`·`use`·`route`·`register`…)를 부르는 호출은 수신자를 라우터 대상으로 푼다: 생성 식(`new Hono()`,
   `express()`, `express.Router()`, `new Koa()`, `new Router()`, `Fastify()`), 다시 쓰이지 않는 변수의 초기값, import·재수출, 기본
   내보내기, CommonJS `module.exports`·`exports.x`·`require('./x')`, 객체 속성, 클래스의 `this.app`, 체이닝, Hono `basePath()` 파생,
-  라우터를 돌려주는 프로젝트 팩토리 함수.
+  라우터를 돌려주는 프로젝트 팩토리 함수, 이미 있는 라우터를 돌려주는 함수·메서드·getter(`const getApp = () => app`; 라우터 문법이
+  없는 본문은 걷지 않고 return 식만 읽는다).
+- 객체 속성은 그 객체가 실행 시 하나임을 증명했을 때만(import·`require`한 모듈, `this`, 객체 리터럴·`new`와 그것을 담은 변수·묶인
+  매개변수) 선언의 값으로 읽는다. 묶이지 않은 콜백 매개변수의 속성(`[a, b].slice(1).forEach((r) => app[r.method](r.path, h))`)은
+  원소 타입이 한 원소의 선언만 가리키므로 경로는 dynamic, method 이름은 모르는 이름이다.
 - **값이 그대로일 때만 초기값으로 읽는다.** 선언 뒤에 다시 쓰이는 바인딩(`let p = '/a'; p = '/b'`, 복합 대입·`++`·구조 분해 대입·
   `for…of` 대상, 본문에서 다시 쓰는 매개변수, 재선언)과 속성이 바뀔 수 있는 객체(`opts.prefix = '/v2'`, 별칭·구조 분해·도우미
   매개변수를 통한 쓰기, `delete`, `Object.assign`·`defineProperty`, 배열 변형 메서드)는 프로젝트 소스의 쓰기 색인
@@ -160,7 +167,7 @@ symlink를 거치면 역시 쓰지 않고 센다(그 디렉터리에서 글롭�
 | 규칙 | 확인한 소스 |
 |---|---|
 | `router.METHOD([name,] path, ...middleware)`: 둘째 인자가 문자열·정규식이면 첫 인자는 이름. 배열 경로는 레이어 여럿. GET 레이어는 HEAD도 받는다. `all`은 Node `http.METHODS` 전부, `redirect(src, dst)`는 `all` 라우트 | @koa/router 15.7.0 `dist/index.js#_registerMethod`·`#all`·`Layer#_normalizeHttpMethods` |
-| `prefix(p)`는 15.1.0부터 모든 레이어의 접두사를 갈아 끼우고, 15.0.0까지는 이미 등록한 레이어 앞에 덧붙인다(`/p`인 라우터의 `/a` → `/pre/p/a`). 버전을 모르는데(`^15.0.0`처럼 걸친 범위 포함) 두 규칙이 다르거나 순서를 모르면 접두사를 모른다. `register(path, methods, middleware, opts)`는 method 배열로 읽고, `prefix`·`end`·`strict`·`sensitive`·`pathAsRegExp` 옵션이 있거나 method가 문자열이거나(글자마다 method가 된다) 읽지 못하면 `route-coverage:` | 실행 확인(`stack`): @koa/router 12.0.2·13.1.1·14.0.0·15.0.0·15.1.0·15.7.0, koa-router 12.0.1·13.0.1·14.0.0 |
+| `prefix(p)`는 15.1.0부터 모든 레이어의 접두사를 갈아 끼우고, 15.0.0까지는 이미 등록한 레이어 앞에 덧붙인다(`/p`인 라우터의 `/a` → `/pre/p/a`). 버전을 모르는데(`^15.0.0`처럼 걸친 범위 포함) 두 규칙이 다르거나 순서를 모르면 접두사를 모른다. `register(path, methods, middleware, opts)`는 method 배열로 읽는다. 바뀌지 않는 변수·펼침은 따라가고, 빈 배열은 넘기는 레이어다. 배열이나 원소를 읽지 못하면 `ANY`로 내지 않고 읽은 method만 사실로 내며 그 경로를 `route-coverage:`로 알린다. `prefix`·`end`·`strict`·`sensitive`·`pathAsRegExp` 옵션이 있거나 method가 문자열이면(글자마다 method가 된다) `route-coverage:` | 실행 확인(`stack`): @koa/router 12.0.2·13.1.1·14.0.0·15.0.0·15.1.0·15.7.0, koa-router 12.0.1·13.0.1·14.0.0 |
 | `routes()`는 경로·method가 맞는 레이어를 **스택 순서**로 합성하고, 맞는 route가 없으면 다음 앱 미들웨어로 넘어간다 → 앱 `use` 순서가 라우터 사이 순서 | `#middleware`·`#match` |
 | 레이어 경로에 라우터 `prefix`를 붙인다(`/` 경로는 strict가 아니면 접두사만). `router.use(path, nested.routes())`는 **호출 시점의** 중첩 스택을 복제해 접두사를 붙인다 | `Layer#setPrefix`·`#_applyPrefix`, `#_mountNestedRouter` |
 | `exclusive`는 하나의 레이어만 돌려 등록 순서가 아니다(순서를 싣지 않는다). `host`는 라우터 전체가 조건부 | `#_buildMiddlewareChain`, `#matchHost` |
@@ -237,8 +244,9 @@ symlink를 거치면 역시 쓰지 않고 센다(그 디렉터리에서 글롭�
 | 상황 | 결과 |
 |---|---|
 | 조건부 등록 | 사실 없음, `route-coverage:` + 그 템플릿·method 스코프 |
-| 계산된 멤버 등록(`app[method](path, h)`)의 이름을 모름 | 사실 없음, `route-coverage:` + 그 경로 스코프(이름이 상수면 보통 등록) |
+| 계산된 멤버 등록(`app[method](path, h)`)의 이름을 모름 | 사실 없음, `route-coverage:` + 그 경로 스코프(이름이 상수면 보통 등록). 수신자 후보를 다 풀지 못했으면 스코프 없는 한계를 더한다 |
 | 라우터에서 왔지만 모르는 메서드를 거친 값에 하는 등록(`app.decorated().get('/x', h)`) | 사실 없음, `route-coverage:`(스코프 없음) |
+| 묶인 인자가 없는 매개변수에 하는 등록(`module.exports = (app) => { app.get('/x', h); }`를 부르는 곳을 찾지 못함), 어느 것인지 모르는 라우터(`routers[0].get('/x', h)`, 생성자가 채운 `this.app`)에 하는 등록 | 사실 없음, `route-coverage:`(스코프 없음). 라우터 타입이 붙은 매개변수는 base 앵커 사실 |
 | 정적으로 모르는 경로 | dynamic 사실 + `dynamicScope`, 같은 원인의 `route-coverage:`도 같은 접두사로 스코프 |
 | 모르는 mount 접두사·타입으로만 아는 라우터 | `pathAnchor: "base"`, `unresolved-route-prefix:` + `templateSuffixes` 스코프(`{**}`·루트가 있으면 생략) |
 | 계약 밖 동사(`query`, `purge`, `search`…) | 그 동사는 내지 않음, `route-coverage:` + 템플릿 스코프 |
@@ -251,6 +259,10 @@ symlink를 거치면 역시 쓰지 않고 센다(그 디렉터리에서 글롭�
 | 순서를 증명하지 못한 decl | `route-dispatch-order-unknown:` + 템플릿 스코프 |
 | 확인하지 않은 주 버전, 모델링하지 않는 서버 프레임워크, symlink·크기 초과(4 MiB)·구문 오류 파일, 구문 중첩이 400단을 넘거나 파싱이 호출 스택을 넘겨 Program에서 뺀 파일·선언, 교환 형식이 금지하는 문자가 든 파일·디렉터리 이름, 컴파일러가 읽지 못한 파일(권한, 걷기 뒤 삭제, 백슬래시가 든 이름), 해석하지 못한 `tsconfig.json`·`jsconfig.json`, 프로젝트 밖을 가리키거나 건너뛰는 디렉터리·symlink 경로를 이름으로 적은 설정 `include`·`files` 항목, 4 MiB를 넘는 compiler 입력, 따라가지 못한 호출 | `route-framework-version-unknown:`, `route-coverage:`(스코프 없음) |
 | 사실이 100,000개를 넘음(공유 하위 라우터를 여러 경로에 붙이면 펼친 라우트가 mount 단계마다 곱으로 는다) | 부분 문서 없이 종료 코드 `2`. Hono·Express·Koa는 펼치면서 서로 다른 (method, 앵커, channel) 수를 세어 상한을 넘는 즉시 멈춘다. 같은 사실로 합쳐지거나 사실을 내지 않는(조건부) 등록도 펼친 수가 200,000개(사실 상한의 2배)를 넘으면 멈추며, 이때 문구는 사실 수가 아니라 펼친 등록 수(`more than 200000 route registrations`)를 원인으로 든다. `tsograph graph`는 라우트 핸들러를 진입점으로 표시하지 못하고 그 원인의 `entry-points:`로 알린다. 라우트 없이 mount·미들웨어만 곱으로 느는 트리는 펼친 등록 수가 늘지 않으므로, 펼치며 지나간 레이어(라우트·mount·미들웨어·제공 경로)가 800,000개를 넘으면 같은 방식으로 멈추고 `more than 800000 mounted layers`를 원인으로 든다 |
+
+`tsograph graph`·`reach`·`impact`·`change-impact`는 사실만으로 `route-handler`를 표시한다. 등록을 찾고도 사실로 내지 못한 원인(조건부,
+모르는 이름, 따라가지 못한 호출 등)은 `entry-points: some HTTP handlers may lack the route-handler mark: <원인과 건수>`로 옮겨 알린다.
+사실이 있는 한계(순서·경로만 모름)와, 그래프가 따로 알리는 파일·설정 한계는 옮기지 않는다.
 
 ## 결정(초안·형제 도구와 다른 부분)
 
@@ -285,9 +297,11 @@ symlink를 거치면 역시 쓰지 않고 센다(그 디렉터리에서 글롭�
   isthmus가 모호함으로 본다(거짓 가림 없음).
 - **기다리지 않은 async 호출**(`boot();`)에서 `await` 뒤에 한 등록은 호출자의 뒤 등록보다 나중일 수 있다. 경계 밖에 앞지를 수 있는
   사건이 있으면 `order`를 싣지 않는다. `await boot()`와 등록을 모두 안에서 끝내는 `main()`은 순서를 그대로 싣는다.
-  `Promise.all([boot()])`·`return boot()`는 기다리지 않은 것으로 본다. 복사 mount의 시점은 여전히 호출 위치로 판단한다.
+  `Promise.all([boot()])`·`return boot()`는 기다리지 않은 것으로 본다. 복사 mount의 시점도 같은 경계로 판단한다(아래).
 - **복사 mount의 시점**: Hono `route()`와 @koa/router 중첩 `use()`는 같은 타임라인 뿌리에서 mount 뒤에 등록한 라우트를 복사하지
-  않는다. 다른 모듈의 라우터는 import 때 모듈 전체가 먼저 실행되므로 모두 복사된 것으로 본다.
+  않는다. 다른 모듈의 라우터는 import 때 모듈 전체가 먼저 실행되므로 모두 복사된 것으로 본다. 기다리지 않은 async 함수의 `await`
+  뒤 등록은 바깥 흐름이 그 사이에 기다린 적이 없으면 mount보다 늦으므로 뺀다(`boot(); app.route('/s', sub)`). 바깥 흐름도 기다렸거나,
+  mount와 등록이 모두 밀렸거나, 언제 도는지 모르는 콜백 안의 등록이면 복사됐는지 정하지 못해 조건부로 둔다.
 
 ## 오라클
 

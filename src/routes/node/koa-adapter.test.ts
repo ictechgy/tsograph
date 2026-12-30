@@ -5,7 +5,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
-import { factLines, limitationsWith, packageJson, scanNodeProject } from './testing.test.ts';
+import { factLines, limitationsWith, type NodeDocumentView, packageJson, scanNodeProject } from './testing.test.ts';
 
 test('prefix() 호출·exclusive·host·redirect·정적 파일·끝을 여는 함수를 다룬다', async () => {
   const document = await scanNodeProject({
@@ -120,8 +120,6 @@ test('register()와 param() 뒤의 등록을 읽고, 읽지 못한 register()는
   const document = await scan("r.register('/a', ['get', 'POST'], [mw, h], { name: 'a' });\nr.register(['/b', '/c'], ['PURGE', 'PUT'], h);\nr.register('/none', [], mw);\nr.param('id', mw).get('/p/:id', h);");
   assert.deepEqual(factLines(document), ['GET root /a optional #0 ci', 'GET root /p/{} optional #3 ci', 'POST root /a optional #0 ci', 'PUT root /b optional #1 ci', 'PUT root /c optional #2 ci']);
   assert.deepEqual(limitationsWith(document, 'route-coverage:').map((entry) => entry.text), ["route-coverage: 2 route registration(s) also accept HTTP verbs outside the contract's method set; those verbs are not emitted"]);
-  // method를 모르면 ANY이되 순서를 주장하지 않는다.
-  assert.deepEqual(factLines(await scan("declare const verbs: string[];\nr.register('/a', verbs, h);")), ['ANY root /a optional ci']);
   for (const call of ["r.register('/a', ['GET'], h, { end: false });", "r.register('/a', ['GET'], h, { prefix: '/z' });", "r.register('/a', 'GET' as any as string, h);", 'declare const args: any[];\nr.register(...args);', 'declare const o: any;\nr.register("/a", ["GET"], h, o);']) {
     const unread = await scan(call);
     assert.deepEqual(factLines(unread), [], call);
@@ -129,4 +127,68 @@ test('register()와 param() 뒤의 등록을 읽고, 읽지 못한 register()는
   }
   // register()가 돌려주는 것은 레이어라 이어 부른 get은 라우트가 아니다.
   assert.deepEqual(factLines(await scan("r.register('/a', ['GET'], h);\n(r.register('/b', ['GET'], h) as any).get('/not', h);")), ['GET root /a optional #0 ci', 'GET root /b optional #1 ci']);
+});
+
+test('register()의 method 배열은 변수·펼침을 따라 읽고, 읽지 못하면 ANY가 아니라 그 경로의 route-coverage다', async () => {
+  const scan = (body: string): ReturnType<typeof scanNodeProject> => scanNodeProject({
+    'package.json': packageJson({ koa: '3.0.0', '@koa/router': '15.1.0' }),
+    'src/app.ts': `import Koa from 'koa';\nimport Router from '@koa/router';\nconst app = new Koa();\nconst h = (ctx: any) => { ctx.body = 'x'; };\nconst r = new Router();\n${body}\napp.use(r.routes());\nexport default app;\n`,
+  });
+  // Astra H04: 빈 배열이면 라우트가 아닌 넘기는 레이어다. 예전에는 모두 `ANY /a`였다.
+  const known: [string, string[]][] = [
+    ["const verbs: string[] = [];\nr.register('/a', verbs, h);", []],
+    ["const verbs = ['POST'];\nr.register('/a', verbs, h);", ['POST root /a optional #0 ci']],
+    ["const verbs = ['POST'];\nr.register('/a', ['get', ...verbs], h);", ['GET root /a optional #0 ci', 'POST root /a optional #0 ci']],
+    ["function add(verbs: string[]) { r.register('/a', verbs, h); }\nadd(['PUT']);", ['PUT root /a optional #0 ci']],
+  ];
+  for (const [body, expected] of known) {
+    const document = await scan(body);
+    assert.deepEqual(factLines(document), expected, body);
+    assert.deepEqual(limitationsWith(document, 'route-coverage:'), [], body);
+  }
+  const unknown: [string, string[]][] = [
+    ["declare const verbs: string[];\nr.register('/a', verbs, h);", []],
+    ["const verbs: string[] = [];\nverbs.push('GET');\nr.register('/a', verbs, h);", []],
+    ["let verbs = ['POST'];\nverbs = ['GET'];\nr.register('/a', verbs, h);", []],
+    ["declare const verb: string;\nr.register('/a', ['GET', verb], h);", ['GET root /a optional #0 ci']],
+  ];
+  for (const [body, expected] of unknown) {
+    const document = await scan(body);
+    assert.deepEqual(factLines(document), expected, body);
+    const coverage = limitationsWith(document, 'route-coverage:');
+    assert.deepEqual(coverage.map((entry) => [entry.text.includes('whose method list tsograph could not read'), entry.scope]), [[true, { templatePrefixes: ['/a'] }]], body);
+  }
+});
+
+test('라우트와 prefix()가 많아도 등록마다 뒤의 접두사를 복제하지 않는다', async () => {
+  // Astra M07: 라우트 8,000개와 prefix() 8,000번이면 접두사 참조 6,400만 개를 만들었다.
+  const count = 8_000;
+  const source = ["import Koa from 'koa';", "import Router from '@koa/router';", 'const app = new Koa();', 'const r = new Router();', "const h = (ctx: any) => { ctx.body = 'x'; };",
+    ...Array.from({ length: count }, (_, index) => `r.get('/r${index}', h);`), ...Array.from({ length: count }, () => "r.prefix('/p');"), 'app.use(r.routes());', 'export default app;'].join('\n');
+  // 배열 `slice`가 돌려준 원소 수를 센다. 시간보다 기계에 덜 매인다.
+  const original = Array.prototype.slice;
+  let copied = 0;
+  let document: NodeDocumentView;
+  try {
+    Array.prototype.slice = function (this: unknown[], ...range: [number?, number?]) {
+      const result = original.apply(this, range);
+      copied += result.length;
+      return result;
+    };
+    document = await scanNodeProject({ 'package.json': packageJson({ koa: '3.0.0', '@koa/router': '15.1.0' }), 'src/app.ts': source });
+  } finally {
+    Array.prototype.slice = original;
+  }
+  assert.equal(document.facts.length, count);
+  assert.equal(document.facts.every((fact) => fact.channel.startsWith('/p/r')), true);
+  assert.ok(copied < count * 200, `${copied}`);
+});
+
+test('누적 접두사가 경로 문자열 상한을 넘으면 앞부분만 확정한다', async () => {
+  const piece = `/${'p'.repeat(999)}`;
+  const document = await scanNodeProject({
+    'package.json': packageJson({ koa: '3.0.0', '@koa/router': '13.1.1' }),
+    'src/app.ts': ["import Koa from 'koa';", "import Router from '@koa/router';", 'const app = new Koa();', 'const r = new Router();', "r.get('/a', (ctx: any) => { ctx.body = 'x'; });", ...Array.from({ length: 70 }, () => `r.prefix('${piece}');`), 'app.use(r.routes());', 'export default app;'].join('\n'),
+  });
+  assert.deepEqual(document.facts.map((fact) => [fact.dynamic, fact.channel.startsWith(piece)]), [[true, true]]);
 });
