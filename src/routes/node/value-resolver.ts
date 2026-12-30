@@ -18,7 +18,7 @@ import ts from 'typescript';
 
 import { rootAccess, staticInitializerReaches, type WriteIndex } from '../../scan/write-index.ts';
 import type { Binding, Frame, PathValue } from './router-model.ts';
-import { enclosingFunction, resolveAlias, symbolAt, unwrap, valueSymbolAt } from './symbols.ts';
+import { enclosingFunction, requireBinding, resolveAlias, symbolAt, unwrap, valueSymbolAt } from './symbols.ts';
 
 /** 값 추적 최대 깊이다. 순환 참조를 끊는다. */
 export const MAX_VALUE_DEPTH = 16;
@@ -216,21 +216,51 @@ export function referencedExpression(environment: ValueEnvironment, node: ts.Exp
 function memberValue(environment: ValueEnvironment, node: ts.PropertyAccessExpression | ts.ElementAccessExpression, frame: Frame): { expression: ts.Expression; frame: Frame } | undefined {
   const symbol = symbolAt(environment.checker, ts.isPropertyAccessExpression(node) ? node.name : node.argumentExpression);
   const declaration = symbol === undefined ? undefined : resolveAlias(environment.checker, symbol).valueDeclaration;
-  return declaration === undefined || isOneOfManyElements(declaration) ? undefined : declarationValue(environment, declaration, frame, node);
+  return declaration === undefined || !isSingleObject(environment, node.expression, frame) ? undefined : declarationValue(environment, declaration, frame, node);
 }
 
 /**
- * 속성이 원소가 여럿인 배열 리터럴의 한 객체에 있는지 본다. 원소 타입은 하나로 합쳐져 심볼이 첫 원소의 속성만 가리키므로,
- * `[{ p: '/a' }, { p: '/b' }].forEach((r) => app.get(r.p, h))`의 `r.p`를 `/a`로 읽으면 나머지 원소가 조용히 빠진다.
+ * 속성을 읽는 식이 실행 시 객체 하나임을 증명했는지 본다. 속성 심볼은 타입에서 오므로, 값을 따라가지 못한 식에 심볼의 선언을 쓰면
+ * 여러 객체 중 하나를 고르게 된다: `[a, b].slice(1).forEach((r) => app[r.method](r.path, h))`의 원소 타입은 `a`와 `b`를 하나로 합쳐
+ * `r.path`가 언제나 `a`의 속성을 가리키고, 실제로는 등록하지 않는 `a`의 라우트만 사실로 나왔다. 그래서 import·`require`한 모듈,
+ * `this`, 객체 리터럴·`new`, 그것을 담은 변수·속성·묶인 매개변수만 하나로 본다. 묶이지 않은 매개변수, 반복문 변수, 구조 분해 원소, 고른
+ * 값(`?:`), 다른 호출 결과는 증명하지 못한다.
  *
- * @param declaration 속성 선언
+ * @param environment 환경
+ * @param expression 객체 식
+ * @param frame 프레임
+ * @param depth 따라간 깊이
+ * @returns 객체 하나면 true
+ */
+export function isSingleObject(environment: ValueEnvironment, expression: ts.Expression, frame: Frame, depth = 0): boolean {
+  if (depth > MAX_VALUE_DEPTH) return false;
+  const node = unwrap(expression);
+  if (ts.isPropertyAccessExpression(node)) return isSingleObject(environment, node.expression, frame, depth + 1);
+  if (ts.isCallExpression(node)) return requireBinding(node) !== undefined || (isObjectFreeze(node) && isSingleObject(environment, node.arguments[0]!, frame, depth + 1));
+  if (!ts.isIdentifier(node)) return node.kind === ts.SyntaxKind.ThisKeyword || node.kind === ts.SyntaxKind.SuperKeyword || ts.isObjectLiteralExpression(node) || ts.isNewExpression(node);
+  const symbol = valueSymbolAt(environment.checker, node);
+  if (symbol === undefined) return false;
+  const binding = findBinding(frame, symbol);
+  if (binding !== undefined) return binding.expression !== undefined && isSingleObject(environment, binding.expression, binding.frame, depth + 1);
+  const declaration = resolveAlias(environment.checker, symbol).valueDeclaration;
+  if (declaration === undefined || ts.isParameter(declaration) || ts.isBindingElement(declaration)) return false;
+  if (ts.isExportAssignment(declaration)) return isSingleObject(environment, declaration.expression, frame, depth + 1);
+  // 클래스·enum·namespace·모듈은 이름이 곧 그 객체다.
+  if (!ts.isVariableDeclaration(declaration)) return true;
+  if (declaration.initializer !== undefined) return !environment.writes.isReassigned(symbol) && isSingleObject(environment, declaration.initializer, frame, depth + 1);
+  const assigned = environment.writes.soleAssignment(symbol, node);
+  return assigned !== undefined && isSingleObject(environment, assigned, frame, depth + 1);
+}
+
+/**
+ * `Object.freeze(x)`인지 본다. 인자를 그대로 돌려준다.
+ *
+ * @param call 호출 식
  * @returns 그렇다면 true
  */
-function isOneOfManyElements(declaration: ts.Declaration): boolean {
-  if (!ts.isPropertyAssignment(declaration) && !ts.isShorthandPropertyAssignment(declaration)) return false;
-  let holder: ts.Node = declaration.parent.parent;
-  while (ts.isParenthesizedExpression(holder) || ts.isAsExpression(holder) || ts.isSatisfiesExpression(holder)) holder = holder.parent;
-  return ts.isArrayLiteralExpression(holder) && holder.elements.length > 1;
+function isObjectFreeze(call: ts.CallExpression): boolean {
+  const callee = unwrap(call.expression);
+  return call.arguments.length === 1 && ts.isPropertyAccessExpression(callee) && callee.name.text === 'freeze' && ts.isIdentifier(callee.expression) && callee.expression.text === 'Object';
 }
 
 /**
@@ -327,10 +357,10 @@ function isRewrittenMember(environment: ValueEnvironment, declaration: ts.Declar
  *
  * @param environment 환경
  * @param node 객체 식(벗긴 것)
- * @param name 찾는 속성 이름
+ * @param name 찾는 속성 이름(생략하면 어느 속성이든 본다)
  * @returns 달라질 수 있으면 true
  */
-export function mayHaveChanged(environment: Pick<ValueEnvironment, 'checker' | 'writes'>, node: ts.Expression, name: string): boolean {
+export function mayHaveChanged(environment: Pick<ValueEnvironment, 'checker' | 'writes'>, node: ts.Expression, name?: string): boolean {
   const { writes, checker } = environment;
   if (ts.isIdentifier(node)) {
     const symbol = valueSymbolAt(checker, node);

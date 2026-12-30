@@ -112,7 +112,10 @@ tsograph는 기본 스키마(`public`)를 추측하지 않는다.
 - **`sql` 태그**: 보간이 테이블이면 `"schema"."table"`, 컬럼이면 `"table"."column"`, `sql.raw('…')`는 원문,
   `sql.identifier('…')`는 인용 이름, `sql.empty()`는 빈 문자열, 중첩 `sql\`…\``는 펼치고 나머지는 바인드 파라미터 `?`다
   (Drizzle의 SQL 렌더링과 같다). 관계 자리의 `?`는 미해석으로 dynamic 사실 하나를 더한다.
-- 읽지 않는 것: Drizzle v1 베타의 `defineRelations`(관계형 쿼리 v2) 설정, 테이블 별칭 `alias()`.
+- **테이블 인자**: `alias(t, …)`·`aliasedTable(t, …)`는 첫 인자의 테이블이다. 수신자가 증명된 클라이언트·트랜잭션·빌더인데
+  `from`·`insert`·`delete` 등의 인자를 테이블 하나로 풀지 못하면(제네릭 매개변수, `f ? users : posts`, `tables[k]`) dynamic 사실 하나를
+  낸다. 하위 질의·CTE·`sql` 조각은 테이블 인자가 아니다.
+- 읽지 않는 것: Drizzle v1 베타의 `defineRelations`(관계형 쿼리 v2) 설정.
 
 ## TypeORM (typeorm 1.1.1·0.3.31로 확인)
 

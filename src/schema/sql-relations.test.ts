@@ -387,3 +387,35 @@ test('방언에 따라 갈리는 `\\`와 `#`는 결과가 같을 때만 확정�
     assert.deepEqual([result.relations.map((relation) => relation.name), result.unresolved], [names, unresolved], sql);
   }
 });
+
+test('달러 인용은 구분자를 앞에서부터 한 번만 훑고, 겹치거나 닫히지 않은 구분자도 그대로 읽는다', () => {
+  // Opus M-1: 여는 구분자마다 남은 문장 전체에서 마지막 짝을 찾아, 서로 다른 구분자 수의 제곱만큼 걸렸다.
+  const count = 4_000;
+  const tags = Array.from({ length: count }, (_, index) => `$a${index}$`);
+  // 본문 안의 구분자가 본문 뒤에만 다시 나온다.
+  const statement = `DO $$ ${tags.join(' ')} SELECT * FROM jobs $$ ${tags.join(' ')}`;
+  let scanned = 0;
+  const original = String.prototype.indexOf;
+  const originalLast = String.prototype.lastIndexOf;
+  try {
+    // 구분자 하나를 찾느라 지나간 글자 수를 센다.
+    String.prototype.indexOf = function (this: string, needle: string, from = 0) {
+      const found = original.call(this, needle, from);
+      if (needle.startsWith('$')) scanned += (found < 0 ? this.length : found) - from;
+      return found;
+    };
+    String.prototype.lastIndexOf = function (this: string, needle: string, from = this.length) {
+      const found = originalLast.call(this, needle, from);
+      if (needle.startsWith('$')) scanned += from - Math.max(found, 0);
+      return found;
+    };
+    lexSql(statement);
+  } finally {
+    String.prototype.indexOf = original;
+    String.prototype.lastIndexOf = originalLast;
+  }
+  assert.ok(scanned <= statement.length * 20, `${scanned}`);
+  assert.deepEqual(relations(statement), ['jobs']);
+  assert.deepEqual(relations('SELECT $a$ FROM x $b$ FROM y $a$ FROM jobs'), ['jobs']);
+  assert.deepEqual(relations('SELECT $a$ FROM x $a$ , $a$ FROM y $a$ FROM jobs'), ['jobs']);
+});

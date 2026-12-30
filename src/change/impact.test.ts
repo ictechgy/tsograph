@@ -135,3 +135,18 @@ test('uncaptured compiler configuration and source inputs refuse freshness claim
     }
   } finally { f.close(); rmSync(external, { recursive: true, force: true }); }
 });
+
+test('라우트로 확정하지 못한 등록의 한계가 변경 영향 문서까지 간다', { skip: captureGitSkip }, async () => {
+  const f = fixture();
+  try {
+    writeFileSync(join(f.root, 'package.json'), JSON.stringify({ name: 'fixture', private: true, dependencies: { express: '5.1.0' } }));
+    writeFileSync(join(f.root, 'app.ts'), "import express from 'express';\nimport { value } from './value';\nconst app = express();\nfunction handle(req: any, res: any) { reply(res); }\nexport function reply(res: any) { res.send(value()); }\napp.use('/ok', handle);\n");
+    f.git('add', '.'); f.git('commit', '-qm', 'app');
+    writeFileSync(join(f.root, 'value.ts'), 'export function value() { return 2; }\n');
+    const report = await analyzeChange({ ...common, project: f.root, base: 'HEAD' });
+    for (const side of [report.before, report.after]) {
+      assert.ok(side.traversal.reached.some((row) => row.symbol.usr === 'app.ts#handle'));
+      assert.equal(side.traversal.limitations.filter((line) => line.startsWith('entry-points: some HTTP handlers may lack')).length, 1);
+    }
+  } finally { f.close(); }
+});

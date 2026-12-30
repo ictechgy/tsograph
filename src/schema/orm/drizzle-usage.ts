@@ -1,8 +1,9 @@
 /**
  * Drizzle 쿼리 사용을 사실로 읽는다.
  *
- * - `db.select().from(t)`·`insert(t)`·`update(t)`·`delete(t)`·`…Join(t, …)`·`$count(t)`: 첫 인자가 테이블 객체일 때만
- *   (같은 이름의 `Map.delete` 등을 오독하지 않도록 테이블 출처가 증거다).
+ * - `db.select().from(t)`·`insert(t)`·`update(t)`·`delete(t)`·`…Join(t, …)`·`$count(t)`: 첫 인자가 테이블 객체면 그 테이블이다.
+ *   아니면 수신자가 증명된 Drizzle 클라이언트·빌더일 때만 dynamic 사실이다(같은 이름의 `Map.delete` 등을 오독하지 않는다).
+ *   서브쿼리·CTE와 `sql` 조각 인자는 그 안의 테이블을 따로 읽으므로 더 내지 않는다.
  * - `t.column` 접근: 그 테이블의 컬럼 사실. `insert(t).values({…})`·`update(t).set({…})`의 키도 컬럼이다.
  * - `db.query.<key>.findMany/findFirst({ with, columns })`: 스키마 키 → 테이블, `with` 키 → `relations()` 대상 테이블.
  * - `sql\`…\`` 태그 템플릿: 테이블 보간은 인용 테이블 이름, 컬럼 보간은 `"테이블"."컬럼"`, `sql.raw('…')`는 원문,
@@ -60,7 +61,7 @@ export class DrizzleUsage {
     const callee = node.expression;
     if (!ts.isPropertyAccessExpression(callee)) return;
     const method = callee.name.text;
-    if (tableMethods.has(method)) this.tableCall(node, method);
+    if (tableMethods.has(method)) this.tableCall(node, callee, method);
     else if (relationalOperations.has(method)) this.relationalQuery(node, callee);
   }
 
@@ -91,17 +92,38 @@ export class DrizzleUsage {
   }
 
   /**
-   * 테이블 인자 메서드 호출이다.
+   * 테이블 인자 메서드 호출이다. 테이블을 하나로 정하지 못한 인자(제네릭 매개변수, `flag ? users : posts`, `tables[key]`)는 수신자가
+   * 증명됐으면 dynamic 사실이다. 예전에는 그냥 돌아가 쿼리가 사실도 한계도 없이 사라졌다.
    *
    * @param node 호출 식
+   * @param callee 호출 대상(`<수신자>.<메서드>`)
    * @param method 메서드 이름
    */
-  private tableCall(node: ts.CallExpression, method: string): void {
+  private tableCall(node: ts.CallExpression, callee: ts.PropertyAccessExpression, method: string): void {
     const [argument] = node.arguments;
-    const value = argument === undefined ? undefined : this.context.evaluator.valueOf(argument);
-    if (argument === undefined || value?.kind !== 'drizzle-table') return;
-    this.context.emitter.useTable(value.table.table, undefined, argument);
+    if (argument === undefined) return;
+    const { evaluator, emitter } = this.context;
+    const value = evaluator.valueOf(argument);
+    if (value.kind !== 'drizzle-table') {
+      const receiver = evaluator.valueOf(callee.expression);
+      const proven = receiver.kind === 'drizzle-db' || receiver.kind === 'drizzle-builder';
+      if (proven && value.kind !== 'drizzle-builder' && !this.isSqlFragment(argument)) emitter.dynamic(argument, argument);
+      return;
+    }
+    emitter.useTable(value.table.table, undefined, argument);
     if (method === 'insert' || method === 'update') this.readValueKeys(node, value.table);
+  }
+
+  /**
+   * 인자가 `sql` 조각(`from(sql\`…\`)`, `from(sql\`…\`.as('s'))`)인지 본다. 그 안의 테이블은 {@link taggedTemplate}이 읽는다.
+   *
+   * @param argument 인자 식
+   * @returns 그렇다면 true
+   */
+  private isSqlFragment(argument: ts.Expression): boolean {
+    let inner = unwrap(argument);
+    while (ts.isCallExpression(inner) && ts.isPropertyAccessExpression(inner.expression)) inner = unwrap(inner.expression.expression);
+    return ts.isTaggedTemplateExpression(inner) ? this.isSqlTag(inner.tag) : this.isSqlTag(inner);
   }
 
   /**

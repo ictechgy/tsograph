@@ -714,7 +714,9 @@ Prisma 8 contract 파일과 클라이언트 API는 읽지 않는다(`prisma-8-su
 
 그 인자의 관계 필드(`include`·`select`·관계 필터·중첩 쓰기·`orderBy`·`_count`)는 가리키는 모델의 테이블과 암시적
 다대다 관계의 조인 테이블을 더한다. 관련 모델의 컬럼은 내지 않는다. 관계 필드를 담았을 수 있지만 읽지 못한 값(변수·전개·
-계산된 키·호출 결과)은 `unresolved-prisma-relations:`로 센다. fluent API(`findUnique(…).posts()`)는 읽지 않는다.
+계산된 키·호출 결과)은 `unresolved-prisma-relations:`로 센다. 키마다 마지막 값과 실행될 갈래만 읽는다: 뒤에서 덮은 값과 상수로
+배제된 갈래(`false && true`)는 빼고, 모르는 전개는 앞의 키를 확정하지 않는다. 관계 필터의 `false`·`null`은 비교라, 외래 키가 반대편에
+있으면 `{ profile: null }`도 그 테이블을 읽는다. fluent API(`findUnique(…).posts()`)는 읽지 않는다.
 
 ### SQL 텍스트
 
@@ -1385,6 +1387,7 @@ tsograph reach --project fixtures/graph/di-dispatch 'src/app/api/items/route.ts#
 `unreadable-sources:`, `skipped-symlinks:`, `unsafe-names:`, `scan-truncated:`, `entry-points:`, `non-http-entries:`, 그리고
 `reach`·`impact` 문서에만 `evidence-approximated:`·`unresolved-calls-capped:`.
 개수만 싣고 소스 원문·절대 경로는 싣지 않는다.
+`entry-points:`는 `routes`가 찾고도 사실로 내지 못한 Node 등록의 원인과 건수도 싣는다. 그 핸들러에는 `route-handler` 표식이 없다.
 
 ## 심볼 id
 

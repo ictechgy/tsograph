@@ -706,3 +706,66 @@ test('다시 읽지 못할 만큼 긴 심볼 id는 저장 단계에서 이름 �
     rmSync(withinLimit, { recursive: true, force: true });
   }
 });
+
+/**
+ * 합성 프로젝트를 만들어 실행한다.
+ *
+ * @param files 경로 → 내용
+ * @param run 실행할 검사
+ */
+async function withFiles(files: Record<string, string>, run: (project: string) => Promise<void>): Promise<void> {
+  const project = realpathSync(mkdtempSync(join(tmpdir(), 'tsograph-graph-routes-')));
+  try {
+    for (const [path, content] of Object.entries(files)) writeFileSync(join(project, path), content);
+    await run(project);
+  } finally {
+    rmSync(project, { recursive: true, force: true });
+  }
+}
+
+test('라우트로 확정하지 못한 등록이 있으면 graph·reach·impact가 entry-points 한계로 알린다', async () => {
+  // Astra M06: 핸들러에 진입점 표식이 없는 이유가 어디에도 없었다.
+  const files = (app: string): Record<string, string> => ({
+    'package.json': JSON.stringify({ name: 'fixture', private: true, dependencies: { express: '5.1.0' } }),
+    'tsconfig.json': ambientTypesFreeConfig,
+    'app.ts': `import express from 'express';\nconst app = express();\nexport function sendOK(r: any) { r.send('ok'); }\nfunction handle(req: any, res: any) { sendOK(res); }\n${app}\n`,
+  });
+  const entryPoints = (output: string): string[] => (JSON.parse(output) as { limitations: string[] }).limitations.filter((line) => line.startsWith('entry-points: '));
+  await withFiles(files("app.use('/ok', handle);"), async (project) => {
+    const graph = await runGraphCommand(['--project', project], environment());
+    assert.equal(entryPoints(graph.standardOutput).length, 1, graph.standardOutput);
+    assert.match(entryPoints(graph.standardOutput)[0]!, /^entry-points: some HTTP handlers may lack the route-handler mark: 1 registration\(s\) of /u);
+    for (const dispatch of ['direct', 'bound', 'candidates']) {
+      const args = ['--project', project, '--dispatch', dispatch, '--entry-points', 'app.ts#sendOK'];
+      const impact = await runImpactCommand(args, environment());
+      assert.deepEqual(entryPoints(impact.standardOutput), entryPoints(graph.standardOutput), dispatch);
+      assert.deepEqual(entryPoints((await runReachCommand(args, environment())).standardOutput), entryPoints(graph.standardOutput), dispatch);
+      // 확정하지 못한 핸들러를 진입점으로 올리지는 않는다.
+      const handler = JSON.parse(impact.standardOutput).reached.find((row: any) => row.symbol.usr === 'app.ts#handle');
+      assert.equal(handler.symbol.entries, undefined, dispatch);
+    }
+  });
+  // 대조군: 순서나 경로만 모르는 선언은 표식이 있으므로 한계가 없다.
+  for (const app of ["app.get('/ok', handle);", 'declare const p: string;\napp.get(p, handle);', "setTimeout(() => { app.get('/ok', handle); }, 1);"]) {
+    await withFiles(files(app), async (project) => {
+      const graph = JSON.parse((await runGraphCommand(['--project', project], environment())).standardOutput);
+      assert.deepEqual(graph.nodes.find((node: any) => node.id === 'app.ts#handle').entries, ['route-handler'], app);
+      assert.deepEqual(entryPoints(JSON.stringify(graph)), [], app);
+    });
+  }
+});
+
+test('Koa register()의 method 변수에 GET이 없으면 cron 경로와 같아도 scheduled가 아니다', async () => {
+  // Astra H04: method를 모르는 ANY로 내서 미들웨어·POST 전용 레이어가 예약 진입점이 됐다.
+  for (const [verbs, expected] of [['[]', undefined], ["['POST']", ['route-handler']], ["['GET']", ['route-handler', 'scheduled']]] as const) {
+    await withFiles({
+      'package.json': JSON.stringify({ name: 'fixture', private: true, dependencies: { koa: '3.0.0', '@koa/router': '15.1.0' } }),
+      'tsconfig.json': ambientTypesFreeConfig,
+      'vercel.json': '{"crons":[{"path":"/never","schedule":"0 0 * * *"}]}',
+      'app.ts': `import Koa from 'koa';\nimport Router from '@koa/router';\nconst app = new Koa();\nconst r = new Router();\nfunction h(ctx: any) { ctx.body = 'x'; }\nconst verbs: string[] = ${verbs};\nr.register('/never', verbs, h);\napp.use(r.routes());\n`,
+    }, async (project) => {
+      const graph = JSON.parse((await runGraphCommand(['--project', project], environment())).standardOutput);
+      assert.deepEqual(graph.nodes.find((node: any) => node.id === 'app.ts#h').entries, expected, verbs);
+    });
+  }
+});

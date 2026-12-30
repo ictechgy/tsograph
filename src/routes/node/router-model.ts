@@ -35,8 +35,18 @@ export interface AsyncBoundary {
   readonly outer: AsyncBoundary | undefined;
   /** 호출 자리의 타임라인 */
   readonly timeline: readonly number[];
+  /** 호출할 때 바깥 흐름이 지난 `await` 수(같으면 호출과 그 자리 사이에 `await`가 없다) */
+  readonly outerAwaits: number;
   /** 지금까지 걸은 자리까지 `await`를 지났을 수 있는지 */
   suspended: boolean;
+}
+
+/** 독립 프레임(아무 호출에서도 들어가지 못한 함수)의 뿌리 id 접두사다. 언제 실행되는지 모른다. */
+export const STANDALONE_ROOT = 'standalone:';
+
+/** 한 실행 흐름(뿌리 모듈, 또는 기다리지 않은 async 호출 하나)이 지난 `await` 수다. 조건부 `await`도 센다. */
+export interface AwaitCounter {
+  count: number;
 }
 
 /** 해석 프레임이다. 모듈 최상위 하나, 또는 해석한 함수 호출 하나다. */
@@ -55,6 +65,8 @@ export interface Frame {
   readonly depth: number;
   /** 이 프레임의 문장이 속한 기다리지 않은 async 호출. 없으면 뿌리 모듈의 동기(또는 최상위 await) 흐름이다 */
   readonly boundary?: AsyncBoundary | undefined;
+  /** 이 프레임의 문장이 속한 흐름의 `await` 계수기(같은 흐름의 프레임이 함께 쓴다) */
+  readonly awaits: AwaitCounter;
 }
 
 /** 매개변수 바인딩이다: 호출 인자 식과 그 식을 평가할 프레임, 또는 이미 정한 라우터 대상. */
@@ -106,6 +118,8 @@ export interface EventSite {
   readonly node: ts.CallExpression;
   /** `await`를 지난 뒤의 사건이면 그 가장 안쪽 async 경계(위치가 경계 밖 사건과의 순서를 증명하지 않는다) */
   readonly suspendedIn?: AsyncBoundary | undefined;
+  /** 이 사건까지 그 흐름이 지난 `await` 수 */
+  readonly awaits: number;
 }
 
 /** 라우트 핸들러 정보다. */
@@ -200,4 +214,67 @@ export function comparePositions(left: readonly number[], right: readonly number
     if (left[index] !== right[index]) return left[index]! - right[index]!;
   }
   return left.length - right.length;
+}
+
+/**
+ * 같은 뿌리의 두 사건 중 `left`가 먼저 일어나는지 정한다. 위치가 앞선 쪽이 먼저지만, 기다리지 않은 async 호출에서 `await`를 지난
+ * 사건은 그 호출의 바깥 흐름보다 늦게 돈다: 바깥 흐름이 다음 `await`에 닿기 전의 사건은 모두 먼저이고, 그 뒤는 정하지 못한다.
+ *
+ * @param left 한 사건
+ * @param right 다른 사건
+ * @returns 먼저면 true, 나중이면 false, 정하지 못하면 undefined
+ */
+export function happensBefore(left: EventSite, right: EventSite): boolean | undefined {
+  const byPosition = comparePositions(left.position, right.position) < 0;
+  const shared = sharedBoundary(left.frame.boundary, right.frame.boundary);
+  const [leftCall, rightCall] = [callWithin(left, shared), callWithin(right, shared)];
+  const leftDelayed = leftCall !== undefined && isDelayed(left, shared);
+  const rightDelayed = rightCall !== undefined && isDelayed(right, shared);
+  if (!leftDelayed && !rightDelayed) return byPosition;
+  if (leftDelayed && rightDelayed) return undefined;
+  // 늦어지는 쪽의 호출보다 앞선 자리의 사건은 언제나 먼저다. 호출 뒤라면 그 사이에 바깥 흐름이 기다린 적이 없을 때만 먼저다.
+  const delayedCall = leftDelayed ? leftCall! : rightCall!;
+  const [prompt, promptCall] = leftDelayed ? [right, rightCall] : [left, leftCall];
+  const precedesCall = comparePositions(prompt.position, delayedCall.timeline) < 0;
+  if (!precedesCall && (promptCall?.outerAwaits ?? prompt.awaits) !== delayedCall.outerAwaits) return undefined;
+  return !leftDelayed;
+}
+
+/**
+ * 두 경계를 모두 감싼 가장 안쪽 경계다.
+ *
+ * @param left 한 경계
+ * @param right 다른 경계
+ * @returns 경계 또는 undefined(뿌리 흐름)
+ */
+function sharedBoundary(left: AsyncBoundary | undefined, right: AsyncBoundary | undefined): AsyncBoundary | undefined {
+  const outer = new Set<AsyncBoundary>();
+  for (let current = left; current !== undefined; current = current.outer) outer.add(current);
+  for (let current = right; current !== undefined; current = current.outer) if (outer.has(current)) return current;
+  return undefined;
+}
+
+/**
+ * 사건을 감싼 경계 중 `shared` 바로 안쪽의 것이다(사건이 `shared` 흐름에 바로 있으면 undefined).
+ *
+ * @param site 사건
+ * @param shared 바깥 경계
+ * @returns 경계 또는 undefined
+ */
+function callWithin(site: EventSite, shared: AsyncBoundary | undefined): AsyncBoundary | undefined {
+  let inner: AsyncBoundary | undefined;
+  for (let current = site.frame.boundary; current !== undefined && current !== shared; current = current.outer) inner = current;
+  return inner;
+}
+
+/**
+ * 사건이 `shared` 안쪽 경계에서 `await`를 지나 늦어졌는지 본다.
+ *
+ * @param site 사건
+ * @param shared 바깥 경계
+ * @returns 늦어졌으면 true
+ */
+function isDelayed(site: EventSite, shared: AsyncBoundary | undefined): boolean {
+  for (let current = site.frame.boundary; current !== undefined && current !== shared; current = current.outer) if (current === site.suspendedIn) return true;
+  return false;
 }

@@ -125,6 +125,14 @@ interface FrameworkScoping {
   readonly hasAssetPrefix: boolean;
 }
 
+/** 조립한 문서와, 문서의 한계 문장에서 되찾기 어려운 근거다. */
+export interface AssembledRouteDocument {
+  readonly document: RouteDeclDocument;
+  /** Node 등록을 선언으로 내지 못한 원인과 건수 문장이다(`route-coverage:` 접두사 제외). 순서·경로만 모르는
+   * 선언과 파일·설정을 읽지 못한 한계는 넣지 않는다. */
+  readonly withheldRegistrations: readonly string[];
+}
+
 /**
  * route-decl 문서를 조립한다.
  *
@@ -133,6 +141,18 @@ interface FrameworkScoping {
  * @throws RouteFactLimitError 사실 수가 상한을 넘을 때
  */
 export function createRouteDocument(input: RouteDocumentInput): RouteDeclDocument {
+  return assembleRouteDocument(input).document;
+}
+
+/**
+ * route-decl 문서와, 선언으로 내지 못한 Node 등록의 원인을 함께 조립한다. 그래프는 사실만으로 진입점을 표시하므로, 빠진 등록을 모르면
+ * 핸들러가 진입점이 아니라고 말하게 된다.
+ *
+ * @param input 조립 입력
+ * @returns 문서와 원인
+ * @throws RouteFactLimitError 사실 수가 상한을 넘을 때
+ */
+export function assembleRouteDocument(input: RouteDocumentInput): AssembledRouteDocument {
   const registrationOrder = usesRegistrationOrder(input.node);
   const nextPart = input.next === undefined ? undefined : nextFacts(input.next, input.service);
   const nodePart = nodeFacts(input, registrationOrder);
@@ -141,7 +161,8 @@ export function createRouteDocument(input: RouteDocumentInput): RouteDeclDocumen
   const ordered = checkOrders(merged, registrationOrder, input.service);
   const nextOrderless = registrationOrder && nextPart !== undefined && nextPart.facts.length > 0 ? [nextOrderlessLimitation(nextPart.facts)] : [];
   const entries: LimitationEntry[] = [...(nextPart?.limitations ?? []), ...nodePart.limitations, ...ordered.limitations, ...nextOrderless];
-  return {
+  const withheld = nodePart.limitations.filter((entry) => entry.withheld === true);
+  const document: RouteDeclDocument = {
     format: 'bridge-facts',
     version: 1,
     tool: { name: 'tsograph', version: input.toolVersion },
@@ -156,6 +177,7 @@ export function createRouteDocument(input: RouteDocumentInput): RouteDeclDocumen
     facts: ordered.facts,
     ...assembleLimitations(entries),
   };
+  return { document, withheldRegistrations: [...new Set(withheld.map(({ text }) => text.replace(/^route-coverage: /u, '')))] };
 }
 
 /**

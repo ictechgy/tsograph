@@ -471,7 +471,7 @@ function mountEvent(context: FlattenContext, event: MountEvent, pieces: readonly
     context.provided.push(providedOf({ ...event, kind: 'provided', prefix: event.prefix === undefined ? undefined : wildcardPrefix(event.prefix), methods: undefined, prefixKind: 'route-coverage', description: 'a sub-application passed to Hono route() that tsograph could not resolve' }, pieces));
     return;
   }
-  const cutoff: CopyCutoff = { root: event.site.frame.root, position: event.site.position };
+  const cutoff: CopyCutoff = { mount: event.site };
   for (const child of event.children) {
     const conditional = isConditionalMount(event.site, child);
     walkMounted(context, conditional, () => walkInstance(context, child.instance, [...pieces, prefix], policy, counter, cutoff, isOrdered && !conditional));

@@ -31,6 +31,8 @@ export interface LimitationRange {
 export interface LimitationEntry {
   readonly text: string;
   readonly range?: LimitationRange;
+  /** 찾은 등록을 선언으로 내지 못한 한계면 true다. 그 핸들러는 그래프에서 진입점 표식이 없다. 파일·설정을 못 읽은 한계는 아니다. */
+  readonly withheld?: true;
 }
 
 /** 스코프 원소 수 상한이다. 넘으면 스코프를 생략한다(문서 전체 효과, 안전한 쪽). */
@@ -92,7 +94,7 @@ export function buildNodeFacts(input: NodeFactsInput): NodeFacts {
     ...tallyLimitations(tally, input.registrationOrder),
     ...providedLimitations(input.frameworks.flatMap((framework) => framework.provided)),
     ...middlewareLimitations(input.frameworks),
-    ...input.frameworks.flatMap((framework) => framework.notes.map((text) => ({ text }))),
+    ...input.frameworks.flatMap((framework) => framework.notes.map((text) => ({ text, ...(text.startsWith('route-coverage: ') ? { withheld: true as const } : {}) }))),
   ];
   return { facts, limitations };
 }
@@ -362,11 +364,11 @@ function commonFields(input: NodeFactsInput, route: FlatRoute, method: RouteDecl
  */
 function tallyLimitations(tally: Tally, registrationOrder: boolean): LimitationEntry[] {
   const entries: LimitationEntry[] = [];
-  const push = (accumulator: ScopeAccumulator, text: (count: number) => string): void => {
-    if (accumulator.count > 0) entries.push(accumulator.entry(text(accumulator.count)));
+  const push = (accumulator: ScopeAccumulator, text: (count: number) => string, withheld = false): void => {
+    if (accumulator.count > 0) entries.push({ ...accumulator.entry(text(accumulator.count)), ...(withheld ? { withheld } : {}) });
   };
-  push(tally.conditional, (count) => `route-coverage: ${count} route registration(s) run only under a condition (if, switch, loop, catch, or short-circuit expression); they are not emitted as declarations`);
-  push(tally.unsupportedVerbs, (count) => `route-coverage: ${count} route registration(s) also accept HTTP verbs outside the contract's method set; those verbs are not emitted`);
+  push(tally.conditional, (count) => `route-coverage: ${count} route registration(s) run only under a condition (if, switch, loop, catch, or short-circuit expression); they are not emitted as declarations`, true);
+  push(tally.unsupportedVerbs, (count) => `route-coverage: ${count} route registration(s) also accept HTTP verbs outside the contract's method set; those verbs are not emitted`, true);
   push(tally.dynamic, (count) => `route-coverage: ${count} route declaration(s) have paths tsograph could not translate into a canonical template; their facts are dynamic`);
   push(tally.base, (count) => `unresolved-route-prefix: ${count} route declaration(s) sit behind a mount prefix or router attachment tsograph could not resolve; they use pathAnchor base`);
   if (registrationOrder) push(tally.orderless, (count) => `route-dispatch-order-unknown: ${count} route declaration(s) carry no order (a handler that may pass the request on with next(), a registration outside the app's own module or behind a condition, or a router that picks by specificity)`);
@@ -395,8 +397,10 @@ function providedLimitations(provided: readonly FlatProvided[]): LimitationEntry
     grouped.set(key, group);
     group.scope.add(entry.scope === undefined ? undefined : { templatePrefixes: entry.scope.templatePrefixes }, entry.scope?.methods);
   }
-  return [...grouped.values()].map(({ entry, scope }) =>
-    scope.entry(`${entry.prefixKind}: ${scope.count} registration(s) of ${entry.description} can answer requests that have no route declaration in the project`));
+  return [...grouped.values()].map(({ entry, scope }) => ({
+    ...scope.entry(`${entry.prefixKind}: ${scope.count} registration(s) of ${entry.description} can answer requests that have no route declaration in the project`),
+    ...(entry.prefixKind === 'route-coverage' ? { withheld: true as const } : {}),
+  }));
 }
 
 /**

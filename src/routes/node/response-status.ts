@@ -790,7 +790,10 @@ class StatusFlow {
     if (!endsWithCall || (lastCall !== undefined && VALUE_CALLS.has(lastCall))) return false;
     const holder = top.parent;
     if (ts.isVariableDeclaration(holder)) return !(ts.isIdentifier(holder.name) && this.responses.has(holder.name.text));
-    return ts.isBinaryExpression(holder) && holder.operatorToken.kind === ts.SyntaxKind.EqualsToken && holder.right === top;
+    if (ts.isBinaryExpression(holder) && holder.operatorToken.kind === ts.SyntaxKind.EqualsToken && holder.right === top) return true;
+    // 응답 객체를 돌려주는 체인을 다른 함수에 넘기면(`missing(res.type('txt'))`) `missing(res)`와 같다. 예전에는 변수에 담을 때만
+    // 넘어간 것으로 봐서 그 함수가 404를 써도 정상 응답으로 읽었다. 체인이 이미 헤더를 보냈으면 받은 쪽이 상태를 바꾸지 못한다.
+    return isHandedOver(top) && this.isResponse(top as ts.Expression) && !sendsInChain(top as ts.Expression);
   }
 
   /**
@@ -830,6 +833,42 @@ class StatusFlow {
    */
   private isResponse(receiver: ts.Expression): boolean {
     return isResponseExpression(receiver, this.responses);
+  }
+}
+
+/**
+ * 식의 값이 다른 함수로 넘어가는 자리에 있는지 본다: 호출·`new`의 인자이거나, 인자가 될 배열 원소·객체 속성 값이다. 값을 고르는
+ * 갈래(`c ? res.type('a') : out`, `x && res.type('a')`)와 펼침은 감싼 자리로 본다.
+ *
+ * @param node 식
+ * @returns 넘어가면 true
+ */
+function isHandedOver(node: ts.Node): boolean {
+  let current = node;
+  for (;;) {
+    const { parent } = current;
+    if (ts.isCallExpression(parent) || ts.isNewExpression(parent)) return parent.expression !== current;
+    if (ts.isArrayLiteralExpression(parent) || ts.isPropertyAssignment(parent)) return true;
+    const passes = ts.isParenthesizedExpression(parent) || ts.isAsExpression(parent) || ts.isNonNullExpression(parent) || ts.isSatisfiesExpression(parent)
+      || ts.isSpreadElement(parent) || (ts.isConditionalExpression(parent) && parent.condition !== current)
+      || (ts.isBinaryExpression(parent) && (isShortCircuit(parent.operatorToken.kind) || (parent.operatorToken.kind === ts.SyntaxKind.CommaToken && parent.right === current)));
+    if (!passes) return false;
+    current = parent;
+  }
+}
+
+/**
+ * 응답 체인 안에 헤더를 바로 보내는 호출이 있는지 본다(`res.status(404).end()`).
+ *
+ * @param chain 응답 객체로 풀리는 체인
+ * @returns 있으면 true
+ */
+function sendsInChain(chain: ts.Expression): boolean {
+  for (let node = unwrap(chain); ;) {
+    const member = memberOf(ts.isCallExpression(node) ? unwrap(node.expression) : node);
+    if (member === undefined) return false;
+    if (ts.isCallExpression(node) && member.name !== undefined && SENDING_CALLS.has(member.name)) return true;
+    node = unwrap(member.object);
   }
 }
 

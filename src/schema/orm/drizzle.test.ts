@@ -315,3 +315,24 @@ test('스키마 export 평가가 순환 감지에 걸린 표는 메모하지 않
     'src/schema.ts:2:49 user_rows.id @src/schema.ts#model:users.id',
   ]);
 });
+
+test('증명한 클라이언트의 테이블 인자를 풀지 못하면 dynamic으로 내고 alias()는 원래 테이블로 읽는다', () => {
+  // Opus H-3: 네 모양 모두 사용 사실도 한계도 없었고, `delete`는 쓰기가 빠졌다.
+  const uses = (...body: string[]): string[] => extractProject({
+    'package.json': JSON.stringify({ name: 'fixture', private: true, dependencies: { 'drizzle-orm': '0.44.0' } }),
+    'src/schema.ts': "import { pgTable, integer } from 'drizzle-orm/pg-core';\nexport const users = pgTable('users', { id: integer() });\nexport const posts = pgTable('posts', { id: integer() });\n",
+    'src/repo.ts': ["import { drizzle } from 'drizzle-orm/node-postgres';", "import { alias, type PgTable } from 'drizzle-orm/pg-core';", "import { aliasedTable, sql } from 'drizzle-orm';", "import { users, posts } from './schema';", "const db = drizzle('x');", ...body, ''].join('\n'),
+  }).facts.filter((fact) => fact.location.path === 'src/repo.ts').map((fact) => `${fact.dynamic ? 'dynamic' : fact.channel} ${fact.symbol?.usr?.split('#')[1]}`);
+  assert.deepEqual(uses('export function find<T extends PgTable>(t: T) { return db.select().from(t); }'), ['dynamic find']);
+  assert.deepEqual(uses('export const g = (f: boolean) => db.delete(f ? users : posts);'), ['dynamic g']);
+  assert.deepEqual(uses('const tables = { users, posts };', "export const g = (k: 'users' | 'posts') => db.select().from(tables[k]);"), ['dynamic g']);
+  assert.deepEqual(uses('export const g = () => db.transaction(async (tx) => tx.insert(pick()));', 'declare function pick(): PgTable;').map((line) => line.split(' ')[0]), ['dynamic']);
+  for (const factory of ['alias', 'aliasedTable']) {
+    assert.deepEqual(uses(`const p = ${factory}(posts, 'p');`, 'export const g = () => db.select().from(p);').filter((line) => line.endsWith(' g')), ['posts g'], factory);
+  }
+  // 대조군: 하위 질의·CTE·SQL 조각은 테이블이 아니고, Drizzle이 아닌 수신자의 같은 이름 메서드는 보지 않는다.
+  assert.deepEqual(uses("export const g = () => { const q = db.select().from(users).as('q'); return db.select().from(q); };"), ['users g']);
+  assert.deepEqual(uses("export const g = () => { const q = db.$with('q').as(db.select().from(users)); return db.with(q).select().from(q); };"), ['users g']);
+  assert.deepEqual(uses('export const g = () => db.select().from(sql`generate_series(1, 2)`);').filter((line) => line.startsWith('dynamic')), []);
+  assert.deepEqual(uses('const seen = new Map<string, number>();', 'export const g = (k: string) => seen.delete(k);'), []);
+});

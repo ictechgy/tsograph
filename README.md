@@ -917,7 +917,11 @@ object literal, only when the key is a scalar field of that model.
 Relation fields in those arguments (`include`, `select`, relation filters, nested writes, `orderBy`,
 `_count`) add the table of the related model, and the join table of an implicit many-to-many relation.
 Columns of related models are not emitted. A value that may name relation fields but cannot be read (a
-variable, spread, computed key, or call result) is counted under `unresolved-prisma-relations:`. The
+variable, spread, computed key, or call result) is counted under `unresolved-prisma-relations:`. For
+each key only the last value and the branches that can run are read: an overridden value and a branch
+ruled out by a constant (`false && true`) are left out, and an unknown spread leaves the keys before it
+unproven. In a relation filter `false` and `null` are comparisons, so `{ profile: null }` also reads the
+related table when that table holds the foreign key. The
 fluent API (`findUnique(…).posts()`) is not read.
 
 ### SQL text
@@ -1722,6 +1726,8 @@ A source, declaration, or package input that nests syntax more than 400 levels d
 `unreadable-sources:`, `skipped-symlinks:`, `unsafe-names:`, `scan-truncated:`, `entry-points:`, `non-http-entries:`, and in
 `reach`/`impact` documents only, `evidence-approximated:` and `unresolved-calls-capped:`.
 Counts only; no source text or absolute paths.
+`entry-points:` also carries the cause and count of Node registrations that `routes` found but could not
+emit as facts; their handlers have no `route-handler` mark.
 
 ## Symbol ids
 

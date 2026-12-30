@@ -264,7 +264,7 @@ const relationSchema = [
   'model Audit {', '  id Int @id', '  userId Int', '  user User @relation(fields: [userId], references: [id])', '}',
   'model Post {', '  id Int @id', '  title String', '  authorId Int', '  author User @relation(fields: [authorId], references: [id])', '  tags Tag[]', '}',
   'model Tag {', '  id Int @id', '  posts Post[]', '}',
-  'model Profile {', '  id Int @id', '  bio String', '  userId Int @unique', '  user User @relation(fields: [userId], references: [id])', '}',
+  'model Profile {', '  id Int @id', '  bio String', '  active Boolean', '  userId Int @unique', '  user User @relation(fields: [userId], references: [id])', '}',
   'model Secret {', '  id Int @id', '  userId Int', '  user User @relation(fields: [userId], references: [id])', '  @@ignore', '}',
   'model Plain {', '  id Int @id', '}', '',
 ].join('\n');
@@ -325,7 +325,9 @@ test('관계를 담았는지 읽지 못한 Prisma 인자 값은 개수로 센다
   const deep = `${'{ user: { posts: { some: { author: { audits: { some: '.repeat(4)}{ id: 1 }${' } } } } } }'.repeat(4)}`;
   const cases: [string, string[], string | undefined][] = [
     ['prisma.user.findMany(v)', ['users'], '1'],
-    ['prisma.user.findMany({ where: v, ...v })', ['users'], '2'],
+    ['prisma.user.findMany({ ...v, where: v })', ['users'], '2'],
+    // 뒤의 모르는 전개는 앞의 `where`를 덮을 수 있어, 그 전개 하나만 읽지 못한 값이다.
+    ['prisma.user.findMany({ where: v, ...v })', ['users'], '1'],
     ['prisma.user.create({ data: { ...v, name: "x" } })', ['users'], '1'],
     ['prisma.user.findMany({ include: { [v]: true } })', ['users'], '1'],
     ['prisma.user.findMany({ include: { posts: flag || false } })', ['Post', 'users'], '1'],
@@ -341,4 +343,46 @@ test('관계를 담았는지 읽지 못한 Prisma 인자 값은 개수로 센다
   for (const [expression, tables, unresolved] of cases) {
     assert.deepEqual(relationTables(expression), { tables, unresolved }, expression);
   }
+});
+
+test('관계 필터의 false·null 비교도 반대편 테이블을 읽는다', () => {
+  // Astra H05·Opus M-2: 선택을 끄는 값과 필터 피연산자를 같은 규칙으로 걸러, `active: false`면 Profile이 빠졌다.
+  const both = ['Profile', 'users'];
+  const cases: [string, string[]][] = [
+    ['{ profile: { active: true } }', both],
+    ['{ profile: { active: false } }', both],
+    ['{ profile: { is: { active: false } } }', both],
+    ['{ profile: { isNot: { active: false } } }', both],
+    // 외래 키가 Profile 쪽이라 행이 있는지는 Profile을 봐야 안다.
+    ['{ profile: null }', both],
+    ['{ profile: { is: null } }', both],
+    ['{ profile: { isNot: null } }', both],
+    // 대조군: 생략한 값과 빈 조건은 관계를 읽지 않는다.
+    ['{ profile: undefined }', ['users']],
+    ['{}', ['users']],
+  ];
+  for (const [where, tables] of cases) assert.deepEqual(relationTables(`prisma.user.findMany({ where: ${where} })`), { tables, unresolved: undefined }, where);
+  // 외래 키를 가진 쪽의 null 비교는 자기 열만 본다.
+  assert.deepEqual(relationTables('prisma.audit.findMany({ where: { user: null } })'), { tables: ['Audit'], unresolved: undefined });
+  assert.deepEqual(relationTables("prisma.audit.findMany({ where: { user: { name: '' } } })"), { tables: ['Audit', 'users'], unresolved: undefined });
+});
+
+test('관계 선택은 마지막 값과 실행될 갈래만 읽는다', () => {
+  // Astra H06: 뒤에서 덮은 값과 상수로 배제된 갈래까지 합쳐, 끈 관계의 테이블을 사용했다고 냈다.
+  const cases: [string, string[], string?][] = [
+    ['{ ...{ posts: true }, posts: false }', ['users']],
+    ['{ posts: false && true }', ['users']],
+    ['{ posts: false ? true : false }', ['users']],
+    ['{ posts: true, ...{ posts: false } }', ['users']],
+    ['{ posts: false, ...{ posts: true } }', ['Post', 'users']],
+    ['{ posts: true && true }', ['Post', 'users']],
+    ['{ posts: true ? true : false }', ['Post', 'users']],
+    // 실행 시 조건은 후보를 모두 남긴다.
+    ['{ posts: flag }', ['Post', 'users'], '1'],
+    ['{ ...(flag ? { posts: true } : {}) }', ['Post', 'users']],
+    // 모르는 전개가 뒤에 오면 앞의 값을 확정하지 않고 센다. 앞에 오면 뒤의 값이 이긴다.
+    ['{ posts: true, ...v }', ['users'], '1'],
+    ['{ ...v, posts: true }', ['Post', 'users'], '1'],
+  ];
+  for (const [include, tables, unresolved] of cases) assert.deepEqual(relationTables(`prisma.user.findMany({ include: ${include} })`), { tables, unresolved }, include);
 });

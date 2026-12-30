@@ -28,6 +28,8 @@ export type OrmValue =
   /** `schema`는 관계형 쿼리 스키마를 주는 식(`drizzle(c, { schema })`) 또는 타입 인자(`typeof schema`)다. */
   | { readonly kind: 'drizzle-db'; readonly schema: DrizzleSchemaSource }
   | { readonly kind: 'drizzle-query'; readonly schema: DrizzleSchemaSource }
+  /** 증명된 Drizzle 클라이언트에서 시작한 쿼리 빌더(`db.select()`, `db.update(t).set(…)`)와 그 서브쿼리·CTE(`….as('q')`)다. */
+  | { readonly kind: 'drizzle-builder' }
   | { readonly kind: 'typeorm-entity'; readonly entity: TypeormEntity }
   | { readonly kind: 'typeorm-repository'; readonly entity: TypeormEntity }
   | { readonly kind: 'typeorm-manager' }
@@ -1310,6 +1312,7 @@ function sameTarget(left: OrmValue, right: OrmValue): boolean {
     case 'drizzle-table': return right.kind === 'drizzle-table' && left.table === right.table;
     case 'drizzle-db':
     case 'drizzle-query': return right.kind === left.kind && sameSchemaSource(left.schema, right.schema);
+    case 'drizzle-builder': return right.kind === 'drizzle-builder';
     case 'typeorm-entity':
     case 'typeorm-repository': return right.kind === left.kind && left.entity === right.entity;
     case 'sequelize-model': return right.kind === 'sequelize-model' && left.model === right.model;
