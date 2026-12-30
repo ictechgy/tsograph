@@ -1,6 +1,6 @@
 # tsograph
 
-이 checkout의 대상은 **0.12.0**이다. 같은 버전의 발행은 [npm](https://www.npmjs.com/package/tsograph)에서 확인한다. HTTP v1은 isthmus-cli 0.10.0 이상, 비 HTTP entry mark는 0.12.0 이상, strict trailing-slash optional catch-all prefix는 0.14.0 이상이 필요하다. 발행된 0.13.0은 마지막 사례를 거부한다.
+이 checkout의 대상은 **0.12.1**이다. 같은 버전의 발행은 [npm](https://www.npmjs.com/package/tsograph)에서 확인한다. HTTP v1은 isthmus-cli 0.10.0 이상, 비 HTTP entry mark는 0.12.0 이상, strict trailing-slash optional catch-all prefix는 0.14.0 이상이 필요하다. 발행된 0.13.0은 마지막 사례를 거부한다.
 
 <img src="https://raw.githubusercontent.com/ictechgy/tsograph/main/icon.png" alt="tsograph의 물총새 마스코트" width="112" height="112" align="right">
 
