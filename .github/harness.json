@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "repo": "tsograph",
+  "conformanceRepo": "tsograph",
+  "tiers": {
+    "0": [
+      "**/*.md",
+      "docs/**",
+      "LICENSE"
+    ],
+    "2": [
+      "conformance/**",
+      "conformance.lock",
+      ".github/harness.json",
+      ".github/workflows/graph-harness.yml"
+    ]
+  }
+}
