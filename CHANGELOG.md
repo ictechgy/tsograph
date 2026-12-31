@@ -4,6 +4,12 @@
 
 ## [Unreleased]
 
+### Added
+
+- `tsograph impact` and `tsograph reach`: add `--format agent` compact 1-line-per-symbol output (with
+  caller `file:line`, source line preview on `--project` runs, bounded line cap, and 1-line summary of
+  repo-wide limitations) while keeping `--format json` as the default.
+
 ## [0.12.1] - 2026-12-30
 
 Opus 5.6 리뷰(2026-12-28, 0.12.0 기준)에서 확인된 High·Medium 결함을 고쳤다. 항목 끝의 괄호는 리뷰의 발견 번호다.

@@ -24,6 +24,7 @@ import { graphOutputChunks, GraphOutputWriteError, writeGraphOutput, type GraphO
 import { GraphProjectInputError } from '../graph/program.ts';
 import { EMPTY_TRAVERSAL_RESULT, remapRootIndices, resolveRoots, type RootResolution, type UnresolvedRootKind } from '../graph/root-resolution.ts';
 import { createTraversalDocument } from '../graph/traversal-document.ts';
+import { formatAgentTraversal } from '../graph/agent-format.ts';
 import { MAX_TRAVERSAL_DEPTH, traverse, type TraversalDirection, type TraversalResult } from '../graph/traversal.ts';
 import {
   MAX_SAVED_GRAPH_BYTES,
@@ -94,7 +95,7 @@ const traversalOptions = `Options:
   --entry-points              Include observed entry-point kinds on root/reached symbols (requires
                               an isthmus consumer supporting symbol.entries; omitted by default).
   --generated-at <timestamp>  Fixed generatedAt (YYYY-MM-DDTHH:mm:ss.sssZ) for byte-identical output
-  --format json               Output format (json is the only format)
+  --format json|agent         Output format: json (default, isthmus contract) or agent (compact 1-line packet)
 
 Ids are graph node ids (<path>#<declaration path>), the same strings as symbol.usr in
 tsograph routes and schema output. Ids that are not graph nodes (typos, or the #model:/#typedsql:
@@ -106,18 +107,18 @@ Exit codes: 0 success, 2 unreadable project or oversized output, 64 usage error 
 `;
 
 /** reach 명령 사용법이다. */
-export const reachUsage = `Usage: tsograph reach (--project <root> | --graph-file <path>) [--max-depth <n>] [--max-reached <n>] [--dispatch <mode>] [--entry-points] [--generated-at <timestamp>] [--format json] <id>...
+export const reachUsage = `Usage: tsograph reach (--project <root> | --graph-file <path>) [--max-depth <n>] [--max-reached <n>] [--dispatch <mode>] [--entry-points] [--generated-at <timestamp>] [--format json|agent] <id>...
 
 Write the symbols reachable from the given roots (direction "dependencies") as an isthmus
-language-traversal v1 document.
+language-traversal v1 document (or compact --format agent summary).
 
 ${traversalOptions}`;
 
 /** impact 명령 사용법이다. */
-export const impactUsage = `Usage: tsograph impact (--project <root> | --graph-file <path>) [--max-depth <n>] [--max-reached <n>] [--dispatch <mode>] [--entry-points] [--generated-at <timestamp>] [--format json] <id>...
+export const impactUsage = `Usage: tsograph impact (--project <root> | --graph-file <path>) [--max-depth <n>] [--max-reached <n>] [--dispatch <mode>] [--entry-points] [--generated-at <timestamp>] [--format json|agent] <id>...
 
 Write the symbols that reach the given roots (direction "dependents") as an isthmus
-language-traversal v1 document.
+language-traversal v1 document (or compact --format agent summary).
 
 ${traversalOptions}`;
 
@@ -213,6 +214,7 @@ interface TraversalArguments {
   readonly maxDepth: number;
   readonly maxReached: number;
   readonly dispatch: DispatchMode;
+  readonly format: 'json' | 'agent';
   readonly generatedAt: Date | undefined;
   readonly entryPoints: boolean;
   readonly buildOptions: GraphBuildOptions;
@@ -239,7 +241,7 @@ async function runTraversalCommand(
   const loaded = await loadTraversalInput(parsed.input, withClock(environment, parsed.generatedAt), parsed.buildOptions, usage);
   if ('exitCode' in loaded) return loaded;
   const roots = resolveRoots(parsed.rootIds, new Set(loaded.graph.nodes.map((node) => node.id)));
-  const rendered = render(createTraversalDocument({
+  const document = createTraversalDocument({
     graph: loaded.graph,
     graphRevision: loaded.graphRevision,
     header: loaded.header,
@@ -248,7 +250,12 @@ async function runTraversalCommand(
     entryPoints: parsed.entryPoints,
     roots,
     result: traverseResolvedRoots(loaded.graph, parsed, direction, roots),
-  }));
+  });
+  const rendered = parsed.format === 'agent'
+    ? success(await formatAgentTraversal(document, {
+        ...(parsed.input.kind === 'project' ? { projectRoot: loaded.header.project } : {}),
+      }))
+    : render(document);
   if (rendered.exitCode !== 0 || roots.unresolved.size === 0) return rendered;
   return usageFailureWithOutput(rendered.standardOutput, unresolvedRootsMessage(roots.unresolved));
 }
@@ -300,12 +307,15 @@ function parseTraversalArguments(arguments_: readonly string[]): TraversalArgume
   if (!(DISPATCH_MODES as readonly string[]).includes(dispatch)) return '--dispatch takes direct, bound, or candidates.';
   const generatedAt = parseTimestamp(parsed.valueFlags.get('--generated-at'));
   if (generatedAt === null) return '--generated-at takes a UTC timestamp such as 2026-09-27T00:00:00.000Z.';
+  const formatValue = parsed.valueFlags.get('--format') ?? 'json';
   return {
     input: project === undefined
       ? { kind: 'saved-graph', path: graphFile! }
       : { kind: 'project', path: project },
     rootIds, maxDepth: maxDepth ?? MAX_TRAVERSAL_DEPTH, maxReached: maxReached ?? DEFAULT_MAX_REACHED,
-    dispatch: dispatch as DispatchMode, generatedAt, entryPoints: parsed.booleanFlags.has('--entry-points'),
+    dispatch: dispatch as DispatchMode,
+    format: formatValue as 'json' | 'agent',
+    generatedAt, entryPoints: parsed.booleanFlags.has('--entry-points'),
     buildOptions: buildOptions(parsed.valueFlags),
   };
 }
@@ -325,7 +335,9 @@ function buildOptions(flags: ReadonlyMap<string, string>): GraphBuildOptions {
  * @returns 문제 문구 또는 undefined
  */
 function formatProblem(format: string | undefined): string | undefined {
-  return format === undefined || format === 'json' ? undefined : '--format supports only json.';
+  return format === undefined || format === 'json' || format === 'agent'
+    ? undefined
+    : '--format supports json or agent.';
 }
 
 /**
