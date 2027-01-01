@@ -1,18 +1,88 @@
 # tsograph
 
-This checkout targets **0.13.0**; confirm the matching release on [npm](https://www.npmjs.com/package/tsograph). HTTP v1 requires isthmus-cli 0.10.0+, non-HTTP entry marks require 0.12.0+, and strict trailing-slash optional catch-all prefixes require 0.14.0+. Released 0.13.0 rejects that last case. See [Contributing](https://github.com/ictechgy/tsograph/blob/main/CONTRIBUTING.md).
-
 <img src="https://raw.githubusercontent.com/ictechgy/tsograph/main/icon.png" alt="tsograph's kingfisher mascot" width="112" height="112" align="right">
+
+**Your agent greps. `tsograph` answers what grep can't prove in a TypeScript/JavaScript repo: who really calls this function, which URL a handler serves, and which tables a route touches.**
 
 [한국어](README.ko.md)
 
-Static facts for TypeScript/JavaScript (Node) services, emitted in the
-[isthmus](https://github.com/ictechgy/isthmus) bridge-facts exchange format.
+`grep` finds the text `listJobs`. It cannot tell a call from a re-export, follow `this.deps.store.findItem()` through an interface, or work out that `router.get('/users')` mounted under `/api` serves `/api/users`. `tsograph` reads the project with the TypeScript compiler API, without running it, and reports routes, HTTP calls, table usage, and the call graph as static facts. What it cannot prove is listed under `limitations` instead of being guessed.
 
-tsograph is the TypeScript/JavaScript member of a family of static-analysis CLIs
-(cartograph for Swift, kartograph for Kotlin, dartograph for Dart, gartograph for Go,
-rustograph for Rust, pythograph for Python, schemagraph for SQL). Each tool reports only what it observes in its
-own language; isthmus joins the documents.
+## 30-Second Quickstart
+
+```sh
+npm install -g tsograph    # Node.js 22.18.0 or newer
+
+# What is affected if I change listJobs? One line per symbol, sized for an agent's context.
+tsograph impact --project . --format agent 'src/lib/jobs.ts#listJobs'
+```
+
+```text
+[IMPACT] listJobs | reached:5 | depth:2 | dispatch:bound
+  d1 src/app/api/jobs/route.ts:8 GET [direct] | export async function GET() {
+  d1 src/components/job-list.tsx:3 JobList [direct] | export async function JobList() {
+  d1 src/lib/index.ts:1 listJobs [direct] | export { listJobs, createJob as addJob } from './jobs';
+  d1 src/lib/jobs.ts:18 countJobs [direct] | export default async function countJobs() {
+  d2 src/app/jobs/page.tsx:4 JobsPage [direct] | export default async function JobsPage() {
+unknown: 6 repo-wide limitation(s) (see --format json)
+```
+
+Each line is one affected symbol: depth from the root, `file:line`, name, evidence tier, and the source line. The last line counts what the analysis could not prove, so an empty result is never read as "nothing is affected". This is the output for the synthetic `fixtures/graph/next-prisma` project in this repository.
+
+A symbol id is `<project-relative path>#<declaration path>`, so `src/lib/jobs.ts#listJobs` is the function `listJobs` in that file ([symbol ids](#symbol-ids)). The other commands:
+
+```sh
+tsograph reach  --project . --format agent 'src/app/api/jobs/route.ts#GET'   # what does this handler depend on?
+tsograph routes --role server --project . --service my-api > routes.json     # routes the server declares
+tsograph routes --role client --project ./web --service my-api > calls.json  # fetch/axios/ky calls the client makes
+tsograph schema --project . > relations.json                                 # tables and columns the code uses
+```
+
+## When to use `grep` / LSP vs `tsograph`
+
+| Task | Best tool | Why |
+| --- | --- | --- |
+| Find a unique name, a string, or a config key | **`grep`** | Milliseconds, no setup, and already exact for unique text |
+| Go to definition, rename, or list direct callers while editing | **LSP** (`tsserver`) | Lives in the editor and follows unsaved changes |
+| Everything that reaches a symbol, or that it reaches, across re-exports, callbacks, and interface/DI calls | **`tsograph impact` / `reach`** | One bounded answer for the whole transitive set, each line marked `direct`, `bound`, or `candidate` |
+| The URL a handler really serves (mount prefixes, `basePath`, Next.js file routes) and the `fetch`/axios/ky calls that target it | **`tsograph routes`** | The path is assembled across files; the string in the source is only a fragment |
+| Tables and columns behind a route (Prisma, Drizzle, TypeORM, Sequelize, knex, raw SQL) | **`tsograph schema` + `reach`** | ORM names map to table names by rules `grep` cannot apply |
+| A server change that breaks web, iOS, or Android callers in other repos or languages | **[`isthmus`](https://github.com/ictechgy/isthmus)** | Joining across languages is the job of isthmus; tsograph supplies only the TS/JS facts |
+
+Costs and limits of tsograph:
+
+- **Slower than `grep`.** It builds a TypeScript program first: about half a second for the small fixture above,
+  and longer as the project grows.
+- **Static only.** Calls through `any`, computed names, or values injected from outside the scan are counted as
+  gaps (`unresolvedCalls`, `limitations`), not resolved.
+- **Exit code `0` and an empty result are not proof of completeness.** Read the `unknown:` line or `limitations`
+  before concluding that nothing is affected.
+- **Not a type checker or a linter.** It computes no diagnostics and never executes the analyzed code.
+
+## The front door is `isthmus`
+
+tsograph is the **TypeScript / JavaScript engine** of [isthmus](https://github.com/ictechgy/isthmus). isthmus is the single entry point: it detects a `package.json` project, runs `tsograph` for it, and joins the resulting `bridge-facts` documents with those of the other language engines (cartograph for Swift, kartograph for Kotlin, dartograph for Dart, gartograph for Go, rustograph for Rust, pythograph for Python, schemagraph for SQL).
+
+```sh
+npm install -g isthmus-cli tsograph
+
+# Does ./web still call routes that ./server serves? tsograph runs for each package.json project.
+isthmus try ./server ./web
+```
+
+Use `tsograph` directly when the question stays inside one TypeScript/JavaScript project, or when you want to see exactly which facts isthmus receives. Each engine reports only what it observes in its own language; isthmus does the joining and the judging. `isthmus try --tsograph <bin>` selects a specific tsograph executable.
+
+---
+
+This checkout targets **0.13.0**; confirm the matching release on [npm](https://www.npmjs.com/package/tsograph). Release notes are in the [changelog](CHANGELOG.md) (Korean), and contribution rules in [Contributing](https://github.com/ictechgy/tsograph/blob/main/CONTRIBUTING.md).
+
+| To use | isthmus-cli |
+|---|---|
+| HTTP documents (`target: "http"`) with `check` (including `--pairs`), `query`, `trace`, and `diff --http` | 0.10.0 or newer (0.9.0 and earlier reject them) |
+| Non-HTTP entry marks (`--entry-points`) | 0.12.0 or newer (0.11.0 rejects `symbol.entries`) |
+| Strict trailing-slash optional catch-all prefixes | 0.14.0 or newer (0.13.0 rejects them) |
+
+`trace` also reads `language-traversal` v1. Extension fields that are not implemented stay explicit drafts and are rejected.
 
 ## Status
 
@@ -29,204 +99,20 @@ own language; isthmus joins the documents.
 | Interface / dependency-injection dispatch: `bound` and `candidate` edges, `--dispatch`, per-root `evidence`, `unresolvedCalls` | Implemented |
 | `tsograph routes --role client`: web/React Native fetch, axios and ky route-calls | Implemented |
 
-The HTTP v1 contract is shipped in isthmus-cli **0.10.0**. `check` (including `--pairs`),
-`query`, `trace`, and `diff --http` read `target: "http"` documents; `trace` also reads
-`language-traversal` v1. Unimplemented extension fields remain explicit drafts and are rejected.
-isthmus-cli 0.9.0 and earlier reject `target: "http"` documents.
-
-## `tsograph routes --role client`
-
-```sh
-tsograph routes --role client --project ./web --service example-api > calls.json
-# Impact on the symbols that make those calls (each fact keeps its enclosing graph id in symbol.usr).
-# Ids can contain spaces, so pass them NUL-separated; -r skips the call when there are none.
-jq -j '[.facts[].symbol.usr // empty] | unique[] | (. + "\u0000")' calls.json | xargs -0 -r tsograph impact --project ./web
-```
-
-Extracts global `fetch` (web and React Native), symbol-proven axios imports/`create` instances,
-and ky imports/`create`/`extend` instances as `platform: "js"`, `target: "http"`, `roles: ["client"]`.
-Calls keep their enclosing graph id in `symbol.usr`, including screen callbacks. Request locations
-use 1-based UTF-8 byte columns. Test sources are excluded unless `--include-tests` is passed.
-
-Project wrappers such as `thttp(url, options)` are followed when the body is a single return or
-arrow expression forwarding required arguments directly to a proven fetch/axios/ky call. Immutable
-function aliases and methods on closed const object literals are supported, including direct async
-returns. The fact belongs to the outer invocation. Exported or escaped wrappers and unrepresented
-invocations retain the inner dynamic request so known calls do not hide other possible entries.
-
-URL joins follow axios 1.20.0, ky 1.10.0 (`prefixUrl`) and ky 2.1.0 (`prefix`/`baseUrl`), with shared
-isthmus vectors and 27 real local HTTP requests. ky option dialects require an unambiguous declared
-major version in a regular, non-symlink root `package.json` within 1 MiB (a symlink, FIFO, or device there
-is not followed or waited on). Full-segment interpolation produces `{}`; partial segments remain dynamic. Query,
-fragment and userinfo are removed, and high-entropy/webhook path segments are masked. A request URL is
-expanded within 4,096 steps, and one template or `+` join may yield at most 1,024 parts and 64 KiB of
-literal text; past these bounds the whole URL is unknown (`channel: null`, `pathAnchor: "base"`).
-
-Unknown spreads, mutable/escaped configuration, interceptors, hooks, adapters and unproven methods
-retain `dynamic`, `methodDynamic`, `pathAnchor: "base"` or limitations. A change to a package's
-global client (`axios.defaults.baseURL = …`, `axios.interceptors.request.use(…)`) is matched by
-package name, so it reaches every axios call and `axios.create()` instance in every file whether or
-not the package is installed, including a change made through `const local = require('axios')` in a
-TypeScript file. A request interceptor may return a different config, so when the analyzed sources
-read `interceptors` (other than `interceptors.response`; destructuring assignments and constant or
-unknown bracket keys count as reads), axios calls through a mutated or escaped client are
-`methodDynamic` as well. `defaults.method` applies to calls that state no method, so when the sources
-read `defaults` other than through a named property that is not `method` (`defaults.baseURL`), such
-calls (`axios('/users')`, `axios({ url })`) through a mutated or escaped client are `methodDynamic`;
-taking `defaults` out as a whole (`const d = axios.defaults`, `axios['defaults']`, `const { defaults: d } = axios`)
-counts as a change to that client. A constant key is read from its initializer even when an annotation
-widens its type (`const key: string = 'defaults'; axios[key]`), and a key whose value is unknown
-(`axios[key]`, but not a direct call such as `axios[method]('/x')`) may be `defaults` as well. A key whose initializer cannot
-be read is judged by its type (`const key: 'defaults' = JSON.parse(…)`), and a receiver widened to a string index type
-(`const bag: Record<string, any> = axios; bag[key]`) may hand out `defaults` under any such key (a dictionary of
-primitives such as `Record<string, string>` cannot, so a lookup in one does not count). An annotation or assertion written over an
-`any` value is not checked by the compiler, so `const key: 'get' = JSON.parse(…)` is an unknown key, while
-`declare const key: 'get'` and a typed initializer are trusted. A `method` given to `axios.create()` is an instance default too, so
-`api.defaults.method = 'post'` makes `api('/users')` `methodDynamic` as well. `axios(arg)`/`axios.request(arg)` whose argument is not proven to be a
-string URL may carry a config object, so its method is `methodDynamic`; an options object with
-`__proto__: value` may inherit `method`, so it is unknown too. A function declaration that is
-reassigned (`request = other`) is not followed as a wrapper, and `require('axios')` is a package
-import only where `require` is not a parameter, loop variable or local declaration
-(`const require = createRequire(…)` counts as the loader only when `createRequire` comes from
-`module`/`node:module`; a `var require` in a function body does not shadow `require` in that function's
-parameter default expressions, which are evaluated in their own scope). Wrappers with additional
-statements, rewritten/default/rest arguments, class methods, URL/Request
-objects, computed method access, runtime configuration, ky prefix+baseUrl combinations and global
-fetch replacement are outside the proven scope. The coverage limitation remains even for zero calls.
-Skipped project sources, an unparsed `tsconfig.json`/`jsconfig.json` (default compiler options, so path
-aliases may not resolve), config `include`/`files` entries outside the project or naming paths in skipped directories or
-through symlinks (not used as compiler root files, the same walk policy as
-[`tsograph graph`](#tsograph-graph-tsograph-reach-tsograph-impact)), and compiler inputs over 4 MiB are also reported under
-`route-call-coverage:`, with the same cause wording as `tsograph graph`. A source (or declaration and package input) that nests
-syntax more than 400 levels deep or overflows the parser's call stack is left out of the compiler program
-on its own and counted there too, so one generated or minified file no longer fails the whole run
-([syntax depth](#tsograph-schema)).
-The libraries are development-only dependencies for the oracle; the CLI does not execute analyzed code.
-
-Configuration mutation analysis is budgeted per site, not per project: each escape site (an unknown
-call's arguments and receiver, a `new` expression, or a tagged template) and each indexing site gets
-20,000 steps, visited states are shared across sites, each phase is capped at 8 steps per analyzed source
-character, and a wrapper call is rechecked for at most 200 rounds, so unrelated files do not change the
-result. A site over its budget cannot be narrowed to what it might change, so `route-call-coverage:`
-reports the mutation analysis as incomplete and every axios/ky client and request configuration stays dynamic.
-
-Primitive-valued unrelated class stores do not taint HTTP clients. Known receiver/configuration aliases
-remain scoped to the affected symbols; an unbound object source or exhausted provenance budget still
-keeps the whole analysis incomplete. Mutation limitations carry a cause count and bounded relative
-positions, and syntax limitations identify affected files. These are static, type-based observations.
-Class field mutation is tracked per declaration, so changing one instance can conservatively make calls through
-another instance of the same class field dynamic; this does not prove that the other instance changed.
-
-Opaque injected transports can use `--client-model client-model.json` to declare an exact source
-type/class, method, HTTP verb, path argument and base prefix. This matches declaration identity rather
-than a global name or method shape. Unknown leading URL values and `{{NAME}}` build placeholders keep
-recovered paths dynamic. When the mutation analysis is incomplete, model calls stay as dynamic facts
-(`channel: null`, `pathAnchor: "base"`) with the model's method and `service` instead of disappearing.
-Escaped or modified modeled receivers also retain their known call locations as dynamic candidates;
-the model's method is declared evidence, not proof that a replacement method performs HTTP.
-Only an omitted model `base` defaults to `""`; invalid values retain input errors with JSON pointers.
-See [typed client models](docs/CLIENT-MODELS.md).
-
-`--client-model` and `--tsconfig` (the compiler config of the client program) take regular files whose real path is
-inside `--project`: a relative path resolves against `--project`, and an absolute path is accepted when it is inside.
-A file outside `--project`, directly or through a symlink, is a usage error (`64`), as in `openapi`, `navigation`, and
-`graph`/`reach`/`impact`; a missing or unreadable file, or a config over 1 MiB, exits `2`.
-
-JSON output keeps sorted keys and readable indentation. If only the indentation exceeds the
-16 Mi character exchange limit, the same complete document is emitted as compact JSON. Fact and
-data limits stay unchanged; a compact document that still exceeds the limit fails without a partial
-document. An analysis that still exceeds the call stack after deeply nested files are left out is
-reported with that cause, not as oversized output. Large traversals can use `--max-depth`
-and `--max-reached` to return explicit truncation.
-
-For graph, Next/Node/client routes, navigation and persistence, `files`/`include`/`exclude` select entry files.
-Imported dependencies can still enter the analyzed closure even when excluded as entries. Imports use
-the nearest or explicitly referenced owner configuration: two apps with `baseUrl: "./src"` resolve their
-own aliases, including aliases inside an imported package. Compatible type-checking options share a
-Program; incompatible options use independent Programs and cross-context imports remain unresolved.
-Emit-only options (`rootDir`, `outDir`, `declarationDir`, `composite`, source-map and comment options) do not
-separate Programs. A workspace package whose `exports`/`types` points at build output inside the project
-(`packages/lib/dist/index.d.ts`) is followed back to its scanned source when a declaration map, the emitting
-config's `declarationDir`/`outDir` and `rootDir` (the config directory for `composite`, otherwise the common source
-directory), or a same-name JavaScript implementation next to a hand-written declaration identifies exactly one
-source. Otherwise calls through it stay external and `graph-config: declaration-outputs:` counts the imports.
-The count includes imports made by files the scan does not analyze as sources (one build-output declaration
-importing another, or unscanned build-output JavaScript); when there are any, the sentence says how many (`N of them
-are made by files that are not analyzed as sources either …, so no calls are taken from those files`; the same sentence
-in `routes --role server` says `route registrations`, in `--role client` `requests`, and in `navigation` `screen registrations`),
-because nothing is extracted from those files. Its `files:` list (at most 10 paths, in path order) is chosen from the declarations that scanned sources
-import before the ones reached only from other build output.
-The `outDir`/`rootDir` mapping is inferred from layout alone, so for a TypeScript source it links only when every
-name the declaration exports (values and types, `default`, `export =`, and names pulled in through `export *`) is
-also exported by that source. When a name is missing or the declaration file itself cannot be read (unreadable or
-too deeply nested), the import is not linked, is not
-redirected to the same-name `.js` beside the declaration (that file is the output root's build output), and is
-counted under `graph-config: declaration-outputs:` (`N of them reach a source through declarationDir/outDir and
-rootDir that does not export every name …`). A bundler that overwrites the config's `outDir` with differently laid-out
-`.d.ts` files is therefore reported instead of producing a wrong `direct` edge. `export *` is followed only inside the
-project, up to 1,024 files per table. A target it does not follow (under `node_modules` or outside the project, which
-is never read; unresolved; unreadable; JavaScript; or beyond the file budget) matches when the source has the same
-specifier at the same relative position, because tsc copies specifiers verbatim and does not copy hand-written
-`src/*.d.ts` into `outDir`; an external target also matches when the source re-exports the same resolved file, and an
-absolute specifier is compared as written. When the source itself has a path `export *` whose names it could not
-read (an unresolved relative or absolute specifier, such as a generated source missing from the checkout while its
-declaration remains; an in-project target that resolves but cannot be read, such as a generated source over the 4 MiB
-read limit next to a smaller declaration; a JavaScript target; or a target beyond the budget), only these positions are
-compared and names are not, because the declaration side may have read names the source side could not. One such
-re-export turns off name comparison for the whole declaration, including names it declares directly. An unresolved
-bare specifier (`export * from "not-installed-dep"`) does not turn it off: the declaration side resolves it with the
-same options in the same package and cannot read it either, so the result does not depend on install state. When the
-source's closure contains a JavaScript module (a CommonJS source, or JavaScript re-exported through `export *`), tsc
-derives the names with the checker, so names are not compared and the link is kept as before. Remaining pass cases:
-a different source that exports every declared name, a declaration without export names (`export {}` or only
-`declare global`), a type-only name covered by a same-named value (kinds are not distinguished), an overwritten
-declaration whose mapped source is JavaScript, and one whose source has such an unread path `export *` (when the
-positions match). Declaration maps (the emitter's record of the source) and same-name
-JavaScript siblings of hand-written declarations (TypeScript's own `x.d.ts`/`x.js` pairing) are not name-checked, so
-a stale `.d.ts.map` left beside an overwritten declaration is still trusted. A config that imports a mismatched
-declaration also reads a declaration outside its owned files for context sharing, so it may get its own type-checking
-context; imports across that boundary are counted under `config-context-boundary:`.
-Ambiguous/missing ownership remains incomplete. See [configuration scope](docs/CONFIG-SCOPE.md) for bounds.
-Ownership contexts run sequentially; their total count no longer disables all semantic calls. Large schedules
-use fresh TypeScript ASTs with `ParseForTypeErrors`: JavaScript JSDoc types and type-error-relevant TypeScript
-documentation are retained, while documentation-only TypeScript JSDoc tag ASTs are omitted. The ordinary Program
-API retains its default documentation behavior. File flow indexes stream into whole/production views without
-retaining every intermediate map; independent effect witnesses and explicit incomplete coverage are preserved.
-If the independent effect manifest exhausts its existing aggregate visit/record quota, affected contexts use a bounded function-binding
-pass. A complete AST write census is a conservative refusal filter; only checker-selected, non-reassigned ESM function
-declarations are linked. Member/constructor/indirect/reference/export-alias/flow-dispatch relationships remain unresolved.
-The graph includes `analysis-partial: bounded-function-bindings` and a stderr warning. Smaller uncapped contexts retain
-full analysis; a per-file cap alone does not disable their existing local proofs. No source files or roots are removed.
-Exit 0 confirms storage, not complete semantic coverage.
-PnP loaders are excluded from source entries and never executed. Compiler-backed graph, Node/client routes and navigation can read bounded static `.pnp.data.json` or a constant `RAW_RUNTIME_STATE` literal and ZIP-contained declarations. See [static PnP scope and limits](docs/STATIC-PNP.md); unsupported metadata remains explicitly unresolved. In a PnP scope, different owner configs retain separate global/type universes even when their compiler options match. Project-local `.gitignore` entry selection is available with `--respect-gitignore` (default off); see [selection semantics and budgets](docs/GITIGNORE.md).
-See [navigation models](docs/NAVIGATION.md) for explicit lazy screen evidence and wildcard limits.
-
-Next convention declarations and graph convention entries use this same entry scope. An imported
-excluded page/route can remain a graph dependency without becoming a convention entry. Omitted
-conventions are counted in limitations; this does not establish that those routes are absent at runtime.
-Navigation recovers path/screen candidates through owned imports, re-exports and const aliases of
-shared route arrays, but keeps them dynamic because omitted sources and external consumers may mutate
-them. Observed writes or unknown escapes retain unknown dynamic facts. Only a zero-argument owned
-factory with a single fresh literal array return and no evaluated calls/effects can supply static
-construction evidence. Shared returns, effectful/recursive factories and `Object.freeze` are not proof
-of immutability. Factory children must be nested literal arrays: shared child aliases remain unknown
-because earlier factory results may expose them to mutation. Entry identity respects filesystem casing;
-distinct files on case-sensitive systems remain distinct. No factory, PnP loader or lazy loader is executed;
-exchange fields and versions stay unchanged.
-
 ## Requirements
 
 - Node.js 22.18.0 or newer
 - isthmus-cli 0.10.0 or newer to join the documents (`npm install -g isthmus-cli`)
 - Git 2.45 or newer for `tsograph change-impact` (it runs `git --no-lazy-fetch`; Ubuntu 24.04's default Git 2.43
   fails with exit 2). Other commands never run Git; they read `revision` from `.git` metadata files.
-- The analyzed project's own TypeScript is not used: tsograph bundles TypeScript 5.9.3 and reads compiler
-  configs with it. Option values that 5.9.3 does not know (for example a newer `target` or `lib`) are ignored one
-  option at a time, newer `target`/`lib` values are approximated with ESNext, newer `module`/`moduleResolution` values
-  with NodeNext (when the other of the pair is a Node mode) or ESNext with bundler resolution, and the rest of the config
-  is kept; `compiler-options:` names the ignored known options and counts unknown ones. When an ignored value affects
-  module resolution (`module`, `moduleResolution`, `baseUrl`, `paths`, `customConditions`, and similar), the scan is
-  treated as incomplete, so `bound` proofs and the effect inventory do not rely on the approximation.
+- The analyzed project's own TypeScript is not used: tsograph bundles TypeScript 5.9.3 and reads compiler configs with it.
+
+<details>
+<summary>How compiler options newer than TypeScript 5.9.3 are handled</summary>
+
+Option values that 5.9.3 does not know (for example a newer `target` or `lib`) are ignored one option at a time, newer `target`/`lib` values are approximated with ESNext, newer `module`/`moduleResolution` values with NodeNext (when the other of the pair is a Node mode) or ESNext with bundler resolution, and the rest of the config is kept; `compiler-options:` names the ignored known options and counts unknown ones. When an ignored value affects module resolution (`module`, `moduleResolution`, `baseUrl`, `paths`, `customConditions`, and similar), the scan is treated as incomplete, so `bound` proofs and the effect inventory do not rely on the approximation.
+
+</details>
 
 ## Installation
 
@@ -248,9 +134,14 @@ bridge-facts v1 document to stdout: `platform: "openapi"`, `target: "http"`,
 - `--service` (required): service identity recorded on the document and on every fact.
 - `--project`: the join root. `project` is its POSIX realpath and `location.path` is relative
   to it. Defaults to the spec's directory. A spec outside the project is a usage error.
+- `--data-contracts`: opt in to bounded primitive `dataContract` v1 evidence. It needs a consumer that supports
+  data-contract v1.
 - Exit codes: `0` success (zero facts is still success, not proof of completeness),
   `2` unreadable or invalid spec (the message states the cause and a fix, never the spec
   text or absolute paths), `64` usage error. `1` is reserved.
+
+<details>
+<summary>Example: a spec and the document it produces</summary>
 
 Example (synthetic):
 
@@ -308,7 +199,14 @@ paths:
 
 The real output is key-sorted JSON with two-space indentation (the example is compacted).
 
+</details>
+
 ### How facts are built
+
+Each (path, method) operation becomes one fact, keyed by its canonical path template.
+
+<details>
+<summary>Field rules: <code>channel</code>, <code>method</code>, <code>location</code>, symbol, server precedence</summary>
 
 - **channel**: the canonical path template. The server path prefix (3.x `servers`, 2.0
   `basePath`) is prepended; scheme, host, and port are dropped. A parameter filling a whole
@@ -327,11 +225,16 @@ The real output is key-sorted JSON with two-space indentation (the example is co
 - Server precedence: operation `servers` > path-item `servers` > root `servers` > default
   `/`. An empty `servers` array counts as absent.
 
+</details>
+
 ### Fail-closed decisions
 
 When a value cannot be proven, tsograph does not guess. It uses `pathAnchor: "base"`,
 `dynamic: true`, or a limitation with one of the draft's contract prefixes, so isthmus
 downgrades errors instead of reporting false ones.
+
+<details>
+<summary>The decisions, case by case</summary>
 
 - **Server variables in the path.** A variable with an `enum` is expanded into one fact per
   value (at most 256 combinations). A variable with only a `default` is an open value that
@@ -372,7 +275,14 @@ downgrades errors instead of reporting false ones.
 - **Templates longer than 2,048 characters** become `dynamic`, because the consumer rejects
   longer canonical templates.
 
+</details>
+
 ### Input safety
+
+The spec is untrusted input: its size, nesting, alias expansion, and the output are all bounded, and nothing is fetched or executed.
+
+<details>
+<summary>Limits and duplicate-key handling</summary>
 
 - The spec is at most 16 MiB and must be valid UTF-8, with a single YAML document.
 - Before parsing, a linear pre-scan caps the estimated value count (commas + colons + line
@@ -403,6 +313,8 @@ downgrades errors instead of reporting false ones.
   fit the isthmus per-file input cap of 16 Mi characters. Beyond either limit the command
   fails instead of writing a partial document.
 
+</details>
+
 ## `tsograph routes --role server`
 
 ```sh
@@ -417,8 +329,11 @@ are read with the TypeScript parser only; Node backends are read through a TypeS
 (the same setup as `tsograph graph`) so routers can be followed across files. See
 [Node backends](#node-backends) below.
 
+<details>
+<summary>Options and exit codes</summary>
+
 - `--role server` (required for this section): extracts declarations. `--role client` extracts
-  HTTP call sites as documented above.
+  HTTP call sites, as documented [below](#tsograph-routes---role-client).
 - `--project` (required): the project root (where `package.json`, `next.config.*`, or `app/`/
   `pages/` live). `project` is its POSIX realpath and `location.path` is relative to it. Node
   frameworks are detected from the dependencies of the root `package.json`; Next.js is scanned
@@ -444,10 +359,15 @@ are read with the TypeScript parser only; Node backends are read through a TypeS
   `graph`/`reach`/`impact`, and `navigation` that names the cause and asks to exclude or split such
   files; no partial document is written.
 
+</details>
+
 ### Verified Next.js semantics (next 16.2.7)
 
 Each rule below was checked against the `next@16.2.7` package (its `dist/` sources and the
 bundled docs under `dist/docs/`), not guessed.
+
+<details>
+<summary>The verified rule table</summary>
 
 | Rule | Source in `next/dist` |
 |---|---|
@@ -470,7 +390,14 @@ bundled docs under `dist/docs/`), not guessed.
 | With `i18n`, static files are also looked up under the default-locale prefix; with `assetPrefix`, `<assetPrefix path>/_next/:path+` is rewritten to `/_next/:path+` | `server/lib/router-utils/filesystem.js`, `lib/load-custom-routes.js` |
 | Routing picks the most specific match (static > `[x]` > `[...x]` > `[[...x]]`), so documents declare `dispatch: "specificity"` | `shared/lib/router/utils/sorted-routes.js` |
 
+</details>
+
 ### How facts are built
+
+An App Router `route` file gives one `route-decl` fact per exported HTTP method, and a Pages Router API file gives one `ANY` fact.
+
+<details>
+<summary>Field rules: exports, <code>channel</code>, <code>[[...x]]</code>, <code>trailingSlash</code>, <code>location</code>, symbol</summary>
 
 - **Export forms**: `export [async] function GET`, `export const GET = …`, destructuring
   (`export const { GET, POST } = handlers`), `export { handler as GET }`, and re-exports
@@ -507,7 +434,14 @@ bundled docs under `dist/docs/`), not guessed.
   edge to the real declaration. CommonJS handlers (`module.exports = …`) have no usr and are
   counted under `missing-route-usrs:`.
 
+</details>
+
 ### Configuration and limitations
+
+`next.config.*` is read statically and never executed. A setting that cannot be proven becomes `pathAnchor: "base"` or a limitation from the contract's closed list, so isthmus downgrades a finding instead of reporting a false error.
+
+<details>
+<summary>How the config is read, and the result for each situation</summary>
 
 `next.config.*` is read statically: `export default`, `module.exports`, or `export =`,
 followed through `const` bindings, `satisfies`/`as`, and resolvable spreads. Names that are
@@ -546,6 +480,11 @@ All server-side prefixes come from the contract's closed list, so isthmus reads 
 a server-side gap and downgrades `route-call-without-decl` to `-unverified` instead of
 reporting a false error. Limitations carry counts and project-relative names only.
 
+</details>
+
+<details>
+<summary>Limitation scopes</summary>
+
 **Limitation scopes.** A limitation without a scope applies to every call in the document.
 When tsograph can prove an upper bound for what a framework-provided route can serve, it adds
 a `limitationScopes` entry (isthmus "http limitation scopes") so that only calls inside it
@@ -566,7 +505,14 @@ generators), so the files in the repository do not prove the served set; with no
 `GET`/`HEAD` calls therefore stay unverifiable while other methods can be judged. Scope entries
 are checked against the contract before they are written (`src/exchange/http-limitation-scope.ts`).
 
+</details>
+
 ### Decisions (differences from the draft)
+
+Where tsograph decided differently from the draft contract, and why.
+
+<details>
+<summary>The four decisions</summary>
 
 - **qualifiedName names the export, usr names the graph node.** `<file>#<export>` names the
   module export Next.js invokes; `symbol.usr` is the id `tsograph graph`/`reach`/`impact` use for
@@ -582,6 +528,8 @@ are checked against the contract before they are written (`src/exchange/http-lim
 - **Config lookup is the project root only.** Next.js searches parent directories too
   (`find-up`); pass the directory that holds `next.config.*`.
 
+</details>
+
 ### Node backends
 
 The full rule table with the verified package sources, the dispatch model, and the oracle results is in
@@ -589,6 +537,9 @@ The full rule table with the verified package sources, the dispatch model, and t
 4.13.12, Express 4.22.3 and 5.2.1 with path-to-regexp 0.1.13/8.4.2, Fastify 4.29.1 and 5.12.5 with
 find-my-way 8.2.2/9.9.0, @koa/router 15.7.0 and 13.1.1, NestJS 12.1.2) and re-checked by running the
 synthetic fixtures under `fixtures/node/`.
+
+<details>
+<summary>Registrations, path syntax, dispatch, flags, symbol ids, and limitations</summary>
 
 - **Registrations** are collected by a static interpreter that walks module top levels in order and
   follows project functions that receive or create a router and contain registration syntax
@@ -637,6 +588,11 @@ synthetic fixtures under `fixtures/node/`.
   tsograph cannot prove, or that only throws or hands the response to another function, is reported as
   `route-coverage:` for its prefix instead of a catch-all declaration.
 
+</details>
+
+<details>
+<summary>Oracle: precision and recall per framework</summary>
+
 **Oracle.** `experiments/node-routes-oracle/run-oracle.mjs <scratch>` installs each fixture into a scratch
 copy from the npm registry, loads it with the real framework (Hono `app.request`, Express/Koa/NestJS on an
 ephemeral 127.0.0.1 port, Fastify `inject`), and compares the handler each request reaches with the handler
@@ -656,7 +612,14 @@ replays the recordings offline):
 | `fastify4-app` | Fastify 4.29.1, `ignoreTrailingSlash` | 5/5 | 5/5 |
 | `nest-app` | NestJS 12.1.2 + platform-express | 13/13 | 18/18 |
 
+</details>
+
 ### Validation with isthmus
+
+The fixture documents are accepted by the isthmus consumer and produce the intended findings.
+
+<details>
+<summary>Commands and results</summary>
 
 The synthetic fixtures under `fixtures/next/` were checked with the isthmus `main` consumer
 (these consumers shipped in isthmus-cli 0.10.0):
@@ -677,6 +640,129 @@ The `fixtures/node/` documents were checked with isthmus `2954375`: `check` acce
 no declaration, `-unverified` for a call inside a `dynamicScope`), and `trace` follows the handler usrs into
 `tsograph reach` forward analyses.
 
+</details>
+
+## `tsograph routes --role client`
+
+```sh
+tsograph routes --role client --project <root> [--service <name>] [--client-model <file>] [--tsconfig <file>] [--include-tests] [--format json]
+```
+
+Extracts global `fetch` (web and React Native), symbol-proven axios imports/`create` instances,
+and ky imports/`create`/`extend` instances as `platform: "js"`, `target: "http"`, `roles: ["client"]`.
+Calls keep their enclosing graph id in `symbol.usr`, including screen callbacks. Request locations
+use 1-based UTF-8 byte columns. Test sources are excluded unless `--include-tests` is passed.
+
+Project wrappers such as `thttp(url, options)` are followed when the body is a single return or
+arrow expression forwarding required arguments directly to a proven fetch/axios/ky call. Immutable
+function aliases and methods on closed const object literals are supported, including direct async
+returns. The fact belongs to the outer invocation. Exported or escaped wrappers and unrepresented
+invocations retain the inner dynamic request so known calls do not hide other possible entries.
+
+Example: extract the calls, then ask which symbols are affected by a change to the ones that make them.
+
+```sh
+tsograph routes --role client --project ./web --service example-api > calls.json
+# Impact on the symbols that make those calls (each fact keeps its enclosing graph id in symbol.usr).
+# Ids can contain spaces, so pass them NUL-separated; -r skips the call when there are none.
+jq -j '[.facts[].symbol.usr // empty] | unique[] | (. + "\u0000")' calls.json | xargs -0 -r tsograph impact --project ./web
+```
+
+<details>
+<summary>URL joins and their bounds</summary>
+
+URL joins follow axios 1.20.0, ky 1.10.0 (`prefixUrl`) and ky 2.1.0 (`prefix`/`baseUrl`), with shared
+isthmus vectors and 27 real local HTTP requests. ky option dialects require an unambiguous declared
+major version in a regular, non-symlink root `package.json` within 1 MiB (a symlink, FIFO, or device there
+is not followed or waited on). Full-segment interpolation produces `{}`; partial segments remain dynamic. Query,
+fragment and userinfo are removed, and high-entropy/webhook path segments are masked. A request URL is
+expanded within 4,096 steps, and one template or `+` join may yield at most 1,024 parts and 64 KiB of
+literal text; past these bounds the whole URL is unknown (`channel: null`, `pathAnchor: "base"`).
+
+</details>
+
+<details>
+<summary>What stays dynamic: mutated clients, interceptors, and wrappers outside the proven scope</summary>
+
+Unknown spreads, mutable/escaped configuration, interceptors, hooks, adapters and unproven methods
+retain `dynamic`, `methodDynamic`, `pathAnchor: "base"` or limitations. A change to a package's
+global client (`axios.defaults.baseURL = …`, `axios.interceptors.request.use(…)`) is matched by
+package name, so it reaches every axios call and `axios.create()` instance in every file whether or
+not the package is installed, including a change made through `const local = require('axios')` in a
+TypeScript file. A request interceptor may return a different config, so when the analyzed sources
+read `interceptors` (other than `interceptors.response`; destructuring assignments and constant or
+unknown bracket keys count as reads), axios calls through a mutated or escaped client are
+`methodDynamic` as well. `defaults.method` applies to calls that state no method, so when the sources
+read `defaults` other than through a named property that is not `method` (`defaults.baseURL`), such
+calls (`axios('/users')`, `axios({ url })`) through a mutated or escaped client are `methodDynamic`;
+taking `defaults` out as a whole (`const d = axios.defaults`, `axios['defaults']`, `const { defaults: d } = axios`)
+counts as a change to that client. A constant key is read from its initializer even when an annotation
+widens its type (`const key: string = 'defaults'; axios[key]`), and a key whose value is unknown
+(`axios[key]`, but not a direct call such as `axios[method]('/x')`) may be `defaults` as well. A key whose initializer cannot
+be read is judged by its type (`const key: 'defaults' = JSON.parse(…)`), and a receiver widened to a string index type
+(`const bag: Record<string, any> = axios; bag[key]`) may hand out `defaults` under any such key (a dictionary of
+primitives such as `Record<string, string>` cannot, so a lookup in one does not count). An annotation or assertion written over an
+`any` value is not checked by the compiler, so `const key: 'get' = JSON.parse(…)` is an unknown key, while
+`declare const key: 'get'` and a typed initializer are trusted. A `method` given to `axios.create()` is an instance default too, so
+`api.defaults.method = 'post'` makes `api('/users')` `methodDynamic` as well. `axios(arg)`/`axios.request(arg)` whose argument is not proven to be a
+string URL may carry a config object, so its method is `methodDynamic`; an options object with
+`__proto__: value` may inherit `method`, so it is unknown too. A function declaration that is
+reassigned (`request = other`) is not followed as a wrapper, and `require('axios')` is a package
+import only where `require` is not a parameter, loop variable or local declaration
+(`const require = createRequire(…)` counts as the loader only when `createRequire` comes from
+`module`/`node:module`; a `var require` in a function body does not shadow `require` in that function's
+parameter default expressions, which are evaluated in their own scope). Wrappers with additional
+statements, rewritten/default/rest arguments, class methods, URL/Request
+objects, computed method access, runtime configuration, ky prefix+baseUrl combinations and global
+fetch replacement are outside the proven scope. The coverage limitation remains even for zero calls.
+Skipped project sources, an unparsed `tsconfig.json`/`jsconfig.json` (default compiler options, so path
+aliases may not resolve), config `include`/`files` entries outside the project or naming paths in skipped directories or
+through symlinks (not used as compiler root files, the same walk policy as
+[`tsograph graph`](#tsograph-graph-tsograph-reach-tsograph-impact)), and compiler inputs over 4 MiB are also reported under
+`route-call-coverage:`, with the same cause wording as `tsograph graph`. A source (or declaration and package input) that nests
+syntax more than 400 levels deep or overflows the parser's call stack is left out of the compiler program
+on its own and counted there too, so one generated or minified file no longer fails the whole run
+([syntax depth](#tsograph-schema)).
+The libraries are development-only dependencies for the oracle; the CLI does not execute analyzed code.
+
+Configuration mutation analysis is budgeted per site, not per project: each escape site (an unknown
+call's arguments and receiver, a `new` expression, or a tagged template) and each indexing site gets
+20,000 steps, visited states are shared across sites, each phase is capped at 8 steps per analyzed source
+character, and a wrapper call is rechecked for at most 200 rounds, so unrelated files do not change the
+result. A site over its budget cannot be narrowed to what it might change, so `route-call-coverage:`
+reports the mutation analysis as incomplete and every axios/ky client and request configuration stays dynamic.
+
+Primitive-valued unrelated class stores do not taint HTTP clients. Known receiver/configuration aliases
+remain scoped to the affected symbols; an unbound object source or exhausted provenance budget still
+keeps the whole analysis incomplete. Mutation limitations carry a cause count and bounded relative
+positions, and syntax limitations identify affected files. These are static, type-based observations.
+Class field mutation is tracked per declaration, so changing one instance can conservatively make calls through
+another instance of the same class field dynamic; this does not prove that the other instance changed.
+
+</details>
+
+A transport that tsograph cannot see through can be declared with `--client-model`; see [typed client models](docs/CLIENT-MODELS.md).
+
+<details>
+<summary>Client models and the paths of <code>--client-model</code> / <code>--tsconfig</code></summary>
+
+Opaque injected transports can use `--client-model client-model.json` to declare an exact source
+type/class, method, HTTP verb, path argument and base prefix. This matches declaration identity rather
+than a global name or method shape. Unknown leading URL values and `{{NAME}}` build placeholders keep
+recovered paths dynamic. When the mutation analysis is incomplete, model calls stay as dynamic facts
+(`channel: null`, `pathAnchor: "base"`) with the model's method and `service` instead of disappearing.
+Escaped or modified modeled receivers also retain their known call locations as dynamic candidates;
+the model's method is declared evidence, not proof that a replacement method performs HTTP.
+Only an omitted model `base` defaults to `""`; invalid values retain input errors with JSON pointers.
+See [typed client models](docs/CLIENT-MODELS.md).
+
+`--client-model` and `--tsconfig` (the compiler config of the client program) take regular files whose real path is
+inside `--project`: a relative path resolves against `--project`, and an absolute path is accepted when it is inside.
+A file outside `--project`, directly or through a symlink, is a usage error (`64`), as in `openapi`, `navigation`, and
+`graph`/`reach`/`impact`; a missing or unreadable file, or a config over 1 MiB, exits `2`.
+
+</details>
+
 ## `tsograph schema`
 
 ```sh
@@ -689,6 +775,9 @@ bridge-facts v1 document to stdout: `platform: "js"`, `target: "persistence"` (o
 there are no facts), one `relation-use` fact per observed relation or column reference. isthmus
 joins it with a `platform: "sql"` document (schemagraph `facts --document <catalog>`) under the
 persistence rules of `docs/GRAPH-EXCHANGE.md`.
+
+<details>
+<summary>Options, exit codes, walk policy, memory, and syntax depth</summary>
 
 - `--project` (required): the join root. `project` is its POSIX realpath and every
   `location.path` is relative to it. Symbolic links are never followed to collect sources; module
@@ -722,6 +811,8 @@ persistence rules of `docs/GRAPH-EXCHANGE.md`.
   The limit sits well below the depth where TypeScript's binder overflowed (640 levels for `||`
   chains, measured on Node 22); public npm sources reach at most about 220.
 
+</details>
+
 ### Facts
 
 | Source | `channel` | `method` | `location` | `symbol.qualifiedName` |
@@ -734,6 +825,9 @@ persistence rules of `docs/GRAPH-EXCHANGE.md`.
 | Raw SQL (`$queryRaw`, `$executeRaw`, `Prisma.sql`, `…Unsafe`, TypedSQL, uppercase literals) | relation as written | — | the SQL literal (TypedSQL: the keyword) | enclosing declaration |
 | Drizzle table / TypeORM entity / Sequelize model declaration | resolved table name | — and resolved columns | table name, class, or model name; column key | `table` / `table.key` (`Entity`, `Model.attribute`) |
 | ORM and driver queries (builders, repositories, model methods, driver SQL) | resolved table name | column when read | table argument, method name, or SQL argument | enclosing declaration |
+
+<details>
+<summary>Channel spelling, symbol format, and declaration ids</summary>
 
 Channels are written as the code or mapping names them: `schema.table` when qualified
 (`@@schema`, `FROM s.t`), otherwise unqualified — tsograph never guesses a default schema such as
@@ -767,6 +861,8 @@ source file as the path (`src/db/schema.ts#model:users`, `src/entities/user.ts#m
 They are declaration-side facts, so no traversal ever reaches them; isthmus `trace` reads an id
 that is absent from every traversal as unreached, not as a missing symbol.
 
+</details>
+
 ### Prisma schema location (Prisma 7.8.0 CLI rules)
 
 For the project root, every directory with a `prisma.config.*` file, and every package whose
@@ -779,6 +875,9 @@ For the project root, every directory with a `prisma.config.*` file, and every p
 2. Without `schema`: `<base>/schema.prisma`, then `<base>/prisma/schema.prisma` (one file).
 3. `package.json` `"prisma": { "schema" }` is honored only when the installed Prisma is 6.x or
    older; Prisma 7 no longer reads it.
+
+<details>
+<summary>Unresolved configs, separate schema roots, and same-named models in several packages</summary>
 
 A non-literal config value (`path.join(...)`, environment variables) is not guessed:
 `unresolved-prisma-config:`. The same holds for a config passed through any call other than
@@ -839,11 +938,16 @@ schema could not be read, that package's uses are still emitted as `dynamic` (wi
 name as well (`require('./bridge.js')` with `bridge.js` and `bridge.ts` side by side): which of the two runs depends on
 how the project is run.
 
+</details>
+
 ### Prisma naming rules
 
 Verified against Prisma's source for the pinned versions (prisma-engines at the commit pinned by
 `@prisma/internals@7.8.0`, `@prisma/client-generator-ts@7.8.0`, `@prisma/client-common@7.8.0`,
-`@prisma/orm-family-sql@8.0.0-rc.1`–`rc.12`):
+`@prisma/orm-family-sql@8.0.0-rc.1`–`rc.12`).
+
+<details>
+<summary>Table, column, and relation naming, and version selection</summary>
 
 - **Table**: the `@@map` value, else the model name unchanged
   (`psl/parser-database/src/walkers/model.rs` `database_name()`). `@prisma/orm-family-sql`
@@ -877,10 +981,15 @@ specifiers are reduced to a category such as `<git specifier>` so credentials an
 not copied, and at most 10 entries are listed. Prisma 8 contract files and its client API are not scanned
 (`prisma-8-surface-unscanned:`).
 
+</details>
+
 ### Prisma Client usage
 
 A receiver is a client only when its provenance is proven syntactically; no type checker runs
-and nothing is executed:
+and nothing is executed.
+
+<details>
+<summary>Recognized clients, column facts, and relation fields</summary>
 
 - `new PrismaClient(...)` where `PrismaClient` comes from `@prisma/client` (also `/edge`,
   `/wasm`, …), `.prisma/client`, or a generator `output` directory (resolved relative to the
@@ -924,12 +1033,17 @@ unproven. In a relation filter `false` and `null` are comparisons, so `{ profile
 related table when that table holds the foreign key. The
 fluent API (`findUnique(…).posts()`) is not read.
 
+</details>
+
 ### SQL text
 
 SQL is read with the family's shared lexical extractor (a port of dartograph
 `sql_relations.dart` / cartograph `SqlRelations.swift`, checked against the same vectors), so SQL
 covered by those vectors yields the same relations in every producer. tsograph also has rules that
-are not in the shared vectors yet, so other producers may differ on them:
+are not in the shared vectors yet, so other producers may differ on them.
+
+<details>
+<summary>Statements read, interpolation, and names that are not relation uses</summary>
 
 - `UPDATE` inside a CTE body or after the CTE list, the first table of a parenthesized join
   (`FROM (a JOIN b …)`), quoted aliases, `COPY t`, `STRAIGHT_JOIN`, and `UPDATE [LOW_PRIORITY] [IGNORE] t`
@@ -969,10 +1083,15 @@ None of these counts as an unresolved operand, so a bind placeholder there
 (`IS DISTINCT FROM ${value}` in `$queryRaw`) adds no dynamic fact. Keyword case does not matter for
 these rules, even in strict mode.
 
+</details>
+
 ### Node ORMs and SQL drivers
 
 Naming rules, sources, and the naming oracle are documented in Korean in
-[docs/PERSISTENCE.md](docs/PERSISTENCE.md). Summary:
+[docs/PERSISTENCE.md](docs/PERSISTENCE.md).
+
+<details>
+<summary>Resolution and per-library rules</summary>
 
 - **Resolution.** A TypeScript Program over the project's own sources only (no lib, no
   `node_modules`, project-local module resolution) is used for symbol resolution; nothing is
@@ -1017,6 +1136,8 @@ Every rule is checked by `experiments/orm-naming-oracle`, which runs the real li
 synthetic fixtures (drizzle-kit DDL on sql.js, TypeORM `sqljs` synchronize, Sequelize on pg-mem,
 knex `toSQL()`) and records the names; `src/schema/orm/oracle.test.ts` compares them offline
 (100% agreement at recording time).
+
+</details>
 
 ### Outside the supported surface
 
@@ -1067,8 +1188,8 @@ let `isthmus trace` follow a route to its tables and their database dependents
 
 ```sh
 tsograph graph  --project <root> [--tsconfig <file>] [--workspace <root>] [--generated-at <timestamp>] [--format json|ndjson]
-tsograph reach  (--project <root> [--tsconfig <file>] [--workspace <root>] | --graph-file <snapshot.json>) [--max-depth <n>] [--max-reached <n>] [--dispatch direct|bound|candidates] [--entry-points] [--generated-at <timestamp>] [--format json] <id>...
-tsograph impact (--project <root> [--tsconfig <file>] [--workspace <root>] | --graph-file <snapshot.json>) [--max-depth <n>] [--max-reached <n>] [--dispatch direct|bound|candidates] [--entry-points] [--generated-at <timestamp>] [--format json] <id>...
+tsograph reach  (--project <root> [--tsconfig <file>] [--workspace <root>] | --graph-file <snapshot.json>) [--max-depth <n>] [--max-reached <n>] [--dispatch direct|bound|candidates] [--entry-points] [--generated-at <timestamp>] [--format json|agent] <id>...
+tsograph impact (--project <root> [--tsconfig <file>] [--workspace <root>] | --graph-file <snapshot.json>) [--max-depth <n>] [--max-reached <n>] [--dispatch direct|bound|candidates] [--entry-points] [--generated-at <timestamp>] [--format json|agent] <id>...
 ```
 
 Builds the project's TypeScript/JavaScript call graph with the TypeScript compiler API (a
@@ -1077,6 +1198,23 @@ defaults; `allowJs` is always on). The analyzed code is never executed and no di
 computed. Without a readable config, automatic type roots (`node_modules/@types`) are looked up from the
 project root and its ancestors, as if the config sat at the root, so the result does not depend on the
 working directory; the Node backend, client, and navigation programs behave the same way.
+
+- `graph` writes a `tsograph-graph` v1 snapshot (tsograph's own format, not an isthmus input):
+  `nodes` (`id`, `kind`, `location`, optional `entries`, optional `unresolvedCalls`), `edges`
+  (`from`, `to`, `kinds`, `evidence`), `statistics`, `limitations`, `limitationsByMode` (the exact limitations
+  of each `--dispatch` mode: `direct`, `bound`, `candidates`), `graphRevision`, and `revision` when readable. The snapshot represents every edge tier (see [Interface dispatch](#interface-dispatch-bound-and-candidate-edges)):
+  a pair of symbols has at most one edge per evidence tier, and a weaker edge is omitted when stronger
+  edges between the same pair already carry all of its kinds, because it cannot change any traversal
+  in any mode. Node `unresolvedCalls` holds exact counts (not capped).
+- `reach` writes the symbols reachable from the root ids (`direction: "dependencies"`), and
+  `impact` the symbols that reach them (`direction: "dependents"`), as isthmus
+  [`language-traversal` v1](https://github.com/ictechgy/isthmus/blob/main/docs/LANGUAGE-TRAVERSAL.md).
+- Ids are [symbol ids](#symbol-ids): the same strings as `symbol.usr` in `tsograph routes` and
+  `tsograph schema` output. Duplicate ids are kept once, in first-seen order (that order defines
+  `reached[].roots` indices).
+
+<details>
+<summary>Compiler config, <code>--workspace</code>, and which files are read</summary>
 
 `--tsconfig` selects a JSON compiler config file inside `--project` (a relative path resolves against `--project`; an
 absolute path is accepted when its real path is inside), using the directory of the given path for relative options;
@@ -1099,6 +1237,11 @@ directories or through a symlink is not used either and is counted there too; gl
 the walk. Files in both places still load when project sources import or reference them. The root `package.json`
 and `vercel.json` are read only as regular, non-symlink files within 1 MiB; a symlink, FIFO, device, or permission
 failure there is never followed or waited on and counts as unreadable (`bound-dispatch:`, `entry-points:`). Unsupported or incomplete static PnP dependency inputs are reported explicitly; the CLI never executes `.pnp.cjs`.
+
+</details>
+
+<details>
+<summary>Snapshots, NDJSON, and size limits</summary>
 
 The CLI streams graph JSON without a whole-document string; `--format ndjson` emits a
 `tsograph-graph-ndjson` v1 header followed by one `node` or `edge` record per line. The graph and
@@ -1123,19 +1266,11 @@ the `#` right after the node's `location.path`, so a path that itself contains `
 with a longer id, or with a source path holding a backslash or a control character, is not written: `graph` exits `2`
 with a message that does not quote the name.
 
-- `graph` writes a `tsograph-graph` v1 snapshot (tsograph's own format, not an isthmus input):
-  `nodes` (`id`, `kind`, `location`, optional `entries`, optional `unresolvedCalls`), `edges`
-  (`from`, `to`, `kinds`, `evidence`), `statistics`, `limitations`, `limitationsByMode` (the exact limitations
-  of each `--dispatch` mode: `direct`, `bound`, `candidates`), `graphRevision`, and `revision` when readable. The snapshot represents every edge tier (see [Interface dispatch](#interface-dispatch-bound-and-candidate-edges)):
-  a pair of symbols has at most one edge per evidence tier, and a weaker edge is omitted when stronger
-  edges between the same pair already carry all of its kinds, because it cannot change any traversal
-  in any mode. Node `unresolvedCalls` holds exact counts (not capped).
-- `reach` writes the symbols reachable from the root ids (`direction: "dependencies"`), and
-  `impact` the symbols that reach them (`direction: "dependents"`), as isthmus
-  [`language-traversal` v1](https://github.com/ictechgy/isthmus/blob/main/docs/LANGUAGE-TRAVERSAL.md).
-- Ids are [symbol ids](#symbol-ids): the same strings as `symbol.usr` in `tsograph routes` and
-  `tsograph schema` output. Duplicate ids are kept once, in first-seen order (that order defines
-  `reached[].roots` indices).
+</details>
+
+<details>
+<summary>Root ids that are not graph nodes, and exit codes</summary>
+
 - **Roots that are not graph nodes** follow the contract's `root-not-found` rule, like cartograph and
   kartograph: the document is still written for the other roots; each such id stays in `roots` in
   its requested position, with its text as `id` and **no `symbol`** (isthmus `trace` links only roots
@@ -1155,11 +1290,44 @@ with a message that does not quote the name.
   `graph`/`reach`/`impact`, and `navigation` that names the cause and asks to exclude or split such
   files; no partial document is written.
 
+</details>
+
+### Compact output for agents (`--format agent`)
+
+`reach` and `impact` accept `--format agent`, which prints the same traversal as text, one line per symbol. `--format json` stays the default and is the only form isthmus reads.
+
+```sh
+tsograph impact --project fixtures/graph/next-prisma --format agent 'src/lib/jobs.ts#listJobs'
+```
+
+```text
+[IMPACT] listJobs | reached:5 | depth:2 | dispatch:bound
+  d1 src/app/api/jobs/route.ts:8 GET [direct] | export async function GET() {
+  d1 src/components/job-list.tsx:3 JobList [direct] | export async function JobList() {
+  d1 src/lib/index.ts:1 listJobs [direct] | export { listJobs, createJob as addJob } from './jobs';
+  d1 src/lib/jobs.ts:18 countJobs [direct] | export default async function countJobs() {
+  d2 src/app/jobs/page.tsx:4 JobsPage [direct] | export default async function JobsPage() {
+unknown: 6 repo-wide limitation(s) (see --format json)
+```
+
+| Line | Content |
+|---|---|
+| Header | `[IMPACT]` or `[REACH]`, the root names (the first two, then `+N`), `reached:` the number of reached symbols, `depth:` the deepest one, `dispatch:` the mode, and `truncated:` with its reasons when the traversal is truncated |
+| `d<depth> <path>:<line> <name> [<evidence>] \| <source line>` | One reached symbol, in the order of the JSON document (depth, then id). The source line is trimmed to 72 characters and read from `--project`; with `--graph-file` there is no source line |
+| `... +N more (re-run with --format json for full list)` | Printed after 20 symbol lines. The header still gives the full count |
+| `not-found: <ids>` | Root ids that are not graph nodes (the first five). The command still exits `64`, as with JSON |
+| `unknown: N repo-wide limitation(s) (see --format json)` | The number of `limitations` in the document. Their text is only in the JSON output |
+
+For this fixture the text is 559 bytes and the JSON document 4,068 bytes. The text leaves out `via`, `roots`, `relationships`, `unresolvedCalls`, and the limitation sentences, so use `--format json` when you need the path to a symbol or the reason behind a gap.
+
 ### Nodes and edges
 
 Nodes are only the project's own source files (the same walk as `tsograph schema`, minus Prisma
 generator output, plus every route file). Declarations in `node_modules`, TypeScript lib files, and
 generated clients are never nodes; calls into them are counted as external.
+
+<details>
+<summary>Node kinds, edge kinds, and how calls are resolved</summary>
 
 | Node kind | What |
 |---|---|
@@ -1205,6 +1373,8 @@ Nothing is guessed:
   untyped packages) are external and counted under `missing-dependencies:`.
 - Module scopes are not linked from importers (import-time side effects stay on the `<module>` node).
 
+</details>
+
 ### Interface dispatch (bound and candidate edges)
 
 Every edge carries an `evidence` tier. The tiers nest: the `direct` graph ⊂ the `bound` graph ⊂ the
@@ -1215,6 +1385,9 @@ Every edge carries an `evidence` tier. The tiers nest: the `direct` graph ⊂ th
 | `direct` | The target is proven by checker symbols (or by the receiver's fixed initializer, above). |
 | `bound` | A call through an interface-typed or structurally typed receiver (`this.deps.store.findItem()`, `repository.save()`), or a closed callable value (`invoke(callback)`, `make()()`), where **every observed receiver/callable value** within the scanned project resolves to a project implementation or callable declaration with a body. One `bound` edge per distinct target, unless a stronger edge between the same pair already covers it (see the snapshot rule). |
 | `candidate` | The flows could not all be proven, so the call is linked to every project class or object that could implement it: classes that declare `implements` for the receiver's interface (directly, through a base class, or through an extending interface), and classes and object literals whose type is assignable to the receiver type (`TypeChecker.isTypeAssignableTo`, public in the pinned TypeScript 5.9.3; a type-parameter receiver uses its constraint). An over-approximation. |
+
+<details>
+<summary>How <code>bound</code> values are proven</summary>
 
 How `bound` values are found (whole program, context- and path-insensitive): `new C(...)`, object
 literals, `this` (the enclosing class and its project subclasses), variable initializers plus every
@@ -1419,6 +1592,11 @@ shadows or augmentations, mutable/property aliases, injected callback parameters
 calls, open programs, opaque imports, namespace value escapes, and observed SDK writes keep the call unresolved. This model
 does not execute the SDK or make network requests.
 
+</details>
+
+<details>
+<summary>What <code>bound</code> guarantees, its assumptions and budgets, and <code>unresolvedCalls</code></summary>
+
 What `bound` guarantees, and what it does not:
 
 - **Guarantees**, under the assumptions below: no implementation that can run at the call site is
@@ -1547,6 +1725,8 @@ templates, decorators, JSX) that have no edge or only a partial set of targets u
 external, not unresolved. Callback invocations through parameters are counted even though the
 caller's `callback` edge covers the reach.
 
+</details>
+
 ### Entry points
 
 | `entries` | Source |
@@ -1558,6 +1738,9 @@ caller's `callback` edge covers the reach.
 | `metadata-route` | default export of `sitemap`, `robots`, `manifest`, icon and Open Graph image files |
 | `middleware` | `proxy`/`middleware`/default export of `proxy.<ext>`/`middleware.<ext>` |
 | `instrumentation` | `register`/`onRequestError` of `instrumentation.<ext>` |
+
+<details>
+<summary>Non-HTTP entries, kinds that are not marked, and <code>--entry-points</code></summary>
 
 Only `route-handler` entries are reachable through the isthmus http join. `reach`/`impact`
 documents count the other entry kinds among their roots and reached symbols under
@@ -1576,7 +1759,14 @@ alongside API impact for relation, symbol, and file selections. Page marks inclu
 files and do not prove that a component is an RSC. The option is off by default to preserve output
 compatibility; released isthmus-cli 0.11.0 rejects `symbol.entries`, so upgrade the consumer first.
 
+</details>
+
 ### language-traversal output
+
+`reach` and `impact` write one isthmus `language-traversal` v1 document. `--format agent` prints the same document as text.
+
+<details>
+<summary>Fields of the document</summary>
 
 - `dispatch`: the mode used (`--dispatch`, default `bound`). `direct` follows `direct` edges only (the
   behavior before dispatch), `bound` follows `direct` and `bound`, `candidates` follows all edges.
@@ -1640,6 +1830,11 @@ compatibility; released isthmus-cli 0.11.0 rejects `symbol.entries`, so upgrade 
   dispatch lines.
 - `--generated-at` fixes `generatedAt` for byte-identical output.
 
+</details>
+
+<details>
+<summary>Examples: reach from a route, and interface dispatch</summary>
+
 Example (synthetic `fixtures/graph/next-prisma`, trimmed):
 
 ```sh
@@ -1681,9 +1876,8 @@ tsograph reach --project fixtures/graph/next-prisma --generated-at 2026-09-27T00
 Joined with the relation-use facts of `tsograph schema` (`symbol.usr` ∈ reach set ∪ {handler}),
 `POST /api/jobs` touches `jobs` and `AuditLog`. The same documents pass the isthmus
 `language-traversal` parser and `isthmus trace` (route selection with a `forward` analysis, symbol
-selection with a `reverse` analysis) on the `feature/trace-language-traversal` consumer; documents
-with `dispatch`, `evidence`, and `unresolvedCalls` pass the parser on the `feature/trace-evidence-tiers`
-consumer. Both consumers shipped in isthmus-cli 0.10.0.
+selection with a `reverse` analysis), including documents with `dispatch`, `evidence`, and
+`unresolvedCalls`. isthmus-cli 0.10.0 or newer reads them.
 
 Dispatch example (synthetic `fixtures/graph/di-dispatch`, trimmed): `GET /api/items` calls
 `primaryHandler.get()`, whose `this.deps.store.findItem()` goes through the `ItemStore` interface.
@@ -1712,7 +1906,14 @@ With `--dispatch direct` the store methods are not reached; with `--dispatch can
 reaches both stores and `SqlClient.query` becomes `"candidate"` (PATCH reaches it only through a
 candidate edge).
 
+</details>
+
 ### Graph limitation prefixes
+
+Every gap the graph could not close is counted under one of these prefixes. Limitations carry counts only, never source text or absolute paths.
+
+<details>
+<summary>The prefixes and what each one means for coverage</summary>
 
 `unresolved-calls:`, `partial-dispatch:`, `bound-dispatch:`, `candidate-dispatch:`, `dispatch-budget:`,
 `overridden-methods:`, `missing-dependencies:`,
@@ -1728,6 +1929,24 @@ A source, declaration, or package input that nests syntax more than 400 levels d
 Counts only; no source text or absolute paths.
 `entry-points:` also carries the cause and count of Node registrations that `routes` found but could not
 emit as facts; their handlers have no `route-handler` mark.
+
+</details>
+
+## `tsograph navigation`
+
+```sh
+tsograph navigation --project <root> --router-model <file> [--tsconfig <file>] [--generated-at <timestamp>] [--format json]
+```
+
+Reads an explicit router-models v1 JSON file and statically extracts `navigation-facts` v1 screen-route records: which screen a URL pattern opens, with exact project graph ids. A route whose factory or screen does not resolve to an exact project declaration stays a dynamic fact with a counted limitation. The model format, lazy screens, and wildcard limits are in [navigation models](docs/NAVIGATION.md) (Korean).
+
+## Analyze an actual change
+
+```sh
+tsograph change-impact --project . --base HEAD~1 --head HEAD
+```
+
+Compares two commits; without `--head` it compares the base with working-tree edits. The before and after graphs are frozen separately, so deleted callers are kept and edges from the two revisions are never mixed. The report carries content digests, file-level seed reasons, witnesses, unmapped files, and limits. The result is a list of review candidates and is always incomplete: it does not predict failures and is not permission to skip tests. The existing `impact <id>` mode is unchanged. It needs Git 2.45 or newer; see [change analysis](docs/CHANGE-IMPACT.md) for scope and budgets.
 
 ## Symbol ids
 
@@ -1745,6 +1964,10 @@ facts, and `symbol.usr` on relation-use facts, so isthmus can chain them by exac
 - Code outside every named declaration (top-level statements, members with computed names, and
   callbacks inside them) belongs to the module scope `<path>#<module>`.
 - An inline callback has its own id: see [inline callback ids](#inline-callback-ids).
+
+<details>
+<summary>More id rules: string-literal names, default exports, export nodes, merged declarations, declaration-side ids</summary>
+
 - A member named by a string literal keeps its text, except that the characters the exchange contract forbids in an
   identifier are written as escapes: a control character, U+2028, U+2029, or a lone surrogate becomes `\uxxxx`
   (four lowercase hex digits), and a backslash becomes `\\`, so `'a\nb'() {}` in `Api` is `#Api.a\u000ab` and two
@@ -1764,6 +1987,8 @@ facts, and `symbol.usr` on relation-use facts, so isthmus can chain them by exac
   [Facts](#facts)); these are never graph nodes. Node ORM declarations (Drizzle tables, TypeORM
   entities, Sequelize models) reuse `#model:`.
 
+</details>
+
 ### Inline callback ids
 
 Arrow functions and function expressions passed directly as a call or `new` argument (parentheses,
@@ -1772,6 +1997,9 @@ Arrow functions and function expressions passed directly as a call or `new` argu
 ```text
 <id of the scope the callback expression sits in>.<callee>(<keys>)[~<n>]
 ```
+
+<details>
+<summary>Scope, anchor call, callee, keys, collisions, stability, and what is not covered</summary>
 
 - **Scope.** The callback's own position decides the prefix, not the code inside it: a callback at
   module level is under `<path>#<module>`, one inside `listJobs` under `#listJobs`, one inside another
@@ -1806,6 +2034,133 @@ Arrow functions and function expressions passed directly as a call or `new` argu
   properties (`{ handler: async () => … }` is `…handler`), variable initializers, JSX attribute values
   and immediately invoked functions (transparent).
 
+</details>
+
+## Project scope, compiler configs, and output limits
+
+These rules are shared by `graph`/`reach`/`impact`, `routes`, `navigation`, and `schema`.
+
+- **Nothing is executed.** Analyzed code, config files, PnP loaders, factories, and lazy loaders are read, never
+  run, and the network is not used.
+- **Exit codes.** `0` success (zero facts is still success, not proof of completeness), `2` input or output failure,
+  `64` usage error. `1` is reserved.
+- **Entry files.** `files`/`include`/`exclude` in `tsconfig.json`/`jsconfig.json` select entry files; an imported file
+  can still join the analysis. Each source uses its nearest or explicitly referenced config
+  ([configuration scope](docs/CONFIG-SCOPE.md)).
+- **Skipped while walking.** `node_modules`, `dist`, `build`, `out`, `coverage`, dot-directories, Prisma generator output
+  directories, and symlinks.
+  `--respect-gitignore` also applies project-local `.gitignore` rules (off by default;
+  [selection semantics and budgets](docs/GITIGNORE.md)).
+- **Yarn PnP** metadata is read statically ([static PnP scope and limits](docs/STATIC-PNP.md)).
+- **One bad file does not fail the run.** A source over 4 MiB, or one that nests syntax more than 400 levels deep, is
+  left out on its own and counted in `limitations`.
+- **Output limits.** A bridge-facts document holds at most 100,000 facts and 16 Mi characters. Past either limit the
+  command fails instead of writing a partial document.
+
+<details>
+<summary>JSON layout and oversized output</summary>
+
+JSON output keeps sorted keys and readable indentation. If only the indentation exceeds the
+16 Mi character exchange limit, the same complete document is emitted as compact JSON. Fact and
+data limits stay unchanged; a compact document that still exceeds the limit fails without a partial
+document. An analysis that still exceeds the call stack after deeply nested files are left out is
+reported with that cause, not as oversized output. Large traversals can use `--max-depth`
+and `--max-reached` to return explicit truncation.
+
+</details>
+
+<details>
+<summary>Entry files, owner configs, and packages whose types point at build output</summary>
+
+For graph, Next/Node/client routes, navigation and persistence, `files`/`include`/`exclude` select entry files.
+Imported dependencies can still enter the analyzed closure even when excluded as entries. Imports use
+the nearest or explicitly referenced owner configuration: two apps with `baseUrl: "./src"` resolve their
+own aliases, including aliases inside an imported package. Compatible type-checking options share a
+Program; incompatible options use independent Programs and cross-context imports remain unresolved.
+Emit-only options (`rootDir`, `outDir`, `declarationDir`, `composite`, source-map and comment options) do not
+separate Programs. A workspace package whose `exports`/`types` points at build output inside the project
+(`packages/lib/dist/index.d.ts`) is followed back to its scanned source when a declaration map, the emitting
+config's `declarationDir`/`outDir` and `rootDir` (the config directory for `composite`, otherwise the common source
+directory), or a same-name JavaScript implementation next to a hand-written declaration identifies exactly one
+source. Otherwise calls through it stay external and `graph-config: declaration-outputs:` counts the imports.
+The count includes imports made by files the scan does not analyze as sources (one build-output declaration
+importing another, or unscanned build-output JavaScript); when there are any, the sentence says how many (`N of them
+are made by files that are not analyzed as sources either …, so no calls are taken from those files`; the same sentence
+in `routes --role server` says `route registrations`, in `--role client` `requests`, and in `navigation` `screen registrations`),
+because nothing is extracted from those files. Its `files:` list (at most 10 paths, in path order) is chosen from the declarations that scanned sources
+import before the ones reached only from other build output.
+The `outDir`/`rootDir` mapping is inferred from layout alone, so for a TypeScript source it links only when every
+name the declaration exports (values and types, `default`, `export =`, and names pulled in through `export *`) is
+also exported by that source. When a name is missing or the declaration file itself cannot be read (unreadable or
+too deeply nested), the import is not linked, is not
+redirected to the same-name `.js` beside the declaration (that file is the output root's build output), and is
+counted under `graph-config: declaration-outputs:` (`N of them reach a source through declarationDir/outDir and
+rootDir that does not export every name …`). A bundler that overwrites the config's `outDir` with differently laid-out
+`.d.ts` files is therefore reported instead of producing a wrong `direct` edge. `export *` is followed only inside the
+project, up to 1,024 files per table. A target it does not follow (under `node_modules` or outside the project, which
+is never read; unresolved; unreadable; JavaScript; or beyond the file budget) matches when the source has the same
+specifier at the same relative position, because tsc copies specifiers verbatim and does not copy hand-written
+`src/*.d.ts` into `outDir`; an external target also matches when the source re-exports the same resolved file, and an
+absolute specifier is compared as written. When the source itself has a path `export *` whose names it could not
+read (an unresolved relative or absolute specifier, such as a generated source missing from the checkout while its
+declaration remains; an in-project target that resolves but cannot be read, such as a generated source over the 4 MiB
+read limit next to a smaller declaration; a JavaScript target; or a target beyond the budget), only these positions are
+compared and names are not, because the declaration side may have read names the source side could not. One such
+re-export turns off name comparison for the whole declaration, including names it declares directly. An unresolved
+bare specifier (`export * from "not-installed-dep"`) does not turn it off: the declaration side resolves it with the
+same options in the same package and cannot read it either, so the result does not depend on install state. When the
+source's closure contains a JavaScript module (a CommonJS source, or JavaScript re-exported through `export *`), tsc
+derives the names with the checker, so names are not compared and the link is kept as before. Remaining pass cases:
+a different source that exports every declared name, a declaration without export names (`export {}` or only
+`declare global`), a type-only name covered by a same-named value (kinds are not distinguished), an overwritten
+declaration whose mapped source is JavaScript, and one whose source has such an unread path `export *` (when the
+positions match). Declaration maps (the emitter's record of the source) and same-name
+JavaScript siblings of hand-written declarations (TypeScript's own `x.d.ts`/`x.js` pairing) are not name-checked, so
+a stale `.d.ts.map` left beside an overwritten declaration is still trusted. A config that imports a mismatched
+declaration also reads a declaration outside its owned files for context sharing, so it may get its own type-checking
+context; imports across that boundary are counted under `config-context-boundary:`.
+Ambiguous/missing ownership remains incomplete. See [configuration scope](docs/CONFIG-SCOPE.md) for bounds.
+
+</details>
+
+<details>
+<summary>Large projects: ownership contexts and bounded analysis</summary>
+
+Ownership contexts run sequentially; their total count no longer disables all semantic calls. Large schedules
+use fresh TypeScript ASTs with `ParseForTypeErrors`: JavaScript JSDoc types and type-error-relevant TypeScript
+documentation are retained, while documentation-only TypeScript JSDoc tag ASTs are omitted. The ordinary Program
+API retains its default documentation behavior. File flow indexes stream into whole/production views without
+retaining every intermediate map; independent effect witnesses and explicit incomplete coverage are preserved.
+If the independent effect manifest exhausts its existing aggregate visit/record quota, affected contexts use a bounded function-binding
+pass. A complete AST write census is a conservative refusal filter; only checker-selected, non-reassigned ESM function
+declarations are linked. Member/constructor/indirect/reference/export-alias/flow-dispatch relationships remain unresolved.
+The graph includes `analysis-partial: bounded-function-bindings` and a stderr warning. Smaller uncapped contexts retain
+full analysis; a per-file cap alone does not disable their existing local proofs. No source files or roots are removed.
+Exit 0 confirms storage, not complete semantic coverage.
+
+</details>
+
+<details>
+<summary>Yarn PnP, <code>.gitignore</code>, Next.js convention entries, and shared navigation route arrays</summary>
+
+PnP loaders are excluded from source entries and never executed. Compiler-backed graph, Node/client routes and navigation can read bounded static `.pnp.data.json` or a constant `RAW_RUNTIME_STATE` literal and ZIP-contained declarations. See [static PnP scope and limits](docs/STATIC-PNP.md); unsupported metadata remains explicitly unresolved. In a PnP scope, different owner configs retain separate global/type universes even when their compiler options match. Project-local `.gitignore` entry selection is available with `--respect-gitignore` (default off); see [selection semantics and budgets](docs/GITIGNORE.md).
+See [navigation models](docs/NAVIGATION.md) for explicit lazy screen evidence and wildcard limits.
+
+Next convention declarations and graph convention entries use this same entry scope. An imported
+excluded page/route can remain a graph dependency without becoming a convention entry. Omitted
+conventions are counted in limitations; this does not establish that those routes are absent at runtime.
+Navigation recovers path/screen candidates through owned imports, re-exports and const aliases of
+shared route arrays, but keeps them dynamic because omitted sources and external consumers may mutate
+them. Observed writes or unknown escapes retain unknown dynamic facts. Only a zero-argument owned
+factory with a single fresh literal array return and no evaluated calls/effects can supply static
+construction evidence. Shared returns, effectful/recursive factories and `Object.freeze` are not proof
+of immutability. Factory children must be nested literal arrays: shared child aliases remain unknown
+because earlier factory results may expose them to mutation. Entry identity respects filesystem casing;
+distinct files on case-sensitive systems remain distinct. No factory, PnP loader or lazy loader is executed;
+exchange fields and versions stay unchanged.
+
+</details>
+
 ## Development
 
 ```sh
@@ -1813,6 +2168,9 @@ npm ci
 npm run verify   # typecheck, tests with a 90% line/branch/function gate, clean build, CLI contract
 node --test src/openapi/path-template.test.ts   # focused run
 ```
+
+<details>
+<summary>What the conformance and oracle tests pin</summary>
 
 `src/exchange/http-limitation-scope.test.ts` checks every vendored vector file against
 `conformance/SHA256SUMS`, runs the `scope.validate` cases of `conformance/http-limitation-scope.json`
@@ -1839,14 +2197,7 @@ vector `conformance/http-template.json` when one is available (`TSOGRAPH_CONFORM
 `./conformance/`, or a sibling `../isthmus/conformance/`). If none is found, it is skipped
 with a message.
 
-## Analyze an actual change
-
-Use `tsograph change-impact --project . --base HEAD~1 --head HEAD`, or omit `--head` to compare
-the base with working-tree edits. Frozen before/after graphs retain deleted callers without mixing
-revision edges, and report content digests, file-level seed reasons, witnesses, unmapped files and limits.
-Results are incomplete review candidates, never predicted failures or permission to skip tests.
-The existing `impact <id>` mode is unchanged. See [change analysis](docs/CHANGE-IMPACT.md).
-OpenAPI consumers supporting data-contract v1 may opt in with `openapi ... --data-contracts`.
+</details>
 
 ## License
 
