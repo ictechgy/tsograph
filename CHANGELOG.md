@@ -4,6 +4,8 @@
 
 ## [Unreleased]
 
+## [0.13.0] - 2027-01-01
+
 ### Added
 
 - `tsograph impact` and `tsograph reach`: add `--format agent` compact 1-line-per-symbol output (with
