@@ -73,13 +73,13 @@ isthmus try ./server ./web
 
 ---
 
-이 checkout의 대상은 **0.13.0**이다. 같은 버전의 발행은 [npm](https://www.npmjs.com/package/tsograph)에서 확인한다. 릴리스별 변경은 [변경 기록](CHANGELOG.md)에, 기여 규칙은 [Contributing](https://github.com/ictechgy/tsograph/blob/main/CONTRIBUTING.md)(영어)에 있다.
+이 checkout의 대상은 **0.14.0**이다. 같은 버전의 발행은 [npm](https://www.npmjs.com/package/tsograph)에서 확인한다. 릴리스별 변경은 [변경 기록](CHANGELOG.md)에, 기여 규칙은 [Contributing](https://github.com/ictechgy/tsograph/blob/main/CONTRIBUTING.md)(영어)에 있다.
 
 | 쓰려는 것 | isthmus-cli |
 |---|---|
 | HTTP 문서(`target: "http"`)를 `check`(`--pairs` 포함)·`query`·`trace`·`diff --http`로 읽기 | 0.10.0 이상(0.9.0 이하는 거부한다) |
 | 비 HTTP 진입점 표시(`--entry-points`) | 0.12.0 이상(0.11.0은 `symbol.entries`를 거부한다) |
-| strict trailing-slash optional catch-all prefix | 0.14.0 이상(0.13.0은 거부한다) |
+| strict trailing-slash optional catch-all prefix | 0.14.0 이상(0.14.0은 거부한다) |
 
 `trace`는 `language-traversal` v1도 읽는다. 구현되지 않은 확장 필드는 명시적 초안으로 남기고 입력 오류로 거부한다.
 
