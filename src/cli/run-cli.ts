@@ -34,6 +34,20 @@ export interface CliEnvironment {
   readonly graphOutput?: GraphOutputSink;
 }
 
+/** `tsograph mcp` 도움말이다. */
+export const mcpUsage = `Usage: tsograph mcp [--project <root> | --graph-file <path>]
+
+Serve tsograph analysis tools over MCP stdio (newline-delimited JSON-RPC 2.0, v1 standard).
+Defaults to --project . when neither --project nor --graph-file is given.
+
+Options:
+  --project <root>      Project root to analyze on demand (live harvest mode)
+  --graph-file <path>   Pre-built tsograph-graph snapshot to query (snapshot mode)
+  --help                Show this help
+
+Exit codes: 0 clean EOF shutdown, 64 usage error.
+`;
+
 /** 명령 이름 → 사용법이다. */
 const commandUsages: ReadonlyMap<string, string> = new Map([
   ['openapi', openApiUsage],
@@ -44,6 +58,7 @@ const commandUsages: ReadonlyMap<string, string> = new Map([
   ['reach', reachUsage],
   ['impact', impactUsage],
   ['change-impact', changeUsage],
+  ['mcp', mcpUsage],
 ]);
 
 /** 최상위 도움말이다. 명령이 늘면 여기에 한 줄씩 추가한다. */
@@ -58,6 +73,7 @@ Commands:
   reach        Symbols reachable from ids (isthmus language-traversal, dependencies)
   impact       Symbols that reach ids (isthmus language-traversal, dependents)
   change-impact Compare Git base/head or working-tree changes with isolated before/after paths
+  mcp          Serve tsograph analysis tools over MCP stdio (v1 standard)
   help         Show command help
 
 Options:
