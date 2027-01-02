@@ -7,6 +7,7 @@
  */
 
 import { createNodeFileSystem } from './file-system.ts';
+import { mcpUsage, parseMcpArguments, runMcpStdio } from './mcp-server.ts';
 import { runCliSafely } from './run-cli.ts';
 import { readToolVersion } from './tool-version.ts';
 
@@ -21,14 +22,29 @@ function writeOutput(chunk: string): Promise<void> {
   });
 }
 
-const result = await runCliSafely(process.argv.slice(2), {
+const environment = {
   toolVersion: readToolVersion(),
   fileSystem: createNodeFileSystem(),
   now: () => new Date(),
   graphOutput: writeOutput,
-});
-try { if (result.standardOutput !== '') await writeOutput(result.standardOutput); }
-catch { outputFailed = true; }
-process.stderr.write(result.standardError);
-if (outputFailed && result.exitCode !== 2) process.stderr.write('tsograph: output could not be written; check the destination.\n');
-process.exitCode = outputFailed ? 2 : result.exitCode;
+};
+
+if (process.argv[2] === 'mcp') {
+  const parsed = parseMcpArguments(process.argv.slice(3));
+  if (parsed.kind === 'help') {
+    await writeOutput(mcpUsage);
+    process.exitCode = 0;
+  } else if (parsed.kind === 'error') {
+    process.stderr.write(parsed.message);
+    process.exitCode = 64;
+  } else {
+    process.exitCode = await runMcpStdio(process.stdin, process.stdout, parsed.config, environment);
+  }
+} else {
+  const result = await runCliSafely(process.argv.slice(2), environment);
+  try { if (result.standardOutput !== '') await writeOutput(result.standardOutput); }
+  catch { outputFailed = true; }
+  process.stderr.write(result.standardError);
+  if (outputFailed && result.exitCode !== 2) process.stderr.write('tsograph: output could not be written; check the destination.\n');
+  process.exitCode = outputFailed ? 2 : result.exitCode;
+}
