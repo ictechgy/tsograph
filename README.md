@@ -74,13 +74,13 @@ Use `tsograph` directly when the question stays inside one TypeScript/JavaScript
 
 ---
 
-This checkout targets **0.13.0**; confirm the matching release on [npm](https://www.npmjs.com/package/tsograph). Release notes are in the [changelog](CHANGELOG.md) (Korean), and contribution rules in [Contributing](https://github.com/ictechgy/tsograph/blob/main/CONTRIBUTING.md).
+This checkout targets **0.14.0**; confirm the matching release on [npm](https://www.npmjs.com/package/tsograph). Release notes are in the [changelog](CHANGELOG.md) (Korean), and contribution rules in [Contributing](https://github.com/ictechgy/tsograph/blob/main/CONTRIBUTING.md).
 
 | To use | isthmus-cli |
 |---|---|
 | HTTP documents (`target: "http"`) with `check` (including `--pairs`), `query`, `trace`, and `diff --http` | 0.10.0 or newer (0.9.0 and earlier reject them) |
 | Non-HTTP entry marks (`--entry-points`) | 0.12.0 or newer (0.11.0 rejects `symbol.entries`) |
-| Strict trailing-slash optional catch-all prefixes | 0.14.0 or newer (0.13.0 rejects them) |
+| Strict trailing-slash optional catch-all prefixes | 0.14.0 or newer (0.14.0 rejects them) |
 
 `trace` also reads `language-traversal` v1. Extension fields that are not implemented stay explicit drafts and are rejected.
 

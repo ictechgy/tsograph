@@ -4,6 +4,12 @@
 
 ## [Unreleased]
 
+## [0.14.0] - 2027-01-02
+
+### Added
+
+- `tsograph mcp`: read-only MCP stdio server conforming to the 9-tool v1 standard (`summary`, `query`, `impact`, `change_impact`, `routes`, `schema` with 4-version negotiation and dual `structuredContent` output).
+
 ## [0.13.0] - 2027-01-01
 
 ### Added
